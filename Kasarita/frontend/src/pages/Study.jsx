@@ -150,7 +150,7 @@ export default function Study() {
 
       <div className="grid-2">
         {/* Timer Panel */}
-        <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '1.5rem', padding: '2.5rem 2rem' }}>
+        <div className="glass-card" data-tour="study-timer" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '1.5rem', padding: '2.5rem 2rem' }}>
           <CircleTimer
             secondsLeft={isIdle ? selectedDuration * 60 : studyTimer.secondsLeft}
             totalSeconds={(isIdle ? selectedDuration : studyTimer.durationMinutes) * 60}
@@ -224,7 +224,7 @@ export default function Study() {
           {/* Subject Select */}
           <div className="glass-card">
             <h3 style={{ marginBottom: '1rem', fontSize: '1rem' }}>Choose Subject</h3>
-            <div className="subject-grid">
+            <div className="subject-grid" data-tour="study-subjects">
               {subjects.map((sub) => (
                 <button
                   key={sub.name}
@@ -244,7 +244,7 @@ export default function Study() {
           {/* Duration Select */}
           <div className="glass-card">
             <h3 style={{ marginBottom: '1rem', fontSize: '1rem' }}>Set Duration</h3>
-            <div className="duration-grid">
+            <div className="duration-grid" data-tour="study-duration">
               {DURATIONS.map((d) => (
                 <button
                   key={d.minutes}

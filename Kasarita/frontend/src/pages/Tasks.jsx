@@ -6,9 +6,7 @@ import {
   Code, Database, Wifi, FlaskConical, Pencil
 } from 'lucide-react'
 import { DEFAULT_SUBJECT_NAMES } from '../subjectConfig.js'
-
-const PRIORITY_ORDER = { High: 0, Medium: 1, Low: 2, Normal: 3 }
-const STATUS_ORDER = { 'In progress': 0, 'To do': 1, Done: 2 }
+import { sortTasksByPriorityAndDueDate } from '../utils.js'
 
 const CATEGORY_ICONS = {
   Coding: <Code size={14} />,
@@ -22,12 +20,12 @@ const CATEGORY_ICONS = {
 const STATUSES = ['All', 'To do', 'In progress', 'Done']
 const PRIORITIES = ['All', 'High', 'Medium', 'Low']
 
-function TaskCard({ task, onToggle, onDelete, onEdit }) {
+function TaskCard({ task, onToggle, onDelete, onEdit, tourId }) {
   const isDone = task.status === 'Done'
   const isOverdue = task.due && !isDone && new Date(task.due) < new Date()
 
   return (
-    <div className="task-card">
+    <div className="task-card" data-tour={tourId}>
       <div className="task-card-top">
         <button
           type="button"
@@ -107,19 +105,14 @@ export default function Tasks() {
   const subjectFilters = ['All', ...subjects]
 
   const filtered = useMemo(() => {
-    return allTasks
-      .filter((t) => {
-        const matchSearch = t.title.toLowerCase().includes(search.toLowerCase())
-        const matchSubject = filterSubject === 'All' || (t.subject || t.category) === filterSubject
-        const matchStatus = filterStatus === 'All' || t.status === filterStatus
-        const matchPri = filterPriority === 'All' || t.priority === filterPriority
-        return matchSearch && matchSubject && matchStatus && matchPri
-      })
-      .sort((a, b) => {
-        const statusDiff = STATUS_ORDER[a.status] - STATUS_ORDER[b.status]
-        if (statusDiff !== 0) return statusDiff
-        return (PRIORITY_ORDER[a.priority] ?? 99) - (PRIORITY_ORDER[b.priority] ?? 99)
-      })
+    const matchingTasks = allTasks.filter((t) => {
+      const matchSearch = t.title.toLowerCase().includes(search.toLowerCase())
+      const matchSubject = filterSubject === 'All' || (t.subject || t.category) === filterSubject
+      const matchStatus = filterStatus === 'All' || t.status === filterStatus
+      const matchPri = filterPriority === 'All' || t.priority === filterPriority
+      return matchSearch && matchSubject && matchStatus && matchPri
+    })
+    return sortTasksByPriorityAndDueDate(matchingTasks)
   }, [allTasks, search, filterSubject, filterStatus, filterPriority])
 
   const todo = filtered.filter((t) => t.status === 'To do')
@@ -142,7 +135,7 @@ export default function Tasks() {
             {allTasks.length} tasks total · {allTasks.filter((t) => t.status === 'Done').length} completed ({completionRate}%)
           </p>
         </div>
-        <button className="btn btn-primary" onClick={() => openModal('task')} id="new-task-btn">
+        <button className="btn btn-primary" onClick={() => openModal('task')} id="new-task-btn" data-tour="tasks-new">
           <Plus size={18} /> New Task
         </button>
       </div>
@@ -163,7 +156,7 @@ export default function Tasks() {
 
       {/* Filters */}
       <div className="glass-card" style={{ padding: '1rem 1.5rem' }}>
-        <div className="tasks-filter-row">
+        <div className="tasks-filter-row" data-tour="tasks-filters">
           {/* Search */}
           <div className="search-box">
             <Search size={16} className="search-icon" />
@@ -215,8 +208,9 @@ export default function Tasks() {
       </div>
 
       {/* Task Content */}
-      {filtered.length === 0 ? (
-        <div className="glass-card" style={{ textAlign: 'center', padding: '3rem' }}>
+      <div>
+        {filtered.length === 0 ? (
+        <div className="glass-card" data-tour="tasks-list" style={{ textAlign: 'center', padding: '3rem' }}>
           <ListTodo size={48} color="var(--text-muted)" style={{ margin: '0 auto 1rem', display: 'block' }} />
           <h3 style={{ color: 'var(--text-muted)', marginBottom: '0.5rem' }}>No tasks found</h3>
           <p style={{ color: 'var(--text-dim)', fontSize: '0.9rem' }}>
@@ -230,31 +224,32 @@ export default function Tasks() {
             </button>
           )}
         </div>
-      ) : view === 'list' ? (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
-          {filtered.map((task) => (
+        ) : view === 'list' ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+          {filtered.map((task, index) => (
             <TaskCard
               key={task.id}
               task={task}
               onToggle={toggleTask}
               onDelete={deleteTask}
               onEdit={(t) => openModal('task', t)}
+              tourId={index === 0 ? 'tasks-list' : undefined}
             />
           ))}
-        </div>
-      ) : (
-        /* Board View */
-        <div className="board-view">
-          <KanbanColumn title="To Do" color="var(--accent-indigo)" tasks={todo} onToggle={toggleTask} onDelete={deleteTask} onEdit={(t) => openModal('task', t)} count={todo.length} />
-          <KanbanColumn title="In Progress" color="var(--accent-amber)" tasks={inProgress} onToggle={toggleTask} onDelete={deleteTask} onEdit={(t) => openModal('task', t)} count={inProgress.length} />
-          <KanbanColumn title="Done" color="var(--accent-emerald)" tasks={done} onToggle={toggleTask} onDelete={deleteTask} onEdit={(t) => openModal('task', t)} count={done.length} />
-        </div>
-      )}
+          </div>
+        ) : (
+          <div className="board-view">
+            <KanbanColumn title="To Do" color="var(--accent-indigo)" tasks={todo} onToggle={toggleTask} onDelete={deleteTask} onEdit={(t) => openModal('task', t)} count={todo.length} tourTaskId={filtered[0]?.id} />
+            <KanbanColumn title="In Progress" color="var(--accent-amber)" tasks={inProgress} onToggle={toggleTask} onDelete={deleteTask} onEdit={(t) => openModal('task', t)} count={inProgress.length} tourTaskId={filtered[0]?.id} />
+            <KanbanColumn title="Done" color="var(--accent-emerald)" tasks={done} onToggle={toggleTask} onDelete={deleteTask} onEdit={(t) => openModal('task', t)} count={done.length} tourTaskId={filtered[0]?.id} />
+          </div>
+        )}
+      </div>
     </div>
   )
 }
 
-function KanbanColumn({ title, color, tasks, onToggle, onDelete, onEdit, count }) {
+function KanbanColumn({ title, color, tasks, onToggle, onDelete, onEdit, count, tourTaskId }) {
   return (
     <div className="kanban-col">
       <div className="kanban-col-header" style={{ borderColor: color }}>
@@ -268,7 +263,14 @@ function KanbanColumn({ title, color, tasks, onToggle, onDelete, onEdit, count }
           </div>
         ) : (
           tasks.map((task) => (
-            <TaskCard key={task.id} task={task} onToggle={onToggle} onDelete={onDelete} onEdit={onEdit} />
+            <TaskCard
+              key={task.id}
+              task={task}
+              onToggle={onToggle}
+              onDelete={onDelete}
+              onEdit={onEdit}
+              tourId={task.id === tourTaskId ? 'tasks-list' : undefined}
+            />
           ))
         )}
       </div>

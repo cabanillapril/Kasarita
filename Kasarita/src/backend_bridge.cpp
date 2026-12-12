@@ -11,8 +11,11 @@ constexpr char WIFI_PASSWORD[] = "12345678";
 constexpr char BACKEND_CHAT_URL[] = "http://192.168.137.1:8000/chat";
 constexpr char BACKEND_AUDIO_URL[] = "http://192.168.137.1:8000/audio";
 constexpr char BACKEND_TTS_URL[] = "http://192.168.137.1:8000/tts";
+constexpr char BACKEND_CHIP_URL[] = "http://192.168.137.1:8000/auth/chip/verify";
+constexpr char DEVICE_TOKEN[] = "replace-with-device-token";
 constexpr uint32_t BACKEND_CHAT_TIMEOUT_MS = 60000;
 constexpr uint32_t SPEAKER_DMA_DRAIN_MS = (8UL * 1024UL * 1000UL) / 16000UL + 100UL;
+String chipAuthToken;
 
 bool initNetwork()
 {
@@ -52,6 +55,10 @@ bool sendCommandToBackend(const String& command, String& response)
     http.begin(BACKEND_CHAT_URL);
     http.setTimeout(BACKEND_CHAT_TIMEOUT_MS);
     http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-Device-Token", DEVICE_TOKEN);
+    if (!chipAuthToken.isEmpty()) {
+        http.addHeader("Authorization", String("Bearer ") + chipAuthToken);
+    }
 
     DynamicJsonDocument doc(512);
     doc["text"] = command;
@@ -98,6 +105,46 @@ bool sendCommandToBackend(const String& command, String& response)
     return false;
 }
 
+bool verifyChipWithBackend(const String& uid, String& response)
+{
+    if (WiFi.status() != WL_CONNECTED || uid.isEmpty()) {
+        response = "RFID verification unavailable";
+        Serial.println("RFID verification skipped: WiFi disconnected or UID empty.");
+        return false;
+    }
+
+    chipAuthToken = "";
+    HTTPClient http;
+    Serial.print("Verifying RFID UID at: ");
+    Serial.println(BACKEND_CHIP_URL);
+    Serial.print("RFID UID payload: ");
+    Serial.println(uid);
+    http.begin(BACKEND_CHIP_URL);
+    http.setTimeout(10000);
+    http.addHeader("Content-Type", "application/json");
+    DynamicJsonDocument request(256);
+    request["chip_uid"] = uid;
+    String payload;
+    serializeJson(request, payload);
+    const int status = http.POST(payload);
+    response = http.getString();
+    Serial.print("RFID verification HTTP status: ");
+    Serial.println(status);
+    Serial.print("RFID verification response: ");
+    Serial.println(response);
+    http.end();
+    if (status == HTTP_CODE_OK) {
+        DynamicJsonDocument responseDoc(512);
+        if (!deserializeJson(responseDoc, response) &&
+            responseDoc["access_token"].is<String>()) {
+            chipAuthToken = responseDoc["access_token"].as<String>();
+        } else {
+            Serial.println("RFID verification did not return a session token.");
+        }
+    }
+    return status == HTTP_CODE_OK;
+}
+
 bool sendAudioToBackend(const int16_t* audio, size_t bytes, String& response, bool& hasAnswer)
 {
     hasAnswer = false;
@@ -116,6 +163,10 @@ bool sendAudioToBackend(const int16_t* audio, size_t bytes, String& response, bo
     http.setTimeout(60000);
     http.addHeader("Content-Type", "audio/pcm");
     http.addHeader("X-Device-Id", "esp32-s3");
+    http.addHeader("X-Device-Token", DEVICE_TOKEN);
+    if (!chipAuthToken.isEmpty()) {
+        http.addHeader("Authorization", String("Bearer ") + chipAuthToken);
+    }
 
     uint8_t* payload = reinterpret_cast<uint8_t*>(const_cast<int16_t*>(audio));
     int httpCode = http.POST(payload, bytes);
@@ -171,6 +222,10 @@ bool speakTextWithBackend(const String& text, String& error)
     http.begin(BACKEND_TTS_URL);
     http.setTimeout(60000);
     http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-Device-Token", DEVICE_TOKEN);
+    if (!chipAuthToken.isEmpty()) {
+        http.addHeader("Authorization", String("Bearer ") + chipAuthToken);
+    }
 
     DynamicJsonDocument requestDoc(2048);
     requestDoc["text"] = text;

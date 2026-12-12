@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import { useApp } from '../context/store.jsx'
 import { Sparkles, Check, CheckCircle2, Flame, Timer, ArrowRight, Trophy, BookOpen, ChevronLeft, ChevronRight, Lightbulb, Bell, Trash2 } from 'lucide-react'
-import { fmtDate } from '../utils.js'
+import { fmtDate, sortTasksByPriorityAndDueDate } from '../utils.js'
 import { getLevelTitle } from '../levelTitles.js'
 
 const CS_FACTS = [
@@ -66,7 +66,7 @@ export default function Dashboard() {
   }
 
   const tasks = userData?.tasks || []
-  const todayTasks = tasks.filter((t) => t.status !== 'Done')
+  const todayTasks = sortTasksByPriorityAndDueDate(tasks.filter((t) => t.status !== 'Done'))
   const completedToday = tasks.filter((t) => t.status === 'Done')
   const completionRate = tasks.length > 0 ? Math.round((completedToday.length / tasks.length) * 100) : 0
   const quests = userData?.gamification?.quests || []
@@ -90,7 +90,7 @@ export default function Dashboard() {
           <h1>Welcome back, {currentUser?.name?.split(' ')[0] || 'Student'}! </h1>
           <p className="page-subtitle">Here is your study command center and learning progress for today.</p>
         </div>
-        <button className="btn btn-primary" onClick={() => startStudySession('Coding', 25)}>
+        <button className="btn btn-primary" data-tour="dashboard-focus" onClick={() => startStudySession('Coding', 25)}>
           <Timer size={18} />
           Start 25m Focus Session
         </button>
@@ -99,7 +99,7 @@ export default function Dashboard() {
       {/* Top XP Banner & Streak Card */}
       <div className="grid-3">
         {/* Level & XP Banner */}
-        <div className="xp-banner" style={{ gridColumn: 'span 2' }}>
+        <div className="xp-banner" data-tour="dashboard-level" style={{ gridColumn: 'span 2' }}>
           <div className="xp-level-badge">
             <span className="lbl">LEVEL</span>
             <span className="num">{level}</span>
@@ -129,7 +129,7 @@ export default function Dashboard() {
             <span className="flame-icon">🔥</span>
             <div>
               <div style={{ fontSize: '1.5rem', fontWeight: '800', color: 'var(--accent-amber)' }}>
-                {userData?.gamification?.streak || 6} Days
+                {userData?.gamification?.streak || 0} Days
               </div>
               <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>Study Streak Active</div>
             </div>
@@ -149,7 +149,7 @@ export default function Dashboard() {
       {/* Main Dashboard Grid */}
       <div className="grid-2">
         {/* Today's Tasks */}
-        <div className="glass-card">
+        <div className="glass-card" data-tour="dashboard-priority-tasks">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem' }}>
             <h3 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
               <BookOpen size={20} color="var(--accent-indigo)" /> Today's Priority Tasks
@@ -165,7 +165,7 @@ export default function Dashboard() {
               All caught up! All tasks completed today.
             </div>
           ) : (
-            todayTasks.slice(0, 4).map((task) => (
+            todayTasks.slice(0, 4).map((task, index) => (
               <div key={task.id} className="task-item">
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
                   <button
@@ -176,6 +176,7 @@ export default function Dashboard() {
                   >
                   </button>
                   <div>
+                    {index === 0 && <span className="next-task-label">Next up</span>}
                     <div style={{ fontWeight: '600', fontSize: '0.95rem' }}>{task.title}</div>
                     <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
                       {task.subject || task.category || 'General'} • {task.due ? `Due ${task.due}` : 'No deadline'}
@@ -201,7 +202,7 @@ export default function Dashboard() {
         </div>
 
         {/* Daily Quests */}
-        <div className="glass-card">
+        <div className="glass-card" data-tour="dashboard-quests">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem' }}>
             <h3 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
               <Sparkles size={20} color="var(--accent-amber)" /> Today's Quests
@@ -245,7 +246,7 @@ export default function Dashboard() {
         </div>
       </div>
 
-      <section className="glass-card" aria-labelledby="dashboard-reminders-title">
+      <section className="glass-card" data-tour="dashboard-reminders" aria-labelledby="dashboard-reminders-title">
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', marginBottom: '1rem' }}>
           <Bell size={18} color="var(--accent-amber)" />
           <h2 id="dashboard-reminders-title" style={{ margin: 0, fontSize: '1.1rem' }}>Reminders</h2>
@@ -333,7 +334,7 @@ export default function Dashboard() {
       </div>
 
       {/* Recent AI Companion Activity Stream */}
-      <div className="glass-card">
+      <div className="glass-card" data-tour="dashboard-activity">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
           <h3>Recent Voice & AI Activity</h3>
           <button className="btn btn-ghost" style={{ padding: '0.4rem 0.8rem', fontSize: '0.8rem' }} onClick={() => setRoute('chat')}>

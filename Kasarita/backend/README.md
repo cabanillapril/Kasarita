@@ -27,7 +27,7 @@ Set `PIPER_MODEL=models/en_US-lessac-medium.onnx` in `backend/.env` (or configur
 
 The backend exposes `POST /tts` with `{"text":"Hello"}` and responds with mono, 16-bit PCM at 16 kHz for the ESP32. The ESP32 plays replies through its MAX98357A speaker; the OLED and serial output remain available if speech synthesis is unavailable.
 
-To use Supabase instead of SQLite, set `SUPABASE_URL` and `SUPABASE_KEY` in `.env`, then run `supabase_schema.sql` in the Supabase SQL editor. When both values are present, MCP tools use Supabase automatically.
+To use Supabase as the sole application data store, set `SUPABASE_URL` and `SUPABASE_KEY` in `.env`, then run `supabase_schema.sql` in the Supabase SQL editor. When both values are present, the backend does not initialize SQLite or fall back to it if Supabase is unavailable; errors are returned so outages are visible. SQLite is used only when both Supabase variables are absent.
 
 Run the updated `supabase_schema.sql` to add the task `subject` column and reminder `status` column. Reminder creation remains compatible with an older reminders table that lacks `status`; completion and deletion still require the updated schema.
 

@@ -21,3 +21,7 @@
 #define OLED_SDA 20
 #define OLED_SCL 21
 
+// RC522. Change these if your wiring uses different free GPIO pins.
+#define RFID_SS_PIN 10
+#define RFID_RST_PIN 9
+

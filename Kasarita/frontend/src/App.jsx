@@ -1,9 +1,11 @@
-import React, { Suspense, lazy, useState } from 'react'
+import React, { Suspense, lazy, useEffect, useState } from 'react'
 import { useApp } from './context/store.jsx'
 import Sidebar from './components/Sidebar.jsx'
+import NotificationCenter from './components/NotificationCenter.jsx'
 import Modal from './components/Modal.jsx'
 import TaskForm from './components/TaskForm.jsx'
 import EventForm from './components/EventForm.jsx'
+import Walkthrough, { ALL_WALKTHROUGH_STEPS, WALKTHROUGH_PAGES } from './components/Walkthrough.jsx'
 import Auth from './pages/Auth.jsx'
 import Dashboard from './pages/Dashboard.jsx'
 import Tasks from './pages/Tasks.jsx'
@@ -11,7 +13,7 @@ import Chat from './pages/Chat.jsx'
 import Study from './pages/Study.jsx'
 import Progress from './pages/Progress.jsx'
 import Settings from './pages/Settings.jsx'
-import { Menu, X, Bot } from 'lucide-react'
+import { Menu, X, Bot, CircleHelp } from 'lucide-react'
 
 const Analytics = lazy(() => import('./pages/Analytics.jsx'))
 
@@ -28,6 +30,54 @@ const PAGES = {
 export default function App() {
   const { currentUser, route, setRoute, modal, closeModal, toast } = useApp()
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [tour, setTour] = useState(null)
+
+  useEffect(() => {
+    if (!currentUser) {
+      setTour(null)
+      return
+    }
+
+    try {
+      if (localStorage.getItem(`kasarita-walkthrough-v2:${currentUser.id}`) !== 'completed') {
+        setRoute(ALL_WALKTHROUGH_STEPS[0].route)
+        setTour({ steps: ALL_WALKTHROUGH_STEPS, index: 0, markComplete: true })
+      }
+    } catch (error) {
+      console.warn('Kasarita: could not read walkthrough preference.', error)
+      setRoute(ALL_WALKTHROUGH_STEPS[0].route)
+      setTour({ steps: ALL_WALKTHROUGH_STEPS, index: 0, markComplete: true })
+    }
+  }, [currentUser?.id, setRoute])
+
+  function closeTour() {
+    if (currentUser && tour?.markComplete) {
+      try {
+        localStorage.setItem(`kasarita-walkthrough-v2:${currentUser.id}`, 'completed')
+      } catch (error) {
+        console.warn('Kasarita: could not save walkthrough preference.', error)
+      }
+    }
+    setTour(null)
+  }
+
+  function startPageTour() {
+    const steps = WALKTHROUGH_PAGES[route]
+    if (!steps?.length) return
+    setTour({ steps: steps.map((step) => ({ ...step, route })), index: 0, markComplete: false })
+  }
+
+  function moveTour(direction) {
+    if (!tour) return
+    const nextIndex = tour.index + direction
+    if (nextIndex < 0) return
+    if (nextIndex >= tour.steps.length) {
+      closeTour()
+      return
+    }
+    setRoute(tour.steps[nextIndex].route)
+    setTour((currentTour) => ({ ...currentTour, index: nextIndex }))
+  }
 
   if (!currentUser) return <Auth />
 
@@ -71,6 +121,7 @@ export default function App() {
 
       {/* Sidebar Navigation */}
       <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} />
+      <NotificationCenter />
 
       {/* Main Content Area */}
       <main className="main-content">
@@ -88,6 +139,21 @@ export default function App() {
         <Modal title="New schedule entry" onClose={closeModal}>
           <EventForm onDone={closeModal} />
         </Modal>
+      )}
+      {tour && (
+        <Walkthrough
+          steps={tour.steps}
+          stepIndex={tour.index}
+          onBack={() => moveTour(-1)}
+          onNext={() => moveTour(1)}
+          onClose={closeTour}
+        />
+      )}
+      {!tour && (
+        <button className="walkthrough-launcher" onClick={startPageTour} aria-label={`Take a tour of ${route}`}>
+          <CircleHelp size={20} />
+          <span>Tour this page</span>
+        </button>
       )}
 
       <div className={`toast${toast ? ' show' : ''}`}>{toast}</div>

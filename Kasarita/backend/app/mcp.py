@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import sqlite3
 import httpx
 import calendar
@@ -15,6 +16,58 @@ def database_path() -> Path:
 
 def use_supabase() -> bool:
     return bool(os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_KEY"))
+
+
+def normalize_chip_uid(chip_uid: str) -> str:
+    normalized = re.sub(r"[^0-9a-f]", "", chip_uid.lower())
+    if not normalized:
+        raise ValueError("A valid chip UID is required")
+    return normalized.upper()
+
+
+def chip_uid_exists(chip_uid: str) -> bool:
+    normalized_uid = normalize_chip_uid(chip_uid)
+    if use_supabase():
+        return bool(supabase_request("GET", "chip_credentials", params={"chip_uid": f"eq.{normalized_uid}", "select": "user_id"}))
+    initialize_database()
+    with connect() as connection:
+        return connection.execute("SELECT 1 FROM chip_credentials WHERE chip_uid = ?", (normalized_uid,)).fetchone() is not None
+
+
+def enroll_chip(user_id: str, chip_uid: str) -> dict[str, Any]:
+    normalized_uid = normalize_chip_uid(chip_uid)
+    record = {"user_id": user_id, "chip_uid": normalized_uid, "created_at": datetime.now(timezone.utc).isoformat()}
+    if use_supabase():
+        existing = supabase_request(
+            "GET",
+            "chip_credentials",
+            params={"chip_uid": f"eq.{normalized_uid}", "select": "user_id"},
+        )
+        if existing and existing[0]["user_id"] != user_id:
+            raise ValueError("This RFID card is already linked to another account.")
+        return supabase_request("POST", "chip_credentials", json=record)[0]
+    initialize_database()
+    with connect() as connection:
+        existing = connection.execute(
+            "SELECT user_id FROM chip_credentials WHERE chip_uid = ?",
+            (normalized_uid,),
+        ).fetchone()
+        if existing and existing["user_id"] != user_id:
+            raise ValueError("This RFID card is already linked to another account.")
+        connection.execute("INSERT OR REPLACE INTO chip_credentials (user_id, chip_uid, created_at) VALUES (?, ?, ?)",
+                           (user_id, normalized_uid, record["created_at"]))
+    return {"user_id": user_id, "created_at": record["created_at"]}
+
+
+def verify_chip(chip_uid: str) -> Optional[str]:
+    normalized_uid = normalize_chip_uid(chip_uid)
+    if use_supabase():
+        result = supabase_request("GET", "chip_credentials", params={"chip_uid": f"eq.{normalized_uid}", "select": "user_id"})
+        return result[0]["user_id"] if result else None
+    initialize_database()
+    with connect() as connection:
+        row = connection.execute("SELECT user_id FROM chip_credentials WHERE chip_uid = ?", (normalized_uid,)).fetchone()
+    return row["user_id"] if row else None
 
 
 def supabase_request(method: str, table: str, **kwargs: Any) -> list[dict[str, Any]]:
@@ -50,6 +103,7 @@ def initialize_database() -> None:
             """
             CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY,
+                user_id TEXT,
                 title TEXT NOT NULL,
                 subject TEXT NOT NULL DEFAULT 'General',
                 due_date TEXT,
@@ -59,6 +113,7 @@ def initialize_database() -> None:
             );
             CREATE TABLE IF NOT EXISTS reminders (
                 id TEXT PRIMARY KEY,
+                user_id TEXT,
                 title TEXT NOT NULL,
                 remind_at TEXT,
                 status TEXT NOT NULL DEFAULT 'pending',
@@ -66,13 +121,28 @@ def initialize_database() -> None:
             );
             CREATE TABLE IF NOT EXISTS conversation_memory (
                 id TEXT PRIMARY KEY,
+                user_id TEXT,
                 session_id TEXT NOT NULL,
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS study_progress (
+                user_id TEXT PRIMARY KEY,
+                progress_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS chip_credentials (
+                user_id TEXT PRIMARY KEY,
+                chip_uid TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL
+            );
             """
         )
+        for table, column in (("tasks", "user_id"), ("reminders", "user_id"), ("conversation_memory", "user_id")):
+            columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
+            if column not in columns:
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
         task_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(tasks)").fetchall()
         }
@@ -87,6 +157,65 @@ def initialize_database() -> None:
             connection.execute(
                 "ALTER TABLE reminders ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'"
             )
+        chip_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(chip_credentials)").fetchall()
+        }
+        if "chip_hash" in chip_columns and "chip_uid" not in chip_columns:
+            connection.execute("ALTER TABLE chip_credentials RENAME TO chip_credentials_hashed")
+            connection.execute(
+                """
+                CREATE TABLE chip_credentials (
+                    user_id TEXT PRIMARY KEY,
+                    chip_uid TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute("DROP TABLE chip_credentials_hashed")
+
+
+def get_study_progress(user_id: str) -> dict[str, Any] | None:
+    if use_supabase():
+        result = supabase_request(
+            "GET",
+            "study_progress",
+            params={"user_id": f"eq.{user_id}", "select": "progress"},
+        )
+        return result[0]["progress"] if result else None
+    initialize_database()
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT progress_json FROM study_progress WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    return json.loads(row["progress_json"]) if row else None
+
+
+def save_study_progress(user_id: str, progress: dict[str, Any]) -> dict[str, Any]:
+    if use_supabase():
+        record = {"user_id": user_id, "progress": progress}
+        updated = supabase_request(
+            "PATCH",
+            "study_progress",
+            params={"user_id": f"eq.{user_id}"},
+            json={"progress": progress, "updated_at": datetime.now(timezone.utc).isoformat()},
+        )
+        if updated:
+            return updated[0]["progress"]
+        return supabase_request("POST", "study_progress", json=record)[0]["progress"]
+    initialize_database()
+    with connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO study_progress (user_id, progress_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                progress_json = excluded.progress_json,
+                updated_at = excluded.updated_at
+            """,
+            (user_id, json.dumps(progress), datetime.now(timezone.utc).isoformat()),
+        )
+    return progress
 
 
 def clean_for_speech(text: str) -> str:
@@ -126,7 +255,7 @@ def clean_for_speech(text: str) -> str:
     return text
 
 
-def add_memory_message(session_id: str, role: str, content: str) -> dict[str, Any]:
+def add_memory_message(session_id: str, role: str, content: str, user_id: Optional[str] = None) -> dict[str, Any]:
     """Stores a conversational message in memory for context continuity."""
     session = session_id or "default"
     msg = {
@@ -136,58 +265,58 @@ def add_memory_message(session_id: str, role: str, content: str) -> dict[str, An
         "content": content.strip(),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
+    if user_id:
+        msg["user_id"] = user_id
     if use_supabase():
-        try:
-            return supabase_request("POST", "conversation_memory", json=msg)[0]
-        except Exception:
-            pass  # Fall back to local sqlite
+        return supabase_request("POST", "conversation_memory", json=msg)[0]
     initialize_database()
     with connect() as connection:
         connection.execute(
-            "INSERT INTO conversation_memory (id, session_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
-            tuple(msg.values()),
+            "INSERT INTO conversation_memory (id, user_id, session_id, role, content, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (msg["id"], msg.get("user_id"), msg["session_id"], msg["role"], msg["content"], msg["created_at"]),
         )
     return msg
 
 
-def get_memory_messages(session_id: str, limit: int = 10) -> list[dict[str, Any]]:
+def get_memory_messages(session_id: str, limit: int = 10, user_id: Optional[str] = None) -> list[dict[str, Any]]:
     """Retrieves the recent conversation history for a given session."""
     session = session_id or "default"
     if use_supabase():
-        try:
-            return supabase_request(
-                "GET",
-                "conversation_memory",
-                params={"session_id": f"eq.{session}", "select": "*", "order": "created_at.desc", "limit": str(limit)},
-            )[::-1]
-        except Exception:
-            pass  # Fall back to local sqlite
+        params = {"session_id": f"eq.{session}", "select": "*", "order": "created_at.desc", "limit": str(limit)}
+        if user_id: params["user_id"] = f"eq.{user_id}"
+        return supabase_request(
+            "GET",
+            "conversation_memory",
+            params=params,
+        )[::-1]
     initialize_database()
     with connect() as connection:
         rows = connection.execute(
-            "SELECT * FROM conversation_memory WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
-            (session, limit),
+            "SELECT * FROM conversation_memory WHERE session_id = ?" + (" AND user_id = ?" if user_id else "") + " ORDER BY created_at DESC LIMIT ?",
+            (session, user_id, limit) if user_id else (session, limit),
         ).fetchall()
     return [row_to_dict(row) for row in reversed(rows)]
 
 
-def clear_memory(session_id: str) -> None:
+def clear_memory(session_id: str, user_id: Optional[str] = None) -> None:
     """Clears conversation memory for a session."""
     session = session_id or "default"
     if use_supabase():
-        try:
-            supabase_request("DELETE", "conversation_memory", params={"session_id": f"eq.{session}"})
-            return
-        except Exception:
-            pass
+        params = {"session_id": f"eq.{session}"}
+        if user_id: params["user_id"] = f"eq.{user_id}"
+        supabase_request("DELETE", "conversation_memory", params=params)
+        return
     initialize_database()
     with connect() as connection:
-        connection.execute("DELETE FROM conversation_memory WHERE session_id = ?", (session,))
+        connection.execute("DELETE FROM conversation_memory WHERE session_id = ?" + (" AND user_id = ?" if user_id else ""), (session, user_id) if user_id else (session,))
 
 
 
 def row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
-    return dict(row)
+    result = dict(row)
+    if result.get("user_id") is None:
+        result.pop("user_id", None)
+    return result
 
 
 TOOL_DEFINITIONS = [
@@ -480,6 +609,7 @@ def create_task(
     due_date: Optional[str] = None,
     priority: str = "normal",
     subject: str = "General",
+    user_id: Optional[str] = None,
 ) -> dict[str, Any]:
     title, extracted_date = extract_calendar_date(title)
     title = _clean_item_title(title)
@@ -494,6 +624,8 @@ def create_task(
         "status": "pending",
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
+    if user_id:
+        task["user_id"] = user_id
     if use_supabase():
         try:
             result = supabase_request("POST", "tasks", json=task)
@@ -522,39 +654,50 @@ def create_task(
     initialize_database()
     with connect() as connection:
         connection.execute(
-            "INSERT INTO tasks (id, title, subject, due_date, priority, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            tuple(task.values()),
+            "INSERT INTO tasks (id, user_id, title, subject, due_date, priority, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (task["id"], task.get("user_id"), task["title"], task["subject"], task["due_date"], task["priority"], task["status"], task["created_at"]),
         )
     return task
 
 
-def get_tasks() -> list[dict[str, Any]]:
+def get_tasks(user_id: Optional[str] = None) -> list[dict[str, Any]]:
     if use_supabase():
-        return supabase_request("GET", "tasks", params={"select": "*", "order": "created_at.asc"})
+        params = {"select": "*", "order": "created_at.asc"}
+        if user_id: params["user_id"] = f"eq.{user_id}"
+        return supabase_request("GET", "tasks", params=params)
     initialize_database()
     with connect() as connection:
-        rows = connection.execute("SELECT * FROM tasks ORDER BY created_at").fetchall()
+        query = "SELECT * FROM tasks"
+        params = ()
+        if user_id:
+            query += " WHERE user_id = ?"
+            params = (user_id,)
+        rows = connection.execute(query + " ORDER BY created_at", params).fetchall()
     return [row_to_dict(row) for row in rows]
 
 
-def complete_task(task_id: str) -> dict[str, Any]:
-    task_id = find_task_id(task_id)
+def complete_task(task_id: str, user_id: Optional[str] = None) -> dict[str, Any]:
+    task_id = find_task_id(task_id, user_id) if user_id else find_task_id(task_id)
     if use_supabase():
-        result = supabase_request("PATCH", "tasks", params={"id": f"eq.{task_id}"}, json={"status": "completed"})
+        params = {"id": f"eq.{task_id}"}
+        if user_id: params["user_id"] = f"eq.{user_id}"
+        result = supabase_request("PATCH", "tasks", params=params, json={"status": "completed"})
         if result:
             return result[0]
         raise ValueError(f"Task not found: {task_id}")
     initialize_database()
     with connect() as connection:
-        connection.execute("UPDATE tasks SET status = 'completed' WHERE id = ?", (task_id,))
-        row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        condition = "id = ?" + (" AND user_id = ?" if user_id else "")
+        values = (task_id, user_id) if user_id else (task_id,)
+        connection.execute("UPDATE tasks SET status = 'completed' WHERE " + condition, values)
+        row = connection.execute("SELECT * FROM tasks WHERE " + condition, values).fetchone()
     if row is not None:
         return row_to_dict(row)
     raise ValueError(f"Task not found: {task_id}")
 
 
-def update_task(task_id: str, fields: dict[str, Any]) -> dict[str, Any]:
-    task_id = find_task_id(task_id)
+def update_task(task_id: str, fields: dict[str, Any], user_id: Optional[str] = None) -> dict[str, Any]:
+    task_id = find_task_id(task_id, user_id) if user_id else find_task_id(task_id)
     allowed = {key: value for key, value in fields.items() if key in {"title", "subject", "due_date", "priority", "status"}}
     if "title" in allowed:
         title, extracted_date = extract_calendar_date(str(allowed["title"]))
@@ -570,7 +713,9 @@ def update_task(task_id: str, fields: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("No updatable task fields supplied")
     if use_supabase():
         try:
-            result = supabase_request("PATCH", "tasks", params={"id": f"eq.{task_id}"}, json=allowed)
+            params = {"id": f"eq.{task_id}"}
+            if user_id: params["user_id"] = f"eq.{user_id}"
+            result = supabase_request("PATCH", "tasks", params=params, json=allowed)
         except ValueError as error:
             detail = str(error).lower()
             missing_subject_column = (
@@ -581,10 +726,12 @@ def update_task(task_id: str, fields: dict[str, Any]) -> dict[str, Any]:
                 raise
 
             legacy_fields = {key: value for key, value in allowed.items() if key != "subject"}
+            legacy_params = {"id": f"eq.{task_id}"}
+            if user_id: legacy_params["user_id"] = f"eq.{user_id}"
             result = supabase_request(
                 "PATCH",
                 "tasks",
-                params={"id": f"eq.{task_id}"},
+                params=legacy_params,
                 json=legacy_fields,
             )
             if result:
@@ -604,18 +751,20 @@ def update_task(task_id: str, fields: dict[str, Any]) -> dict[str, Any]:
     return row_to_dict(row)
 
 
-def delete_task(task_id: str) -> None:
-    task_id = find_task_id(task_id)
+def delete_task(task_id: str, user_id: Optional[str] = None) -> None:
+    task_id = find_task_id(task_id, user_id) if user_id else find_task_id(task_id)
     if use_supabase():
-        supabase_request("DELETE", "tasks", params={"id": f"eq.{task_id}"})
+        params = {"id": f"eq.{task_id}"}
+        if user_id: params["user_id"] = f"eq.{user_id}"
+        supabase_request("DELETE", "tasks", params=params)
         return
     initialize_database()
     with connect() as connection:
-        connection.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        connection.execute("DELETE FROM tasks WHERE id = ?" + (" AND user_id = ?" if user_id else ""), (task_id, user_id) if user_id else (task_id,))
 
 
 
-def create_reminder(title: str, remind_at: Optional[str] = None) -> dict[str, Any]:
+def create_reminder(title: str, remind_at: Optional[str] = None, user_id: Optional[str] = None) -> dict[str, Any]:
     title, extracted_date = extract_calendar_date(title)
     title = _clean_item_title(title)
     reminder = {
@@ -625,6 +774,8 @@ def create_reminder(title: str, remind_at: Optional[str] = None) -> dict[str, An
         "status": "pending",
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
+    if user_id:
+        reminder["user_id"] = user_id
     if use_supabase():
         try:
             result = supabase_request("POST", "reminders", json=reminder)
@@ -648,18 +799,18 @@ def create_reminder(title: str, remind_at: Optional[str] = None) -> dict[str, An
     initialize_database()
     with connect() as connection:
         connection.execute(
-            "INSERT INTO reminders (id, title, remind_at, status, created_at) VALUES (?, ?, ?, ?, ?)",
-            tuple(reminder.values()),
+            "INSERT INTO reminders (id, user_id, title, remind_at, status, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (reminder["id"], reminder.get("user_id"), reminder["title"], reminder["remind_at"], reminder["status"], reminder["created_at"]),
         )
     return reminder
 
 
-def complete_reminder(reminder_id: str) -> dict[str, Any]:
+def complete_reminder(reminder_id: str, user_id: Optional[str] = None) -> dict[str, Any]:
     if use_supabase():
         result = supabase_request(
             "PATCH",
             "reminders",
-            params={"id": f"eq.{reminder_id}"},
+            params={"id": f"eq.{reminder_id}", **({"user_id": f"eq.{user_id}"} if user_id else {})},
             json={"status": "completed"},
         )
         if result:
@@ -668,25 +819,24 @@ def complete_reminder(reminder_id: str) -> dict[str, Any]:
 
     initialize_database()
     with connect() as connection:
-        connection.execute(
-            "UPDATE reminders SET status = 'completed' WHERE id = ?",
-            (reminder_id,),
-        )
+        condition = "id = ?" + (" AND user_id = ?" if user_id else "")
+        values = (reminder_id, user_id) if user_id else (reminder_id,)
+        connection.execute("UPDATE reminders SET status = 'completed' WHERE " + condition, values)
         row = connection.execute(
-            "SELECT * FROM reminders WHERE id = ?",
-            (reminder_id,),
+            "SELECT * FROM reminders WHERE " + condition,
+            values,
         ).fetchone()
     if row is None:
         raise ValueError(f"Reminder not found: {reminder_id}")
     return row_to_dict(row)
 
 
-def delete_reminder(reminder_id: str) -> None:
+def delete_reminder(reminder_id: str, user_id: Optional[str] = None) -> None:
     if use_supabase():
         result = supabase_request(
             "DELETE",
             "reminders",
-            params={"id": f"eq.{reminder_id}", "select": "id"},
+            params={"id": f"eq.{reminder_id}", "select": "id", **({"user_id": f"eq.{user_id}"} if user_id else {})},
         )
         if not result:
             raise ValueError(f"Reminder not found: {reminder_id}")
@@ -694,17 +844,28 @@ def delete_reminder(reminder_id: str) -> None:
 
     initialize_database()
     with connect() as connection:
-        cursor = connection.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
+        condition = "id = ?" + (" AND user_id = ?" if user_id else "")
+        values = (reminder_id, user_id) if user_id else (reminder_id,)
+        cursor = connection.execute("DELETE FROM reminders WHERE " + condition, values)
+        if cursor.rowcount == 0:
+            raise ValueError(f"Reminder not found: {reminder_id}")
     if cursor.rowcount == 0:
         raise ValueError(f"Reminder not found: {reminder_id}")
 
 
-def get_schedule() -> list[dict[str, Any]]:
+def get_schedule(user_id: Optional[str] = None) -> list[dict[str, Any]]:
     if use_supabase():
-        return supabase_request("GET", "reminders", params={"select": "*", "order": "created_at.asc"})
+        params = {"select": "*", "order": "created_at.asc"}
+        if user_id: params["user_id"] = f"eq.{user_id}"
+        return supabase_request("GET", "reminders", params=params)
     initialize_database()
     with connect() as connection:
-        rows = connection.execute("SELECT * FROM reminders ORDER BY created_at").fetchall()
+        query = "SELECT * FROM reminders"
+        params = ()
+        if user_id:
+            query += " WHERE user_id = ?"
+            params = (user_id,)
+        rows = connection.execute(query + " ORDER BY created_at", params).fetchall()
     return [row_to_dict(row) for row in rows]
 
 
@@ -721,18 +882,21 @@ TOOL_HANDLERS = {
 }
 
 
-def call_tool(name: str, arguments: dict[str, Any]) -> Any:
+def call_tool(name: str, arguments: dict[str, Any], user_id: Optional[str] = None) -> Any:
     handler = TOOL_HANDLERS.get(name)
     if handler is None:
         raise ValueError(f"Unknown tool: {name}")
-    return handler(**arguments)
+    tool_arguments = dict(arguments)
+    if user_id and name in TOOL_HANDLERS:
+        tool_arguments["user_id"] = user_id
+    return handler(**tool_arguments)
 
 
-def find_task_id(search_term: str) -> str:
+def find_task_id(search_term: str, user_id: Optional[str] = None) -> str:
     term = search_term.strip().lower()
     if not term:
         return search_term
-    tasks = get_tasks()
+    tasks = get_tasks(user_id)
     for task in tasks:
         if task.get("id", "").lower() == term:
             return task["id"]

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useRef, useState } from 'react'
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { uid, todayISO, fmtDate, cap, parseLooseDate, speak } from '../utils.js'
 import { DEFAULT_SUBJECT_NAMES } from '../subjectConfig.js'
 
@@ -6,21 +6,30 @@ const STORAGE_KEY = 'kasarita_state_v3'
 const THEME_STORAGE_KEY = 'kasarita_theme'
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 const WS_BASE = API_BASE.replace(/^http/, 'ws') + '/ws'
+const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || ''
+const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || ''
+const DEFAULT_NOTIFICATION_PREFERENCES = {
+  enabled: true,
+  task: true,
+  reminder: true,
+  study: true,
+  reward: true
+}
 
 const AppContext = createContext(null)
 
 const INITIAL_ACHIEVEMENTS = [
-  { id: 'ach_1', name: 'First Study', description: 'Complete your first study session.', xpReward: 50, unlocked: true, icon: '🎓' },
+  { id: 'ach_1', name: 'First Study', description: 'Complete your first study session.', xpReward: 50, unlocked: false, icon: '🎓' },
   { id: 'ach_2', name: 'Task Crusher', description: 'Complete 5 tasks in total.', xpReward: 100, unlocked: false, icon: '⚡' },
   { id: 'ach_3', name: 'Deep Focus', description: 'Complete a 30-minute focus session.', xpReward: 75, unlocked: false, icon: '🧠' },
-  { id: 'ach_4', name: 'Streak Master', description: 'Maintain a 5-day study streak.', xpReward: 150, unlocked: true, icon: '🔥' },
+  { id: 'ach_4', name: 'Streak Master', description: 'Maintain a 5-day study streak.', xpReward: 150, unlocked: false, icon: '🔥' },
   { id: 'ach_5', name: 'Deadline Crusher', description: 'Complete 3 tasks before their due date.', xpReward: 100, unlocked: false, icon: '🎯' }
 ]
 
 const INITIAL_QUESTS = [
   { id: 'q_1', title: 'Complete 2 pending tasks', xpReward: 25, completed: false },
   { id: 'q_2', title: 'Focus study for 25 minutes', xpReward: 35, completed: false },
-  { id: 'q_3', title: 'Ask Kasarita AI a study question', xpReward: 20, completed: true }
+  { id: 'q_3', title: 'Ask Kasarita AI a study question', xpReward: 20, completed: false }
 ]
 
 function fromApiTask(task) {
@@ -62,27 +71,32 @@ function sampleMessages() {
 
 function defaultUserData() {
   return {
-    tasks: sampleTasks(),
-    events: sampleEvents(),
-    messages: sampleMessages(),
+    profileImage: null,
+    tasks: [],
+    events: [],
+    messages: [],
+    notifications: [],
+    dismissedNotificationKeys: [],
+    notificationPreferences: { ...DEFAULT_NOTIFICATION_PREFERENCES },
     gamification: {
-      xp: 1240,
-      streak: 6,
-      lastStudyDate: todayISO(),
+      xp: 0,
+      streak: 0,
+      lastStudyDate: null,
       achievements: INITIAL_ACHIEVEMENTS,
       quests: INITIAL_QUESTS,
       subjects: [...DEFAULT_SUBJECT_NAMES],
-      subjectTime: { Coding: 360, Database: 240, Networking: 180, Math: 120 }
+      subjectTime: {}
     }
   }
 }
 
 function defaultState() {
-  const demoUser = { id: 'u_demo', name: 'Student', email: 'student@email.com', password: 'pass' }
   return {
-    users: [demoUser],
-    currentUserId: demoUser.id,
-    data: { [demoUser.id]: defaultUserData() },
+    users: [],
+    currentUserId: null,
+    authToken: null,
+    refreshToken: null,
+    data: {},
     device: { connected: true, wakeWord: false, lastSync: new Date().toISOString() }
   }
 }
@@ -92,8 +106,13 @@ function loadState() {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (!raw) return defaultState()
     const parsed = JSON.parse(raw)
-    if (!parsed.data) parsed.data = {}
-    if (!parsed.currentUserId && parsed.users?.[0]) parsed.currentUserId = parsed.users[0].id
+    if (!parsed.data || !parsed.authToken || !parsed.refreshToken || parsed.users?.some((user) => user.password)) return defaultState()
+    parsed.data = Object.fromEntries(
+      Object.entries(parsed.data).map(([userId, data]) => [
+        userId,
+        { ...data, gamification: defaultUserData().gamification }
+      ])
+    )
     return parsed
   } catch (e) {
     console.warn('Kasarita: starting with default state.', e)
@@ -121,6 +140,62 @@ export function AppProvider({ children }) {
   const toastTimer = useRef(null)
   const wsRef = useRef(null)
   const pendingWebMessagesRef = useRef(new Map())
+  const progressSaveChainRef = useRef(Promise.resolve())
+  const refreshPromiseRef = useRef(null)
+
+  async function refreshAccessToken() {
+    if (!state.refreshToken) return null
+    if (!refreshPromiseRef.current) {
+      refreshPromiseRef.current = fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+        method: 'POST',
+        headers: { apikey: SUPABASE_ANON_KEY, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: state.refreshToken })
+      })
+        .then(async (response) => {
+          const payload = await response.json()
+          if (!response.ok || !payload.access_token) return null
+          setState((s) => ({
+            ...s,
+            authToken: payload.access_token,
+            refreshToken: payload.refresh_token || s.refreshToken
+          }))
+          return payload.access_token
+        })
+        .catch(() => null)
+        .finally(() => {
+          refreshPromiseRef.current = null
+        })
+    }
+    return refreshPromiseRef.current
+  }
+
+  async function authFetch(url, options = {}) {
+    const request = (token) => {
+      const headers = { ...(options.headers || {}) }
+      if (token) headers.Authorization = `Bearer ${token}`
+      return fetch(url, { ...options, headers })
+    }
+
+    let response = await request(state.authToken)
+    if (response.status === 401 && state.refreshToken) {
+      const accessToken = await refreshAccessToken()
+      if (accessToken) response = await request(accessToken)
+    }
+    return response
+  }
+
+  function syncProgress(progress) {
+    progressSaveChainRef.current = progressSaveChainRef.current
+      .catch(() => {})
+      .then(() => authFetch(`${API_BASE}/progress`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ progress })
+      }))
+      .catch((error) => {
+        console.warn('Kasarita: could not save study progress.', error)
+      })
+  }
 
   // Active Study Session Timer State
   const [studyTimer, setStudyTimer] = useState({
@@ -177,8 +252,148 @@ export function AppProvider({ children }) {
     currentUserRef.current = currentUser
   }, [currentUser])
 
+  function setProfileImage(profileImage) {
+    const user = currentUserRef.current
+    if (!user) return
+
+    setState((s) => {
+      const currentData = s.data[user.id] || defaultUserData()
+      return {
+        ...s,
+        data: {
+          ...s.data,
+          [user.id]: { ...currentData, profileImage }
+        }
+      }
+    })
+  }
+
+  const addNotification = useCallback((type, title, message, sourceKey = null) => {
+    const user = currentUserRef.current
+    if (!user) return
+
+    setState((s) => {
+      const currentData = s.data[user.id] || defaultUserData()
+      const preferences = {
+        ...DEFAULT_NOTIFICATION_PREFERENCES,
+        ...(currentData.notificationPreferences || {})
+      }
+      if (!preferences.enabled || !preferences[type]) return s
+
+      const notifications = currentData.notifications || []
+      if (sourceKey && (
+        notifications.some((item) => item.sourceKey === sourceKey) ||
+        (currentData.dismissedNotificationKeys || []).includes(sourceKey)
+      )) return s
+
+      const notification = {
+        id: uid(),
+        type,
+        title,
+        message,
+        createdAt: new Date().toISOString(),
+        read: false,
+        sourceKey
+      }
+      return {
+        ...s,
+        data: {
+          ...s.data,
+          [user.id]: {
+            ...currentData,
+            notifications: [notification, ...notifications].slice(0, 100),
+            notificationPreferences: preferences
+          }
+        }
+      }
+    })
+  }, [])
+
+  function setNotificationPreference(type, enabled) {
+    const user = currentUserRef.current
+    if (!user || !Object.prototype.hasOwnProperty.call(DEFAULT_NOTIFICATION_PREFERENCES, type)) return
+
+    setState((s) => {
+      const currentData = s.data[user.id] || defaultUserData()
+      return {
+        ...s,
+        data: {
+          ...s.data,
+          [user.id]: {
+            ...currentData,
+            notificationPreferences: {
+              ...DEFAULT_NOTIFICATION_PREFERENCES,
+              ...(currentData.notificationPreferences || {}),
+              [type]: enabled
+            }
+          }
+        }
+      }
+    })
+  }
+
+  function markNotificationRead(notificationId) {
+    const user = currentUserRef.current
+    if (!user) return
+    setState((s) => {
+      const currentData = s.data[user.id] || defaultUserData()
+      return {
+        ...s,
+        data: {
+          ...s.data,
+          [user.id]: {
+            ...currentData,
+            notifications: (currentData.notifications || []).map((item) =>
+              item.id === notificationId ? { ...item, read: true } : item
+            )
+          }
+        }
+      }
+    })
+  }
+
+  function markAllNotificationsRead() {
+    const user = currentUserRef.current
+    if (!user) return
+    setState((s) => {
+      const currentData = s.data[user.id] || defaultUserData()
+      return {
+        ...s,
+        data: {
+          ...s.data,
+          [user.id]: {
+            ...currentData,
+            notifications: (currentData.notifications || []).map((item) => ({ ...item, read: true }))
+          }
+        }
+      }
+    })
+  }
+
+  function deleteNotification(notificationId) {
+    const user = currentUserRef.current
+    if (!user) return
+    setState((s) => {
+      const currentData = s.data[user.id] || defaultUserData()
+      const notification = (currentData.notifications || []).find((item) => item.id === notificationId)
+      return {
+        ...s,
+        data: {
+          ...s.data,
+          [user.id]: {
+            ...currentData,
+            notifications: (currentData.notifications || []).filter((item) => item.id !== notificationId),
+            dismissedNotificationKeys: notification?.sourceKey
+              ? [...new Set([...(currentData.dismissedNotificationKeys || []), notification.sourceKey])].slice(-100)
+              : currentData.dismissedNotificationKeys || []
+          }
+        }
+      }
+    })
+  }
+
   // Calculate Level & Progress from XP
-  const xp = userData.gamification?.xp || 1240
+  const xp = userData.gamification?.xp || 0
   const level = Math.floor(xp / 250) + 1
   const currentLevelXp = xp % 250
   const xpToNextLevel = 250
@@ -187,11 +402,51 @@ export function AppProvider({ children }) {
     setState((s) => {
       const existing = s.data[userId] || defaultUserData()
       const next = fn({
+        profileImage: existing.profileImage || null,
         tasks: [...(existing.tasks || [])],
         events: [...(existing.events || [])],
         messages: [...(existing.messages || [])],
-        gamification: { ...existing.gamification }
+        notifications: [...(existing.notifications || [])],
+        dismissedNotificationKeys: [...(existing.dismissedNotificationKeys || [])],
+        notificationPreferences: {
+          ...DEFAULT_NOTIFICATION_PREFERENCES,
+          ...(existing.notificationPreferences || {})
+        },
+        gamification: {
+          ...existing.gamification,
+          achievements: [...(existing.gamification?.achievements || INITIAL_ACHIEVEMENTS)],
+          quests: [...(existing.gamification?.quests || INITIAL_QUESTS)],
+          subjectTime: { ...(existing.gamification?.subjectTime || {}) }
+        }
       })
+      const completedTasks = next.tasks.filter((task) => task.status === 'Done')
+      const studyMinutes = Object.values(next.gamification.subjectTime).reduce((sum, minutes) => sum + minutes, 0)
+      const onTimeTasks = completedTasks.filter((task) => task.due && task.completedOn && task.completedOn <= task.due)
+      const achievementChecks = [
+        studyMinutes > 0,
+        completedTasks.length >= 5,
+        studyMinutes >= 30,
+        (next.gamification.streak || 0) >= 5,
+        onTimeTasks.length >= 3
+      ]
+      next.gamification.achievements = next.gamification.achievements.map((achievement, index) => {
+        if (achievement.unlocked || !achievementChecks[index]) return achievement
+        next.gamification.xp = (next.gamification.xp || 0) + achievement.xpReward
+        showToast(`Achievement unlocked: ${achievement.name} (+${achievement.xpReward} XP)`)
+        return { ...achievement, unlocked: true }
+      })
+      const questChecks = [
+        completedTasks.length >= 2,
+        studyMinutes >= 25,
+        next.messages.some((message) => message.role === 'user')
+      ]
+      next.gamification.quests = next.gamification.quests.map((quest, index) => {
+        if (quest.completed || !questChecks[index]) return quest
+        next.gamification.xp = (next.gamification.xp || 0) + quest.xpReward
+        showToast(`Quest completed: ${quest.title} (+${quest.xpReward} XP)`)
+        return { ...quest, completed: true }
+      })
+      syncProgress(next.gamification)
       return { ...s, data: { ...s.data, [userId]: next } }
     })
   }
@@ -199,26 +454,26 @@ export function AppProvider({ children }) {
   function awardXp(amount, reason) {
     const user = currentUserRef.current
     if (!user) return
+    const oldXp = userData.gamification?.xp || 0
+    const newXp = oldXp + amount
+    const oldLevel = Math.floor(oldXp / 250) + 1
+    const newLevel = Math.floor(newXp / 250) + 1
     mutateUserData(user.id, (d) => {
-      const oldXp = d.gamification.xp || 0
-      const newXp = oldXp + amount
       d.gamification.xp = newXp
-      const oldLvl = Math.floor(oldXp / 250) + 1
-      const newLvl = Math.floor(newXp / 250) + 1
-
-      if (newLvl > oldLvl) {
-        showToast(`🎉 LEVEL UP! You reached Level ${newLvl}! (+${amount} XP)`)
-      } else {
-        showToast(`+${amount} XP earned: ${reason}`)
-      }
       return d
     })
+    if (newLevel > oldLevel) {
+      showToast(`🎉 LEVEL UP! You reached Level ${newLevel}! (+${amount} XP)`)
+      addNotification('reward', 'Level up!', `You reached Level ${newLevel} · +${amount} XP`)
+    } else {
+      showToast(`+${amount} XP earned: ${reason}`)
+    }
   }
 
   function reloadTasks() {
     const user = currentUserRef.current
     if (!user) return
-    fetch(`${API_BASE}/tasks`)
+    authFetch(`${API_BASE}/tasks`)
       .then((res) => (res.ok ? res.json() : Promise.reject()))
       .then(({ tasks }) => {
         if (Array.isArray(tasks)) {
@@ -231,8 +486,28 @@ export function AppProvider({ children }) {
       .catch(() => {})
   }
 
+  function reloadProgress() {
+    const user = currentUserRef.current
+    if (!user) return
+    authFetch(`${API_BASE}/progress`)
+      .then((res) => (res.ok ? res.json() : Promise.reject()))
+      .then(({ progress }) => {
+        setState((s) => ({
+          ...s,
+          data: {
+            ...s.data,
+            [user.id]: {
+              ...(s.data[user.id] || defaultUserData()),
+              gamification: progress || defaultUserData().gamification
+            }
+          }
+        }))
+      })
+      .catch((error) => console.warn('Kasarita: could not load study progress.', error))
+  }
+
   function reloadReminders() {
-    fetch(`${API_BASE}/reminders`)
+    authFetch(`${API_BASE}/reminders`)
       .then((res) => {
         if (!res.ok) throw new Error(`Reminder request failed with status ${res.status}`)
         return res.json()
@@ -252,7 +527,7 @@ export function AppProvider({ children }) {
 
   async function markReminderDone(reminderId) {
     try {
-      const response = await fetch(`${API_BASE}/reminders/${reminderId}`, { method: 'PATCH' })
+      const response = await authFetch(`${API_BASE}/reminders/${reminderId}`, { method: 'PATCH' })
       const payload = await response.json()
       if (!response.ok || payload.status !== 'ok') {
         throw new Error(payload.error || `Reminder update failed with status ${response.status}`)
@@ -269,7 +544,7 @@ export function AppProvider({ children }) {
 
   async function deleteReminder(reminderId) {
     try {
-      const response = await fetch(`${API_BASE}/reminders/${reminderId}`, { method: 'DELETE' })
+      const response = await authFetch(`${API_BASE}/reminders/${reminderId}`, { method: 'DELETE' })
       const payload = await response.json()
       if (!response.ok || payload.status !== 'ok') {
         throw new Error(payload.error || `Reminder deletion failed with status ${response.status}`)
@@ -283,8 +558,47 @@ export function AppProvider({ children }) {
   }
 
   useEffect(() => {
+    if (!currentUser) return
+
+    function checkDueNotifications() {
+      const today = todayISO()
+      const now = Date.now()
+      ;(userData.tasks || []).forEach((task) => {
+        if (task.status === 'Done' || !task.due || task.due > today) return
+        addNotification(
+          'task',
+          task.due < today ? 'Task overdue' : 'Task due today',
+          `${task.title} · ${task.priority || 'Normal'} priority`,
+          `task-due:${task.id}:${task.due}`
+        )
+      })
+
+      reminders.forEach((reminder) => {
+        if (reminder.status === 'completed' || !reminder.remind_at) return
+        const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(reminder.remind_at)
+        const remindAt = isDateOnly ? null : Date.parse(reminder.remind_at)
+        const isDue = isDateOnly
+          ? reminder.remind_at <= today
+          : Number.isFinite(remindAt) && remindAt <= now
+        if (!isDue) return
+        addNotification(
+          'reminder',
+          'Reminder due',
+          reminder.title,
+          `reminder-due:${reminder.id}:${reminder.remind_at}`
+        )
+      })
+    }
+
+    checkDueNotifications()
+    const interval = setInterval(checkDueNotifications, 60 * 1000)
+    return () => clearInterval(interval)
+  }, [currentUser?.id, userData.tasks, reminders, addNotification])
+
+  useEffect(() => {
     reloadTasks()
     reloadReminders()
+    reloadProgress()
   }, [currentUser?.id])
 
   const lastMsgRef = useRef({ role: '', content: '', time: 0 })
@@ -419,6 +733,7 @@ export function AppProvider({ children }) {
       secondsLeft: minutes * 60
     })
     showToast(`Started ${minutes}-minute focus session for ${subject}!`)
+    addNotification('study', 'Focus session started', `${subject} · ${minutes} minutes`)
   }
 
   function pauseStudySession() {
@@ -437,13 +752,20 @@ export function AppProvider({ children }) {
 
       // Check streak
       if (d.gamification.lastStudyDate !== todayISO()) {
-        d.gamification.streak = (d.gamification.streak || 0) + 1
+        const previous = d.gamification.lastStudyDate
+        const daysSincePrevious = previous
+          ? Math.round((Date.parse(`${todayISO()}T00:00:00Z`) - Date.parse(`${previous}T00:00:00Z`)) / 86400000)
+          : null
+        d.gamification.streak = daysSincePrevious === 1
+          ? (d.gamification.streak || 0) + 1
+          : 1
         d.gamification.lastStudyDate = todayISO()
       }
       return d
     })
 
     awardXp(25 + Math.floor(minutes / 2), `Completed ${minutes}m ${subject} study session`)
+    addNotification('study', 'Study session complete', `${subject} · ${minutes} minutes`)
     addMessage('assistant', `Awesome job! You completed a ${minutes}-minute ${subject} study session and earned XP!`, 'web')
   }
 
@@ -473,7 +795,7 @@ export function AppProvider({ children }) {
     if (!currentUser) return
     const localId = uid()
     const normalizedTask = { ...task, title: cap(task.title.trim()) }
-    fetch(`${API_BASE}/tasks`, {
+    authFetch(`${API_BASE}/tasks`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -521,7 +843,7 @@ export function AppProvider({ children }) {
     }))
 
     try {
-      const response = await fetch(`${API_BASE}/tasks/${id}`, {
+      const response = await authFetch(`${API_BASE}/tasks/${id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -557,7 +879,7 @@ export function AppProvider({ children }) {
     if (!task) return
     const isNowDone = task.status !== 'Done'
 
-    fetch(`${API_BASE}/tasks/${id}`, {
+    authFetch(`${API_BASE}/tasks/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ arguments: { status: isNowDone ? 'completed' : 'pending' } })
@@ -582,7 +904,7 @@ export function AppProvider({ children }) {
 
   function deleteTask(id) {
     if (!currentUser) return
-    fetch(`${API_BASE}/tasks/${id}`, { method: 'DELETE' }).catch(() => {})
+    authFetch(`${API_BASE}/tasks/${id}`, { method: 'DELETE' }).catch(() => {})
     mutateUserData(currentUser.id, (d) => {
       d.tasks = d.tasks.filter((t) => t.id !== id)
       return d
@@ -601,7 +923,7 @@ export function AppProvider({ children }) {
       wsRef.current.send(JSON.stringify({ text: message, source: 'web', session_id: currentUser.id }))
     } else {
       // Fallback: use HTTP /chat endpoint if WS is down
-      fetch(`${API_BASE}/chat`, {
+      authFetch(`${API_BASE}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: message, session_id: currentUser.id })
@@ -620,7 +942,7 @@ export function AppProvider({ children }) {
 
   function clearChatMemory() {
     if (!currentUser) return
-    fetch(`${API_BASE}/memory?session_id=${currentUser.id}`, { method: 'DELETE' }).catch(() => {})
+    authFetch(`${API_BASE}/memory`, { method: 'DELETE' }).catch(() => {})
     mutateUserData(currentUser.id, (d) => {
       d.messages = []
       return d
@@ -641,31 +963,106 @@ export function AppProvider({ children }) {
       return d
     })
     awardXp(quest.xpReward || 30, `Completed Quest: ${quest.title}`)
+    addNotification('reward', 'Quest completed', `${quest.title} · +${quest.xpReward || 30} XP`)
   }
 
-  function register(name, email, password) {
+  async function register(name, email, password) {
     email = email.trim().toLowerCase()
-    if (state.users.some((u) => u.email === email)) return { ok: false, error: 'Account already exists.' }
-    const newUser = { id: uid(), name: name.trim() || email.split('@')[0], email, password }
-    setState((s) => ({
-      ...s,
-      users: [...s.users, newUser],
-      data: { ...s.data, [newUser.id]: defaultUserData() },
-      currentUserId: newUser.id
-    }))
-    return { ok: true }
+    try {
+      const response = await fetch(`${SUPABASE_URL}/auth/v1/signup`, {
+        method: 'POST',
+        headers: { apikey: SUPABASE_ANON_KEY, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password, data: { full_name: name.trim() } })
+      })
+      const payload = await response.json()
+      if (!response.ok) {
+        const error = payload.msg || payload.error_description || 'Could not create account.'
+        if (error.toLowerCase().includes('rate limit')) {
+          return { ok: false, error: 'Supabase email limit reached. Wait before trying again, or disable email confirmation for local testing.' }
+        }
+        return { ok: false, error }
+      }
+      if (!payload.access_token) return { ok: true, message: 'Account created. Confirm your email, then sign in.' }
+      setState((s) => ({ ...s, users: [{ id: payload.user.id, name: name.trim(), email }], data: { ...s.data, [payload.user.id]: defaultUserData() }, currentUserId: payload.user.id, authToken: payload.access_token, refreshToken: payload.refresh_token || null }))
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, error: 'Could not reach the authentication service.' }
+    }
   }
 
-  function login(email, password) {
+  async function login(email, password) {
     email = email.trim().toLowerCase()
-    const found = state.users.find((u) => u.email === email && u.password === password)
-    if (!found) return { ok: false, error: 'Invalid email or password.' }
-    setState((s) => ({ ...s, currentUserId: found.id }))
-    return { ok: true }
+    try {
+      const response = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+        method: 'POST',
+        headers: { apikey: SUPABASE_ANON_KEY, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password })
+      })
+      const payload = await response.json()
+      if (!response.ok) {
+        const error = payload.error_description || payload.msg || 'Invalid email or password.'
+        if (error.toLowerCase().includes('email not confirmed')) {
+          return { ok: false, error: 'Please confirm your email address before signing in.' }
+        }
+        return { ok: false, error }
+      }
+      const user = { id: payload.user.id, name: payload.user.user_metadata?.full_name || email.split('@')[0], email }
+      setState((s) => ({ ...s, users: [user], data: { ...s.data, [user.id]: defaultUserData() }, currentUserId: user.id, authToken: payload.access_token, refreshToken: payload.refresh_token || null }))
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, error: 'Could not reach the authentication service.' }
+    }
+
+  }
+
+  async function enrollChip(chipUid) {
+    const response = await authFetch(`${API_BASE}/auth/chip/enroll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chip_uid: chipUid.trim() })
+    })
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload.detail || 'Card enrollment failed.')
+    return payload
+  }
+
+  async function loginWithChip() {
+    const start = await fetch(`${API_BASE}/auth/chip/login/start`, { method: 'POST' })
+    const challenge = await start.json()
+    if (!start.ok) throw new Error(challenge.detail || 'Could not start RFID sign-in.')
+
+    const deadline = Date.now() + (challenge.expires_in || 60) * 1000
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 750))
+      const response = await fetch(`${API_BASE}/auth/chip/login/status/${challenge.challenge_id}`)
+      const payload = await response.json()
+      if (response.status === 404 || response.status === 410) {
+        throw new Error(payload.detail || 'RFID sign-in expired.')
+      }
+      if (!response.ok) throw new Error(payload.detail || 'RFID sign-in failed.')
+      if (payload.status === 'authenticated') {
+        const user = {
+          id: payload.user.id,
+          name: payload.user.name || payload.user.email?.split('@')[0] || 'RFID Student',
+          email: payload.user.email || ''
+        }
+        setState((s) => ({
+          ...s,
+          users: [user],
+          data: { ...s.data, [user.id]: s.data[user.id] || defaultUserData() },
+          currentUserId: user.id,
+          authToken: payload.access_token,
+          refreshToken: payload.refresh_token || null
+        }))
+        setRoute('dashboard')
+        return { ok: true }
+      }
+    }
+    throw new Error('No linked card was detected before the sign-in window expired.')
   }
 
   function logout() {
-    setState((s) => ({ ...s, currentUserId: null }))
+    setState((s) => ({ ...s, currentUserId: null, authToken: null, refreshToken: null, users: [] }))
     setRoute('dashboard')
   }
 
@@ -690,6 +1087,17 @@ export function AppProvider({ children }) {
     closeModal: () => setModal({ type: null, payload: null }),
     toast,
     showToast,
+    notifications: userData.notifications || [],
+    notificationPreferences: {
+      ...DEFAULT_NOTIFICATION_PREFERENCES,
+      ...(userData.notificationPreferences || {})
+    },
+    setProfileImage,
+    setNotificationPreference,
+    addNotification,
+    markNotificationRead,
+    markAllNotificationsRead,
+    deleteNotification,
     studyTimer,
     startStudySession,
     pauseStudySession,
@@ -706,6 +1114,8 @@ export function AppProvider({ children }) {
     completeQuest,
     register,
     login,
+    loginWithChip,
+    enrollChip,
     logout
   }
 

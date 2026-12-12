@@ -1,7 +1,9 @@
 import io
 import logging
 import os
+import secrets
 import sqlite3
+import time
 import sys
 import wave
 from array import array
@@ -30,10 +32,16 @@ from .mcp import (
     add_memory_message,
     get_memory_messages,
     clear_memory,
+    enroll_chip,
+    verify_chip,
+    use_supabase,
+    get_study_progress,
+    save_study_progress,
 )
 
 load_dotenv()
-initialize_database()
+if not use_supabase():
+    initialize_database()
 logger = logging.getLogger(__name__)
 TTS_SAMPLE_RATE = 16000
 
@@ -75,6 +83,9 @@ manager = ConnectionManager()
 # ─────────────────────────────────────────────────────────────────────────────
 
 app = FastAPI(title="Kasarita Backend", version="0.1.0")
+chip_login_challenges: dict[str, dict[str, Any]] = {}
+chip_auth_sessions: dict[str, dict[str, Any]] = {}
+active_device_user: Optional[dict[str, Any]] = None
 
 app.add_middleware(
     CORSMiddleware,
@@ -156,19 +167,154 @@ def ensure_terminal_punctuation(text: str) -> str:
     return text
 
 
-async def _invoke_ai_tutor(question: str, session_id: str = "default") -> tuple[str, str]:
+async def _invoke_ai_tutor(question: str, session_id: str = "default", user_id: Optional[str] = None) -> tuple[str, str]:
     import inspect
     try:
         sig = inspect.signature(ask_ai_tutor)
         if len(sig.parameters) == 1:
             return await ask_ai_tutor(question)
-        return await ask_ai_tutor(question, session_id=session_id)
+        return await ask_ai_tutor(question, session_id=session_id, user_id=user_id)
     except Exception:
         return await ask_ai_tutor(question)
 
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+def current_user(request: Optional[Request]) -> dict[str, Any]:
+    if request is None:
+        return {"id": "local-user", "email": None}
+    authorization = request.headers.get("authorization", "")
+    device_token = request.headers.get("x-device-token", "")
+    configured_device_token = os.getenv("KASARITA_DEVICE_TOKEN", "")
+    if device_token and configured_device_token and device_token == configured_device_token:
+        if active_device_user:
+            return active_device_user
+    if authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+        session = chip_auth_sessions.get(token)
+        if session and session["expires_at"] > time.time():
+            return session["user"]
+        if session:
+            chip_auth_sessions.pop(token, None)
+    if not os.getenv("SUPABASE_URL") or not os.getenv("SUPABASE_KEY"):
+        return {"id": "local-user", "email": None}
+    if not authorization.lower().startswith("bearer ") and os.getenv("KASARITA_REQUIRE_AUTH", "false").lower() != "true":
+        return {"id": "local-user", "email": None}
+    if not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="A Supabase access token is required.")
+    token = authorization.split(" ", 1)[1].strip()
+    try:
+        response = httpx.get(
+            f"{os.environ['SUPABASE_URL'].rstrip('/')}/auth/v1/user",
+            headers={"apikey": os.environ["SUPABASE_KEY"], "Authorization": f"Bearer {token}"},
+            timeout=10,
+        )
+        response.raise_for_status()
+        user = response.json()
+    except httpx.HTTPError as error:
+        raise HTTPException(status_code=401, detail="Invalid or expired access token.") from error
+    return {"id": user["id"], "email": user.get("email")}
+
+
+class ChipRequest(BaseModel):
+    chip_uid: str = Field(min_length=4, max_length=32)
+
+
+class ProgressRequest(BaseModel):
+    progress: dict[str, Any]
+
+
+@app.get("/progress")
+def read_progress(request: Request):
+    user = current_user(request)
+    return {"progress": get_study_progress(user["id"])}
+
+
+@app.put("/progress")
+def write_progress(req: ProgressRequest, request: Request):
+    user = current_user(request)
+    return {"progress": save_study_progress(user["id"], req.progress)}
+
+
+@app.post("/auth/chip/login/start")
+def start_chip_login():
+    challenge_id = secrets.token_urlsafe(24)
+    chip_login_challenges[challenge_id] = {
+        "expires_at": time.time() + 60,
+        "user": None,
+    }
+    return {"challenge_id": challenge_id, "expires_in": 60}
+
+
+@app.get("/auth/chip/login/status/{challenge_id}")
+def chip_login_status(challenge_id: str):
+    challenge = chip_login_challenges.get(challenge_id)
+    if not challenge:
+        raise HTTPException(status_code=404, detail="RFID login challenge not found.")
+    if challenge["expires_at"] <= time.time():
+        chip_login_challenges.pop(challenge_id, None)
+        raise HTTPException(status_code=410, detail="RFID login challenge expired.")
+    if not challenge["user"]:
+        return {"status": "pending"}
+
+    token = secrets.token_urlsafe(32)
+    chip_auth_sessions[token] = {
+        "user": challenge["user"],
+        "expires_at": time.time() + 3600,
+    }
+    chip_login_challenges.pop(challenge_id, None)
+    return {"status": "authenticated", "access_token": token, "user": challenge["user"]}
+
+
+@app.post("/auth/chip/enroll")
+def enroll_user_chip(req: ChipRequest, request: Request):
+    user = current_user(request)
+    try:
+        return {"status": "ok", "chip": enroll_chip(user["id"], req.chip_uid)}
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/auth/chip/verify")
+def verify_user_chip(req: ChipRequest):
+    global active_device_user
+    try:
+        user_id = verify_chip(req.chip_uid)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Chip is not enrolled.")
+    user = {"id": user_id, "email": None, "name": None}
+    if os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_KEY"):
+        try:
+            profile_response = httpx.get(
+                f"{os.environ['SUPABASE_URL'].rstrip('/')}/auth/v1/admin/users/{user_id}",
+                headers={
+                    "apikey": os.environ["SUPABASE_KEY"],
+                    "Authorization": f"Bearer {os.environ['SUPABASE_KEY']}",
+                },
+                timeout=10,
+            )
+            profile_response.raise_for_status()
+            profile = profile_response.json()
+            metadata = profile.get("user_metadata") or {}
+            user["email"] = profile.get("email")
+            user["name"] = metadata.get("full_name")
+        except httpx.HTTPError:
+            logger.warning("Could not load Supabase profile for RFID user %s.", user_id)
+    for challenge in chip_login_challenges.values():
+        if challenge["expires_at"] > time.time() and challenge["user"] is None:
+            challenge["user"] = user
+            break
+    device_token = secrets.token_urlsafe(32)
+    chip_auth_sessions[device_token] = {
+        "user": user,
+        "expires_at": time.time() + 3600,
+    }
+    active_device_user = user
+    return {"status": "ok", "user_id": user_id, "access_token": device_token}
 
 @app.post("/tts")
 async def text_to_speech(req: TTSRequest):
@@ -191,7 +337,8 @@ async def text_to_speech(req: TTSRequest):
     )
 
 @app.post("/chat", response_model=ChatResponse)
-async def chat(req: ChatRequest):
+async def chat(req: ChatRequest, request: Request):
+    user = current_user(request)
     source = "esp32" if (req.device_id and "esp" in req.device_id.lower()) else "web"
     session_id = req.session_id or req.device_id or "default"
 
@@ -200,7 +347,7 @@ async def chat(req: ChatRequest):
     if command is not None:
         tool_name, arguments = command
         try:
-            result = call_tool(tool_name, arguments)
+            result = call_tool(tool_name, arguments, user["id"])
             if tool_name == "create_task":
                 title = arguments.get("title", "task")
                 due = format_calendar_date(result.get("due_date"))
@@ -263,7 +410,7 @@ async def chat(req: ChatRequest):
         })
         return ChatResponse(reply=fallback_reply, status="ok", intent=intent, device_id=req.device_id)
 
-    ai_status, reply = await _invoke_ai_tutor(req.text, session_id=session_id)
+    ai_status, reply = await _invoke_ai_tutor(req.text, session_id=user["id"], user_id=user["id"])
     if ai_status == "answered":
         await manager.broadcast({
             "reply": reply,
@@ -293,7 +440,8 @@ async def chat(req: ChatRequest):
     return ChatResponse(reply=fallback_reply, status="ok", intent=intent, device_id=req.device_id)
 
 @app.post("/ask", response_model=AskResponse)
-async def ask(req: AskRequest):
+async def ask(req: AskRequest, request: Request):
+    user = current_user(request)
     question = req.question.strip()
     if not question:
         return AskResponse(
@@ -302,13 +450,13 @@ async def ask(req: AskRequest):
             device_id=req.device_id,
         )
 
-    session_id = req.session_id or req.device_id or "default"
-    status, answer = await _invoke_ai_tutor(question, session_id=session_id)
+    session_id = user["id"]
+    status, answer = await _invoke_ai_tutor(question, session_id=session_id, user_id=user["id"])
     return AskResponse(status=status, answer=answer, device_id=req.device_id)
 
 
 
-async def ask_ai_tutor(question: str, session_id: str = "default") -> tuple[str, str]:
+async def ask_ai_tutor(question: str, session_id: str = "default", user_id: Optional[str] = None) -> tuple[str, str]:
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
         return "not_configured", "AI tutoring is not configured yet. Set OPENAI_API_KEY in the backend environment."
@@ -317,7 +465,7 @@ async def ask_ai_tutor(question: str, session_id: str = "default") -> tuple[str,
     model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 
     # Retrieve recent conversation memory
-    history = get_memory_messages(session_id, limit=8)
+    history = get_memory_messages(session_id, limit=8, user_id=user_id)
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     for msg in history:
         messages.append({"role": msg["role"], "content": msg["content"]})
@@ -356,8 +504,8 @@ async def ask_ai_tutor(question: str, session_id: str = "default") -> tuple[str,
         return "error", f"I could not reach the AI tutor: {error}"
 
     # Store turn into memory
-    add_memory_message(session_id, "user", question)
-    add_memory_message(session_id, "assistant", answer)
+    add_memory_message(session_id, "user", question, user_id=user_id)
+    add_memory_message(session_id, "assistant", answer, user_id=user_id)
 
     return "answered", answer
 
@@ -416,7 +564,7 @@ async def ai_route_and_execute(transcript: str, bytes_received: int, device_id: 
             tool_name = call_info["name"]
             arguments_str = call_info.get("arguments", "{}")
             arguments = json.loads(arguments_str) if isinstance(arguments_str, str) else arguments_str
-            result = call_tool(tool_name, arguments)
+            result = call_tool(tool_name, arguments, user["id"])
             action = {"tool": tool_name, "result": result}
             if tool_name == "create_task":
                 title = arguments.get("title", "task")
@@ -480,63 +628,72 @@ def list_mcp_tools():
     return {"tools": TOOL_DEFINITIONS}
 
 @app.post("/mcp/call")
-def call_mcp_tool(req: ToolCallRequest):
+def call_mcp_tool(req: ToolCallRequest, request: Request):
+    user = current_user(request)
     try:
-        result = call_tool(req.name, req.arguments)
+        result = call_tool(req.name, req.arguments, user["id"])
     except (TypeError, ValueError) as error:
         return {"status": "error", "tool": req.name, "error": str(error)}
     return {"status": "ok", "tool": req.name, "result": result}
 
 @app.get("/tasks")
-def list_tasks():
-    return {"tasks": get_tasks()}
+def list_tasks(request: Request):
+    user = current_user(request)
+    return {"tasks": get_tasks(user["id"])}
 
 @app.get("/reminders")
-def list_reminders():
-    return {"reminders": get_schedule()}
+def list_reminders(request: Request):
+    user = current_user(request)
+    return {"reminders": get_schedule(user["id"])}
 
 @app.patch("/reminders/{reminder_id}")
-def mark_reminder_done(reminder_id: str):
+def mark_reminder_done(reminder_id: str, request: Request):
+    user = current_user(request)
     try:
-        result = call_tool("complete_reminder", {"reminder_id": reminder_id})
+        result = call_tool("complete_reminder", {"reminder_id": reminder_id}, user["id"])
     except (TypeError, ValueError) as error:
         return {"status": "error", "error": str(error)}
     return {"status": "ok", "reminder": result}
 
 @app.delete("/reminders/{reminder_id}")
-def remove_reminder(reminder_id: str):
+def remove_reminder(reminder_id: str, request: Request):
+    user = current_user(request)
     try:
-        call_tool("delete_reminder", {"reminder_id": reminder_id})
+        call_tool("delete_reminder", {"reminder_id": reminder_id}, user["id"])
     except (TypeError, ValueError) as error:
         return {"status": "error", "error": str(error)}
     return {"status": "ok", "reminder_id": reminder_id}
 
 @app.post("/tasks")
-def create_task_endpoint(req: TaskRequest):
+def create_task_endpoint(req: TaskRequest, request: Request):
+    user = current_user(request)
     try:
-        result = call_tool("create_task", req.arguments)
+        result = call_tool("create_task", req.arguments, user["id"])
     except (TypeError, ValueError) as error:
         return {"status": "error", "error": str(error)}
     return {"status": "ok", "task": result}
 
 @app.patch("/tasks/{task_id}")
-def update_task_endpoint(task_id: str, req: TaskRequest):
+def update_task_endpoint(task_id: str, req: TaskRequest, request: Request):
+    user = current_user(request)
     try:
-        result = call_tool("update_task", {"task_id": task_id, "fields": req.arguments})
+        result = call_tool("update_task", {"task_id": task_id, "fields": req.arguments}, user["id"])
     except (TypeError, ValueError) as error:
         return {"status": "error", "error": str(error)}
     return {"status": "ok", "task": result}
 
 @app.delete("/tasks/{task_id}")
-def delete_task_endpoint(task_id: str):
+def delete_task_endpoint(task_id: str, request: Request):
+    user = current_user(request)
     try:
-        call_tool("delete_task", {"task_id": task_id})
+        call_tool("delete_task", {"task_id": task_id}, user["id"])
     except (TypeError, ValueError) as error:
         return {"status": "error", "error": str(error)}
     return {"status": "ok", "task_id": task_id}
 
 @app.post("/audio", response_model=AudioResponse)
 async def audio(request: Request):
+    user = current_user(request)
     content_type = request.headers.get("content-type", "")
     if content_type.split(";", 1)[0].lower() != "audio/pcm":
         return AudioResponse(
@@ -585,7 +742,7 @@ async def audio(request: Request):
     if command is not None:
         tool_name, arguments = command
         try:
-            result = call_tool(tool_name, arguments)
+            result = call_tool(tool_name, arguments, user["id"])
         except (TypeError, ValueError) as error:
             return AudioResponse(
                 status="error",
@@ -621,7 +778,7 @@ async def audio(request: Request):
             reply_text = action["result"].get("title", "Done") if isinstance(action["result"], dict) else "Done"
 
         reply_text = clean_for_speech(reply_text) or reply_text
-        session_id = request.headers.get("x-device-id") or "esp32"
+        session_id = user["id"]
         add_memory_message(session_id, "user", transcript)
         add_memory_message(session_id, "assistant", reply_text)
 
@@ -644,7 +801,7 @@ async def audio(request: Request):
         })
         return resp
 
-    ai_result = await ai_route_and_execute(transcript, len(audio_bytes), request.headers.get("x-device-id"))
+    ai_result = await ai_route_and_execute(transcript, len(audio_bytes), user["id"])
     if ai_result is not None:
         broadcast_answer = ai_result.answer or ai_result.message
         await manager.broadcast({
@@ -656,8 +813,8 @@ async def audio(request: Request):
         })
         return ai_result
 
-    session_id = request.headers.get("x-device-id") or "esp32"
-    ai_status, answer = await _invoke_ai_tutor(transcript, session_id=session_id)
+    session_id = user["id"]
+    ai_status, answer = await _invoke_ai_tutor(transcript, session_id=session_id, user_id=user["id"])
     resp = AudioResponse(
         status=ai_status,
         message="Speech recognized and answered." if ai_status == "answered" else answer,
@@ -745,14 +902,18 @@ def synthesize_speech_pcm(text: str) -> bytes:
 
 
 @app.get("/memory")
-def get_memory_endpoint(session_id: str = "default", limit: int = 20):
-    return {"session_id": session_id, "messages": get_memory_messages(session_id, limit=limit)}
+def get_memory_endpoint(request: Request, session_id: str = "default", limit: int = 20):
+    user = current_user(request)
+    target_session = session_id if user["id"] == "local-user" else user["id"]
+    return {"session_id": target_session, "messages": get_memory_messages(target_session, limit=limit, user_id=None if user["id"] == "local-user" else user["id"])}
 
 
 @app.delete("/memory")
-def clear_memory_endpoint(session_id: str = "default"):
-    clear_memory(session_id)
-    return {"status": "ok", "message": f"Cleared memory for {session_id}"}
+def clear_memory_endpoint(request: Request, session_id: str = "default"):
+    user = current_user(request)
+    target_session = session_id if user["id"] == "local-user" else user["id"]
+    clear_memory(target_session, user_id=None if user["id"] == "local-user" else user["id"])
+    return {"status": "ok", "message": f"Cleared memory for {target_session}"}
 
 
 @lru_cache(maxsize=1)
@@ -801,7 +962,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 continue
 
             if interpret_command(text) is not None:
-                await chat(ChatRequest(text=text, device_id=device_id, session_id=session_id))
+                await chat(ChatRequest(text=text, device_id=device_id, session_id=session_id), None)
                 continue
 
             ai_status, reply = await _invoke_ai_tutor(text, session_id=session_id)

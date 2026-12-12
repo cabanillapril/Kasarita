@@ -8,6 +8,14 @@ Current stage: **working voice assistant prototype with flexible task voice cont
 
 The device can record speech, send it to the backend, transcribe it with Whisper, route flexible natural commands to MCP task tools (handling transcription punctuation artifacts), and send student questions to the Groq AI tutor (`groq/compound-mini`).
 
+Authentication and ownership work is now implemented as an integration slice:
+
+- Supabase Auth sessions replace browser-stored passwords.
+- Authenticated API requests use bearer tokens and backend ownership filters.
+- Tasks, reminders, and conversation memory support `user_id` ownership.
+- RC522 UID values are hashed before storage and can be verified through the backend.
+- The backend retains local prototype fallback when Supabase is not configured. Set `KASARITA_REQUIRE_AUTH=true` for strict protected deployment.
+
 
 ## Completed Milestones
 
@@ -172,6 +180,17 @@ Storage behavior:
 - If `SUPABASE_URL` and `SUPABASE_KEY` are both set, MCP tools use Supabase.
 - If either Supabase value is missing, MCP tools use local SQLite.
 - The Supabase schema must be run from `backend/supabase_schema.sql` in the Supabase SQL Editor.
+
+### 11. Authentication and RC522 setup
+
+1. Run `backend/supabase_schema.sql` in the Supabase SQL Editor.
+2. Copy `frontend/.env.example` to `frontend/.env` and set the Supabase URL and anon key.
+3. Set `CHIP_HASH_PEPPER` in `backend/.env` to a random secret.
+4. For strict deployment, set `KASARITA_REQUIRE_AUTH=true`.
+5. Wire the RC522 using SPI and the GPIO values in `include/pins.h`; the default SS pin is 10 and reset pin is 9.
+6. Log in through the web app, then enroll a card with an authenticated `POST /auth/chip/enroll` request.
+
+The RC522 endpoint verifies a card identity but does not make the card an unprotected password replacement. Keep password recovery enabled because a card UID can be copied.
 
 ## How To Run
 

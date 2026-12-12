@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useRef, useState } from 'react'
 import { useApp } from '../context/store.jsx'
 import {
   Settings as SettingsIcon, User, Bell, Wifi, Cpu, Moon, Volume2,
@@ -6,13 +6,14 @@ import {
   BookOpen, Pencil, Plus, Check, X
 } from 'lucide-react'
 import { DEFAULT_SUBJECT_NAMES } from '../subjectConfig.js'
+import Modal from '../components/Modal.jsx'
 
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 
-function Section({ title, icon, children }) {
+function Section({ title, icon, children, tourId }) {
   return (
-    <div className="glass-card settings-section">
+    <div className="glass-card settings-section" data-tour={tourId}>
       <h3 style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', marginBottom: '1.5rem', fontSize: '1.05rem' }}>
         <span style={{ color: 'var(--accent-violet)' }}>{icon}</span>
         {title}
@@ -43,18 +44,69 @@ function Toggle({ checked, onChange, id }) {
   )
 }
 
+function resizeProfileImage(file) {
+  return new Promise((resolve, reject) => {
+    const imageUrl = URL.createObjectURL(file)
+    const image = new Image()
+    const releaseImageUrl = () => URL.revokeObjectURL(imageUrl)
+
+    image.onload = () => {
+      try {
+        const scale = Math.min(1, 256 / Math.max(image.naturalWidth, image.naturalHeight))
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.max(1, Math.round(image.naturalWidth * scale))
+        canvas.height = Math.max(1, Math.round(image.naturalHeight * scale))
+        const context = canvas.getContext('2d')
+        if (!context) throw new Error('Image processing is unavailable.')
+
+        context.fillStyle = '#ffffff'
+        context.fillRect(0, 0, canvas.width, canvas.height)
+        context.drawImage(image, 0, 0, canvas.width, canvas.height)
+        resolve(canvas.toDataURL('image/jpeg', 0.82))
+      } catch (error) {
+        reject(error)
+      } finally {
+        releaseImageUrl()
+      }
+    }
+
+    image.onerror = () => {
+      releaseImageUrl()
+      reject(new Error('The selected file could not be opened as an image.'))
+    }
+    image.src = imageUrl
+  })
+}
+
 export default function Settings() {
-  const { currentUser, state, userData, logout, showToast, theme, setTheme, updateSubjects } = useApp()
+  const {
+    currentUser,
+    state,
+    userData,
+    logout,
+    showToast,
+    setProfileImage,
+    theme,
+    setTheme,
+    updateSubjects,
+    enrollChip,
+    notificationPreferences,
+    setNotificationPreference
+  } = useApp()
   const [deviceStatus, setDeviceStatus] = useState(state?.device || { connected: false })
   const [checking, setChecking] = useState(false)
   const [newSubject, setNewSubject] = useState('')
   const [editingSubject, setEditingSubject] = useState(null)
   const [subjectDraft, setSubjectDraft] = useState('')
+  const [chipUid, setChipUid] = useState('')
+  const [enrollingChip, setEnrollingChip] = useState(false)
+  const [confirmLogout, setConfirmLogout] = useState(false)
+  const [processingProfileImage, setProcessingProfileImage] = useState(false)
+  const profileImageInputRef = useRef(null)
 
   // Local preferences state
   const [prefs, setPrefs] = useState({
     soundEnabled: true,
-    notifications: true,
     autoSync: true,
     xpAnimations: true,
     compactView: false
@@ -67,6 +119,33 @@ export default function Settings() {
 
   function setPref(key, val) {
     setPrefs((p) => ({ ...p, [key]: val }))
+  }
+
+  async function handleProfileImageChange(event) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      showToast('Choose a JPG, PNG, or WebP image.')
+      return
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      showToast('Choose an image smaller than 5 MB.')
+      return
+    }
+
+    setProcessingProfileImage(true)
+    try {
+      const imageData = await resizeProfileImage(file)
+      setProfileImage(imageData)
+      showToast('Profile picture updated.')
+    } catch (error) {
+      console.warn('Kasarita: could not process profile picture.', error)
+      showToast('Could not load that picture. Choose a valid JPG, PNG, or WebP image.')
+    } finally {
+      setProcessingProfileImage(false)
+    }
   }
 
   function addSubject(event) {
@@ -108,6 +187,21 @@ export default function Settings() {
     }
     if (updateSubjects(subjects.filter((subject) => subject !== name))) {
       showToast(`${name} removed from focus choices. Study history remains in Progress.`)
+    }
+  }
+
+  async function submitChipEnrollment(event) {
+    event.preventDefault()
+    if (!chipUid.trim()) return
+    setEnrollingChip(true)
+    try {
+      await enrollChip(chipUid)
+      setChipUid('')
+      showToast('RFID card enrolled successfully.')
+    } catch (error) {
+      showToast(error.message || 'Could not enroll RFID card.')
+    } finally {
+      setEnrollingChip(false)
     }
   }
 
@@ -165,30 +259,93 @@ export default function Settings() {
       </div>
 
       {/* Profile Section */}
-      <Section title="Student Profile" icon={<User size={18} />}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '1.5rem', marginBottom: '1.5rem' }}>
+      <Section title="Student Profile" icon={<User size={18} />} tourId="settings-profile">
+        <div className="profile-picture-setting">
           <div className="user-avatar" style={{ width: '64px', height: '64px', fontSize: '1.6rem', borderRadius: '50%', background: 'var(--gradient-xp)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'white', fontWeight: '800' }}>
-            {user.name?.charAt(0).toUpperCase()}
+            {userData?.profileImage
+              ? <img className="user-avatar-image" src={userData.profileImage} alt="" />
+              : user.name?.charAt(0).toUpperCase()}
           </div>
-          <div>
+          <div className="profile-picture-details">
             <div style={{ fontWeight: '700', fontSize: '1.2rem' }}>{user.name}</div>
             <div style={{ color: 'var(--text-muted)', fontSize: '0.9rem' }}>{user.email}</div>
             <div style={{ color: 'var(--accent-amber)', fontSize: '0.8rem', fontWeight: '600', marginTop: '0.2rem' }}>🎓 Student Account</div>
+            <div className="profile-picture-actions">
+              <input
+                ref={profileImageInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                onChange={handleProfileImageChange}
+                hidden
+              />
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => profileImageInputRef.current?.click()}
+                disabled={processingProfileImage}
+              >
+                <User size={14} />
+                {processingProfileImage ? 'Processing...' : userData?.profileImage ? 'Change picture' : 'Add picture'}
+              </button>
+              {userData?.profileImage && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => {
+                    setProfileImage(null)
+                    showToast('Profile picture removed.')
+                  }}
+                  disabled={processingProfileImage}
+                >
+                  Remove picture
+                </button>
+              )}
+            </div>
+            <p className="profile-picture-hint">JPG, PNG, or WebP up to 5 MB. Stored locally for this account.</p>
           </div>
         </div>
         <div style={{ display: 'flex', gap: '0.75rem' }}>
           <button className="btn btn-ghost" id="edit-profile-btn" style={{ fontSize: '0.85rem' }}>
             <User size={14} /> Edit Profile
           </button>
-          <button className="btn btn-ghost" id="logout-btn" onClick={logout} style={{ fontSize: '0.85rem', color: 'var(--accent-rose)' }}>
+          <button className="btn btn-ghost" id="logout-btn" onClick={() => setConfirmLogout(true)} style={{ fontSize: '0.85rem', color: 'var(--accent-rose)' }}>
             Sign Out
           </button>
         </div>
       </Section>
+      {confirmLogout && (
+        <Modal title="Sign out?" onClose={() => setConfirmLogout(false)}>
+          <p className="confirm-copy">Are you sure you want to sign out of Kasarita?</p>
+          <div className="confirm-actions">
+            <button className="btn btn-ghost" onClick={() => setConfirmLogout(false)}>Cancel</button>
+            <button className="btn btn-accent" onClick={logout}>Sign out</button>
+          </div>
+        </Modal>
+      )}
+
+      <Section title="RFID Card" icon={<Shield size={18} />} tourId="settings-device">
+        <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem', marginBottom: '1rem' }}>
+          Scan the card with the ESP32 and copy its UID from the serial monitor.
+        </p>
+        <form onSubmit={submitChipEnrollment} style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
+          <input
+            value={chipUid}
+            onChange={(event) => setChipUid(event.target.value)}
+            placeholder="Example: A1B2C3D4"
+            minLength={4}
+            maxLength={32}
+            required
+            style={{ flex: '1 1 220px' }}
+          />
+          <button type="submit" className="btn btn-accent" disabled={enrollingChip}>
+            {enrollingChip ? 'Enrolling...' : 'Enroll card'}
+          </button>
+        </form>
+      </Section>
 
       <div className="grid-2">
         {/* Preferences */}
-        <Section title="App Preferences" icon={<Moon size={18} />}>
+        <Section title="App Preferences" icon={<Moon size={18} />} tourId="settings-preferences">
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0rem' }}>
             <SettingRow label="Dark Mode" desc="Use a darker color palette">
               <Toggle id="dark-mode-toggle" checked={theme === 'dark'} onChange={(enabled) => setTheme(enabled ? 'dark' : 'light')} />
@@ -197,7 +354,11 @@ export default function Settings() {
               <Toggle id="sound-toggle" checked={prefs.soundEnabled} onChange={(v) => setPref('soundEnabled', v)} />
             </SettingRow>
             <SettingRow label="Notifications" desc="Task reminders and alerts">
-              <Toggle id="notif-toggle" checked={prefs.notifications} onChange={(v) => setPref('notifications', v)} />
+              <Toggle
+                id="notif-toggle"
+                checked={notificationPreferences.enabled}
+                onChange={(enabled) => setNotificationPreference('enabled', enabled)}
+              />
             </SettingRow>
             <SettingRow label="Auto-sync Tasks" desc="Sync tasks with backend on load">
               <Toggle id="sync-toggle" checked={prefs.autoSync} onChange={(v) => setPref('autoSync', v)} />
@@ -214,14 +375,33 @@ export default function Settings() {
         {/* Notifications */}
         <Section title="Notifications & Audio" icon={<Bell size={18} />}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0rem' }}>
-            <SettingRow label="Task Due Reminders" desc="Notify 1 hour before due date">
-              <Toggle id="remind-task-toggle" checked={true} onChange={() => {}} />
+            <SettingRow label="Task Due Reminders" desc="Notify once when a task reaches its due date">
+              <Toggle
+                id="remind-task-toggle"
+                checked={notificationPreferences.task}
+                onChange={(enabled) => setNotificationPreference('task', enabled)}
+              />
             </SettingRow>
-            <SettingRow label="Study Session Alerts" desc="Session start and end chimes">
-              <Toggle id="remind-study-toggle" checked={true} onChange={() => {}} />
+            <SettingRow label="Scheduled Reminders" desc="Notify when a saved reminder is due">
+              <Toggle
+                id="remind-scheduled-toggle"
+                checked={notificationPreferences.reminder}
+                onChange={(enabled) => setNotificationPreference('reminder', enabled)}
+              />
             </SettingRow>
-            <SettingRow label="XP Level Up" desc="Celebrate when you reach a new level">
-              <Toggle id="remind-xp-toggle" checked={true} onChange={() => {}} />
+            <SettingRow label="Study Session Alerts" desc="Notify when focus sessions start or finish">
+              <Toggle
+                id="remind-study-toggle"
+                checked={notificationPreferences.study}
+                onChange={(enabled) => setNotificationPreference('study', enabled)}
+              />
+            </SettingRow>
+            <SettingRow label="XP & Reward Alerts" desc="Notify about level-ups and completed quests">
+              <Toggle
+                id="remind-reward-toggle"
+                checked={notificationPreferences.reward}
+                onChange={(enabled) => setNotificationPreference('reward', enabled)}
+              />
             </SettingRow>
             <SettingRow label="Voice Volume" desc="TTS response volume">
               <select className="filter-select" id="volume-select" defaultValue="medium" style={{ width: '110px' }}>
@@ -234,7 +414,7 @@ export default function Settings() {
         </Section>
       </div>
 
-      <Section title="Subjects" icon={<BookOpen size={18} />}>
+      <Section title="Subjects" icon={<BookOpen size={18} />} tourId="settings-subjects">
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
           {subjects.map((subject) => (
             <div key={subject} className="setting-row" style={{ gap: '0.75rem' }}>
@@ -312,7 +492,7 @@ export default function Settings() {
 
       <div className="grid-2">
         {/* Backend Connection */}
-        <Section title="Backend & API" icon={<Wifi size={18} />}>
+        <Section title="Backend & API" icon={<Wifi size={18} />} tourId="settings-device-status">
           <div style={{ padding: '1rem', background: 'rgba(15,23,42,0.5)', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-card)', marginBottom: '1rem' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>Backend URL</div>

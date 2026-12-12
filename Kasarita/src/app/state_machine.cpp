@@ -5,6 +5,7 @@
 #include "../hardware/display.h"
 #include "../hardware/microphone.h"
 #include "../hardware/speaker.h"
+#include "../hardware/rfid.h"
 
 #include <Arduino.h>
 #include <stdlib.h>
@@ -16,11 +17,28 @@ void stateMachineUpdate()
     switch (current)
     {
         case IDLE:
+        {
+            String uid;
+            if (rfidReadUid(uid)) {
+                String response;
+                displayText("Checking card...");
+                if (verifyChipWithBackend(uid, response)) {
+                    displayText("Card accepted");
+                    playTone(880, 120);
+                } else {
+                    displayText("Card not enrolled");
+                    playTone(220, 180);
+                }
+                delay(1200);
+                displayText("Ready");
+                break;
+            }
             if (buttonIsDown())
             {
                 current = LISTENING;
             }
             break;
+        }
 
         case LISTENING:
         {

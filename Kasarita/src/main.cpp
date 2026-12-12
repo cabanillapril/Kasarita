@@ -5,6 +5,7 @@
 #include "hardware/button.h"
 #include "hardware/microphone.h"
 #include "hardware/speaker.h"
+#include "hardware/rfid.h"
 
 
 #include "app/state_machine.h"
@@ -17,6 +18,7 @@ void setup()
     displayInit();
     buttonInit();
     microphoneInit();
+    rfidInit();
     if (speakerInit()) {
         Serial.println("Playing speaker self-test tone.");
         playTone(880, 180);

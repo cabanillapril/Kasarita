@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
 import { useApp } from '../context/store.jsx'
+import { Bot } from 'lucide-react'
 
 export default function Auth() {
   const { register, login } = useApp()
@@ -8,25 +9,32 @@ export default function Auth() {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
+  const [success, setSuccess] = useState('')
   const isLogin = mode === 'login'
 
-  function submit(e) {
+  async function submit(e) {
     e.preventDefault()
-    const result = isLogin ? login(email, password) : register(name, email, password)
-    if (!result.ok) setError(result.error)
-    else setError('')
+    const result = await (isLogin ? login(email, password) : register(name, email, password))
+    if (!result.ok) {
+      setError(result.error)
+      setSuccess('')
+    } else {
+      setError('')
+      setSuccess(result.message || '')
+    }
   }
 
   return (
     <div className="boot-wrap">
       <div className="boot-card">
-        <div className="boot-screen">
-          KASARITA v1.0
-          <br />
-          ESP32-S3 :: MCP link idle
-          <br />
-          {isLogin ? 'awaiting sign-in' : 'creating profile'}
-          <span className="cursor" />
+        <div className="auth-brand">
+          <div className="logo-icon">
+            <Bot size={24} />
+          </div>
+          <div>
+            <div className="brand-title">Kasarita</div>
+            <div className="auth-brand-subtitle">Voice Companion</div>
+          </div>
         </div>
         <h1 className="boot-title">{isLogin ? 'Welcome back' : 'Create your account'}</h1>
         <p className="boot-sub">
@@ -55,6 +63,7 @@ export default function Auth() {
             />
           </label>
           <div className="form-error">{error}</div>
+          <div className="form-success">{success}</div>
           <button type="submit" className="btn btn-accent">
             {isLogin ? 'Sign in' : 'Create account'}
           </button>
@@ -65,6 +74,7 @@ export default function Auth() {
             onClick={() => {
               setMode(isLogin ? 'register' : 'login')
               setError('')
+              setSuccess('')
             }}
           >
             {isLogin ? 'Create an account' : 'Sign in'}

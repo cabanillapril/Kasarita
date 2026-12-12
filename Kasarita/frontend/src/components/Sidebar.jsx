@@ -1,6 +1,7 @@
-import React from 'react'
+import React, { useState } from 'react'
 import { LayoutDashboard, MessageSquare, CheckSquare, Timer, Award, BarChart3, Settings, LogOut, Bot, X } from 'lucide-react'
 import { useApp } from '../context/store.jsx'
+import Modal from './Modal.jsx'
 
 const NAV = [
   { key: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -14,8 +15,9 @@ const NAV = [
 
 export default function Sidebar({ open, onClose }) {
   const { route, setRoute, currentUser, level, userData, logout } = useApp()
+  const [confirmLogout, setConfirmLogout] = useState(false)
 
-  const streak = userData?.gamification?.streak || 6
+  const streak = userData?.gamification?.streak || 0
   const initials = (currentUser?.name || 'S')
     .split(' ')
     .map((p) => p[0])
@@ -61,7 +63,6 @@ export default function Sidebar({ open, onClose }) {
           </button>
         ))}
       </nav>
-
       {/* Streak Badge
       <div className="glass-card streak-card" style={{ padding: '0.85rem 1rem', marginBottom: '1rem', marginTop: '1rem' }}>
         <span className="flame-icon">🔥</span>
@@ -75,7 +76,11 @@ export default function Sidebar({ open, onClose }) {
 
       {/* User Info */}
       <div className="sidebar-user">
-        <div className="user-avatar">{initials}</div>
+        <div className="user-avatar">
+          {userData?.profileImage
+            ? <img className="user-avatar-image" src={userData.profileImage} alt="" />
+            : initials}
+        </div>
         <div className="user-info">
           <div className="user-name">{currentUser?.name || 'Student'}</div>
           <div className="user-level-tag">Level {level} Student</div>
@@ -83,12 +88,21 @@ export default function Sidebar({ open, onClose }) {
         <button
           className="btn btn-ghost"
           style={{ padding: '0.4rem', borderRadius: '50%' }}
-          onClick={logout}
+          onClick={() => setConfirmLogout(true)}
           title="Sign Out"
         >
           <LogOut size={16} />
         </button>
       </div>
+      {confirmLogout && (
+        <Modal title="Sign out?" onClose={() => setConfirmLogout(false)}>
+          <p className="confirm-copy">Are you sure you want to sign out of Kasarita?</p>
+          <div className="confirm-actions">
+            <button className="btn btn-ghost" onClick={() => setConfirmLogout(false)}>Cancel</button>
+            <button className="btn btn-accent" onClick={logout}>Sign out</button>
+          </div>
+        </Modal>
+      )}
     </aside>
   )
 }

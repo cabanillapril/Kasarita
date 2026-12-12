@@ -1,10 +1,10 @@
 import React, { useState, useRef, useEffect } from 'react'
 import { useApp } from '../context/store.jsx'
-import { Send, Bot, User, Mic, Sparkles, Volume2, Trash2 } from 'lucide-react'
+import { Send, Bot, Info, User, Volume2, Trash2 } from 'lucide-react'
 import { speak } from '../utils.js'
 
 export default function Chat() {
-  const { userData, sendWebChatMessage, clearChatMemory } = useApp()
+  const { currentUser, userData, sendWebChatMessage, clearChatMemory } = useApp()
   const [input, setInput] = useState('')
   const messagesEndRef = useRef(null)
 
@@ -46,7 +46,7 @@ export default function Chat() {
 
       <div className="chat-container">
         {/* Messages Stream */}
-        <div className="chat-messages">
+        <div className="chat-messages" data-tour="chat-messages">
           {messages.length === 0 ? (
             <div style={{ textAlign: 'center', margin: 'auto', color: 'var(--text-muted)' }}>
               <Bot size={48} color="var(--accent-violet)" style={{ marginBottom: '1rem' }} />
@@ -60,9 +60,23 @@ export default function Chat() {
               <div key={msg.id} className={`chat-bubble ${msg.role}`}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', marginBottom: '0.25rem' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                    <span className={`source-tag ${msg.source === 'esp32' ? 'tag-esp32' : 'tag-web'}`}>
-                      {msg.source === 'esp32' ? '🎙️ ESP32 Voice' : '💻 Web App'}
-                    </span>
+                    {msg.role === 'assistant' ? (
+                      <span className="chat-sender-logo">
+                        <span className="logo-icon chat-sender-logo-icon">
+                          <Bot size={14} aria-hidden="true" />
+                        </span>
+                        <span>Kasarita</span>
+                      </span>
+                    ) : (
+                      <span className="chat-user-identity">
+                        <span className="chat-user-avatar">
+                          {userData?.profileImage
+                            ? <img src={userData.profileImage} alt="" />
+                            : <User size={14} aria-hidden="true" />}
+                        </span>
+                        <span>{currentUser?.name || 'You'}</span>
+                      </span>
+                    )}
                     <span style={{ fontSize: '0.7rem', color: 'rgba(255, 255, 255, 0.5)' }}>
                       {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                     </span>
@@ -82,8 +96,9 @@ export default function Chat() {
                         fontSize: '0.75rem'
                       }}
                       title="Listen with Text-To-Speech"
+                      aria-label="Read response aloud"
                     >
-                      
+                      <Volume2 size={15} aria-hidden="true" />
                     </button>
                   )}
                 </div>
@@ -94,12 +109,20 @@ export default function Chat() {
           <div ref={messagesEndRef} />
         </div>
 
+        <div className="chat-capability-note" role="note">
+          <Info size={15} aria-hidden="true" />
+          <span>
+            Kasarita generates text replies only. Image generation isn’t available; optional text-to-speech can read replies aloud.
+          </span>
+        </div>
+
         {/* Chat Input Bar */}
-        <form className="chat-input-bar" onSubmit={handleSend}>
+        <form className="chat-input-bar" data-tour="chat-composer" onSubmit={handleSend}>
           <input
             type="text"
             className="chat-input"
-            placeholder=""
+            placeholder="Type a message..."
+            aria-label="Type a message for Kasarita"
             value={input}
             onChange={(e) => setInput(e.target.value)}
           />

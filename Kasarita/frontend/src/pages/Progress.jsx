@@ -82,7 +82,7 @@ export default function Progress() {
       </div>
 
       {/* Profile XP Card */}
-      <div className="xp-banner-full">
+      <div className="xp-banner-full" data-tour="progress-xp">
         <div className="xp-avatar-ring">
           <div className="xp-level-badge" style={{ width: '90px', height: '90px' }}>
             <span className="lbl">LEVEL</span>
@@ -125,7 +125,7 @@ export default function Progress() {
 
       <div className="grid-2">
         {/* Achievements */}
-        <div className="glass-card">
+        <div className="glass-card" data-tour="progress-achievements">
           <h3 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '1.25rem' }}>
             <Award size={20} color="var(--accent-amber)" />
             Achievements
@@ -143,7 +143,7 @@ export default function Progress() {
         {/* Study Analytics */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
           {/* Subject Breakdown */}
-          <div className="glass-card">
+          <div className="glass-card" data-tour="progress-subject-time">
             <h3 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '1.25rem' }}>
               <BarChart3 size={20} color="var(--accent-indigo)" />
               Study Time by Subject

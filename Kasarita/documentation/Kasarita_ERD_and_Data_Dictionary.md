@@ -2,9 +2,9 @@
 
 ## 1. Purpose and Scope
 
-This document describes the persistent data structures identified in the Kasarita source code and database definitions. The backend uses SQLite as its local database and can use Supabase for task and reminder operations; the web client also stores user and application state as a JSON object in browser `localStorage`, which is not a relational database.
+This document describes the persistent data structures identified in the Kasarita source code and database definitions. Supabase Auth owns system identities in `auth.users`; Kasarita stores application profile and credential records separately. The backend uses SQLite as its local fallback and Supabase for authenticated task, reminder, memory, and chip operations; the web client also stores application state as a JSON object in browser `localStorage`, which is not a relational database.
 
-The diagram and dictionary below distinguish physical database tables from logical groupings and client-side objects. All sample values are synthetic and are provided for academic illustration only.
+The diagram and dictionary below distinguish Supabase-managed identity tables, Kasarita physical tables, logical groupings, and client-side objects. All sample values are synthetic and are provided for academic illustration only.
 
 ## 2. Persistence Overview
 
@@ -12,8 +12,9 @@ The diagram and dictionary below distinguish physical database tables from logic
 
 | Persistence layer | Data structures | Role |
 |---|---|---|
-| SQLite | `tasks`, `reminders`, `conversation_memory` | Local backend persistence. The tables are created by the backend when it initializes the database. |
-| Supabase | `tasks`, `reminders` | Optional remote persistence described by `backend/supabase_schema.sql`. The checked-in schema does not currently define `conversation_memory`. |
+| SQLite | `tasks`, `reminders`, `conversation_memory`, `chip_credentials` | Local backend fallback. The tables are created by the backend when it initializes the database. |
+| Supabase Auth | `auth.users` | Managed authentication identities and UUIDs. This is a Supabase system table, not a Kasarita-owned table. |
+| Supabase | `profiles`, `tasks`, `reminders`, `conversation_memory`, `chip_credentials` | Authenticated remote persistence described by `backend/supabase_schema.sql`, protected by ownership and RLS policies. |
 | Browser `localStorage` | User records, task/event/message objects, gamification state, device state | Client-side JSON state saved under the `kasarita_state_v3` key. These objects are not database tables and have no database-enforced relationships. |
 
 > **Schema alignment note.** The backend can send conversation-memory requests to Supabase, but the supplied Supabase schema has no `conversation_memory` table. The memory code falls back to SQLite when a Supabase memory operation fails. Therefore, the Supabase DDL as currently supplied does not fully represent every backend persistence structure.
@@ -22,14 +23,29 @@ The diagram and dictionary below distinguish physical database tables from logic
 
 **Figure 1. Kasarita persistent data entities and logical conversation grouping**
 
-The session key in this figure is a logical grouping derived from `conversation_memory.session_id`; it is not a separately stored table. The grouping indicates that a session may have zero or many messages and that each message has one session identifier. The relationship is not backed by a declared SQL foreign-key constraint. `tasks` and `reminders` have no declared relationships to the other tables.
+`AUTH_USERS` represents the Supabase-managed `auth.users` table. `CONVERSATION_SESSION` remains a logical grouping derived from `conversation_memory.session_id`; it is not a separately stored table.
 
 <!-- mermaid-checked: every attribute is `<type> <name> [<key>] ["<description>"]` with at most one of PK/FK/UK, no \n in descriptions, no {} in descriptions, every relationship label is double-quoted -->
 ```mermaid
 erDiagram
+    AUTH_USERS ||--o| PROFILES : "owns"
+    AUTH_USERS ||--o{ TASKS : "owns"
+    AUTH_USERS ||--o{ REMINDERS : "owns"
+    AUTH_USERS ||--o{ CONVERSATION_MEMORY : "owns"
+    AUTH_USERS ||--o| CHIP_CREDENTIALS : "owns"
     CONVERSATION_SESSION ||--o{ CONVERSATION_MEMORY : "logical grouping by session_id"
+    AUTH_USERS {
+        uuid id PK "Supabase Auth user UUID"
+        string email
+    }
+    PROFILES {
+        uuid id PK,FK "References auth.users.id"
+        string full_name
+        timestamp created_at
+    }
     TASKS {
         string id PK "UUID formatted text"
+        uuid user_id FK "References auth.users.id"
         string title
         string due_date "Optional free-form date text"
         string priority
@@ -38,12 +54,14 @@ erDiagram
     }
     REMINDERS {
         string id PK "UUID formatted text"
+        uuid user_id FK "References auth.users.id"
         string title
         string remind_at "Optional free-form date or time text"
         string created_at "ISO-8601 timestamp text"
     }
     CONVERSATION_MEMORY {
         string id PK "UUID formatted text"
+        uuid user_id FK "References auth.users.id"
         string session_id "Logical session grouping key"
         string role
         string content
@@ -51,6 +69,12 @@ erDiagram
     }
     CONVERSATION_SESSION {
         string session_id PK "Derived grouping key; not a physical table"
+    }
+    CHIP_CREDENTIALS {
+        uuid user_id PK,FK "References auth.users.id"
+        string chip_uid UK "Normalized RC522 UID (temporary plaintext)"
+        timestamp created_at
+        timestamp last_used_at
     }
 ```
 
@@ -60,9 +84,10 @@ erDiagram
 
 | Relationship | Cardinality | Interpretation | Enforcement |
 |---|---|---|---|
+| `AUTH_USERS` to `PROFILES` | One user to zero or one profile | Profile metadata extends the Supabase Auth identity. | Foreign key with cascade delete. |
+| `AUTH_USERS` to `TASKS`, `REMINDERS`, and `CONVERSATION_MEMORY` | One user to zero or many records | Each record is owned by the authenticated user through `user_id`. | Foreign keys and Supabase RLS. |
+| `AUTH_USERS` to `CHIP_CREDENTIALS` | One user to zero or one enrolled chip | A user may enroll one hashed RC522 UID in the current schema. | Foreign key and unique constraints. |
 | `CONVERSATION_SESSION` to `CONVERSATION_MEMORY` | One session to zero or many messages; each message carries one session identifier | Messages are grouped by the value in `session_id`. | Logical association only; there is no session table or SQL foreign-key constraint. |
-| `TASKS` to other database entities | No declared relationship | A task has no `user_id`, reminder ID, or other foreign key in the current schema. | No relationship is enforced. |
-| `REMINDERS` to other database entities | No declared relationship | A reminder has no `user_id`, task ID, or other foreign key in the current schema. | No relationship is enforced. |
 
 ## 4. Relational Data Dictionary
 
@@ -75,6 +100,7 @@ The backend's SQLite DDL declares these fields with SQLite `TEXT` storage. The S
 | Field name | Type | Field size | Nullability / key | Description |
 |---|---|---|---|---|
 | `id` | SQLite `TEXT`; Supabase `text` | No declared maximum; application generates a 36-character UUID string | Not null; primary key | Unique task identifier. |
+| `user_id` | SQLite `TEXT`; Supabase `uuid` | UUID | Nullable for legacy local rows; required for authenticated Supabase rows | Owning Supabase Auth user. |
 | `title` | SQLite `TEXT`; Supabase `text` | No declared maximum | Not null | Task title or description. |
 | `due_date` | SQLite `TEXT`; Supabase `text` | No declared maximum; optional free-form value | Nullable | Due date or date expression, for example `2026-11-02` or `tomorrow`; the schema does not enforce a date format. |
 | `priority` | SQLite `TEXT`; Supabase `text` | No declared maximum; application uses values such as `low`, `normal`, or `high` | Not null | Task priority. Supabase declares a `normal` default; the SQLite DDL does not declare a default. |
@@ -88,6 +114,7 @@ The backend's SQLite DDL declares these fields with SQLite `TEXT` storage. The S
 | Field name | Type | Field size | Nullability / key | Description |
 |---|---|---|---|---|
 | `id` | SQLite `TEXT`; Supabase `text` | No declared maximum; application generates a 36-character UUID string | Not null; primary key | Unique reminder identifier. |
+| `user_id` | SQLite `TEXT`; Supabase `uuid` | UUID | Nullable for legacy local rows; required for authenticated Supabase rows | Owning Supabase Auth user. |
 | `title` | SQLite `TEXT`; Supabase `text` | No declared maximum | Not null | Reminder title or description. |
 | `remind_at` | SQLite `TEXT`; Supabase `text` | No declared maximum; optional free-form value | Nullable | Reminder date or time. The schema does not enforce a date/time format. |
 | `created_at` | SQLite `TEXT`; Supabase `timestamptz` | SQLite: no declared maximum; application writes an ISO-8601 timestamp. Supabase: timestamp with time zone | Not null | Creation time. |
@@ -99,6 +126,7 @@ The backend's SQLite DDL declares these fields with SQLite `TEXT` storage. The S
 | Field name | Type | Field size | Nullability / key | Description |
 |---|---|---|---|---|
 | `id` | SQLite `TEXT` | No declared maximum; application generates a 36-character UUID string | Not null; primary key | Unique stored message identifier. |
+| `user_id` | SQLite `TEXT`; Supabase `uuid` | UUID | Nullable for legacy local rows; required for authenticated Supabase rows | Owning Supabase Auth user. |
 | `session_id` | SQLite `TEXT` | No declared maximum | Not null; not a declared foreign key | Session grouping value. An empty value is replaced by `default` in the backend. |
 | `role` | SQLite `TEXT` | No declared maximum; application uses values such as `user` and `assistant` | Not null | Message role. |
 | `content` | SQLite `TEXT` | No declared maximum | Not null | Stored message text. |
