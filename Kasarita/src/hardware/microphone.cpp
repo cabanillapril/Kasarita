@@ -34,30 +34,38 @@ void microphoneInit()
     i2s_set_pin(I2S_NUM_0, &pins);
 }
 
-int16_t* recordAudioWhilePressed(size_t &bytes)
+int16_t* recordAudioWhilePressed(size_t &bytes, bool &limitReached)
 {
     bytes = 0;
+    limitReached = false;
     size_t max_bytes = BUFFER_SIZE;
-    int16_t *buffer = (int16_t*)heap_caps_malloc(max_bytes, MALLOC_CAP_DEFAULT);
+    int16_t *buffer = (int16_t*)heap_caps_malloc(
+        max_bytes,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+    );
     if (!buffer) return nullptr;
 
     const size_t chunk_size = 2048;
     while (buttonIsDown() && bytes < max_bytes)
     {
         size_t read_bytes = 0;
+        const size_t request_size = (max_bytes - bytes < chunk_size)
+            ? max_bytes - bytes
+            : chunk_size;
         i2s_read(
             I2S_NUM_0,
             (uint8_t*)buffer + bytes,
-            chunk_size,
+            request_size,
             &read_bytes,
             pdMS_TO_TICKS(50)
         );
         bytes += read_bytes;
     }
+    limitReached = bytes == max_bytes;
 
     if (bytes == 0)
     {
-        free(buffer);
+        heap_caps_free(buffer);
         return nullptr;
     }
 
@@ -66,5 +74,6 @@ int16_t* recordAudioWhilePressed(size_t &bytes)
 
 int16_t* recordAudio(size_t &bytes)
 {
-    return recordAudioWhilePressed(bytes);
+    bool limitReached = false;
+    return recordAudioWhilePressed(bytes, limitReached);
 }

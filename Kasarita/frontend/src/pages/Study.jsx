@@ -1,8 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { useApp } from '../context/store.jsx'
 import {
-  Timer, Play, Pause, RotateCcw, CheckCircle2, Zap,
-  Coffee, Brain, Target, TrendingUp
+  Timer, Play, Pause, RotateCcw, CheckCircle2, Target, TrendingUp
 } from 'lucide-react'
 import { DEFAULT_SUBJECT_NAMES, getSubjectColors } from '../subjectConfig.js'
 
@@ -11,13 +10,6 @@ const DURATIONS = [
   { label: '15 min', minutes: 15, desc: 'Quick Burst' },
   { label: '25 min', minutes: 25, desc: 'Pomodoro' },
   { label: '90 min', minutes: 90, desc: 'Deep Work' }
-]
-
-const TECHNIQUES = [
-  { name: 'Pomodoro', icon: <Timer size={16} />, desc: '25min focus + 5min break', duration: 25 },
-  { name: 'Deep Work', icon: <Brain size={16} />, desc: '90 min immersive focus', duration: 90 },
-  { name: 'Quick Burst', icon: <Zap size={16} />, desc: '15 min sprint session', duration: 15 },
-  { name: 'Rest & Review', icon: <Coffee size={16} />, desc: 'Light 10 min review', duration: 10 }
 ]
 
 function fmt(secs) {
@@ -117,7 +109,7 @@ export default function Study() {
       </div>
 
       {/* Stats Row */}
-      <div className="grid-4">
+      <div className="grid-4" data-tour="study-stats">
         <div className="glass-card stat-mini" style={{ borderColor: 'rgba(16,185,129,0.3)' }}>
           <TrendingUp size={20} color="var(--accent-emerald)" />
           <div>
@@ -259,29 +251,11 @@ export default function Study() {
             </div>
           </div>
 
-          {/* Study Techniques */}
-          <div className="glass-card">
-            <h3 style={{ marginBottom: '1rem', fontSize: '1rem' }}>Study Techniques</h3>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
-              {TECHNIQUES.map((t) => (
-                <button
-                  key={t.name}
-                  className="technique-btn"
-                  onClick={() => { setSelectedDuration(t.duration) }}
-                >
-                  <span style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--accent-violet)' }}>
-                    {t.icon} <strong>{t.name}</strong>
-                  </span>
-                  <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>{t.desc}</span>
-                </button>
-              ))}
-            </div>
-          </div>
         </div>
       </div>
 
       {/* Subject Time Breakdown */}
-      <div className="glass-card">
+      <div className="glass-card" data-tour="study-subject-time">
         <h3 style={{ marginBottom: '1.25rem' }}>Time Per Subject</h3>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
           {subjects.map((sub) => {

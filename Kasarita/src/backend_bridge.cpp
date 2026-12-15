@@ -5,6 +5,7 @@
 #include "driver/i2s.h"
 #include "hardware/speaker.h"
 #include "../include/pins.h"
+#include "kasarita_device_config.h"
 
 constexpr char WIFI_SSID[] = "esp32";
 constexpr char WIFI_PASSWORD[] = "12345678";
@@ -12,10 +13,19 @@ constexpr char BACKEND_CHAT_URL[] = "http://192.168.137.1:8000/chat";
 constexpr char BACKEND_AUDIO_URL[] = "http://192.168.137.1:8000/audio";
 constexpr char BACKEND_TTS_URL[] = "http://192.168.137.1:8000/tts";
 constexpr char BACKEND_CHIP_URL[] = "http://192.168.137.1:8000/auth/chip/verify";
-constexpr char DEVICE_TOKEN[] = "replace-with-device-token";
+constexpr char DEVICE_TOKEN[] = KASARITA_DEVICE_TOKEN;
 constexpr uint32_t BACKEND_CHAT_TIMEOUT_MS = 60000;
 constexpr uint32_t SPEAKER_DMA_DRAIN_MS = (8UL * 1024UL * 1000UL) / 16000UL + 100UL;
 String chipAuthToken;
+
+namespace {
+void addDeviceTokenHeader(HTTPClient& http)
+{
+    if (DEVICE_TOKEN[0] != '\0') {
+        http.addHeader("X-Device-Token", DEVICE_TOKEN);
+    }
+}
+}
 
 bool initNetwork()
 {
@@ -55,7 +65,7 @@ bool sendCommandToBackend(const String& command, String& response)
     http.begin(BACKEND_CHAT_URL);
     http.setTimeout(BACKEND_CHAT_TIMEOUT_MS);
     http.addHeader("Content-Type", "application/json");
-    http.addHeader("X-Device-Token", DEVICE_TOKEN);
+    addDeviceTokenHeader(http);
     if (!chipAuthToken.isEmpty()) {
         http.addHeader("Authorization", String("Bearer ") + chipAuthToken);
     }
@@ -163,7 +173,7 @@ bool sendAudioToBackend(const int16_t* audio, size_t bytes, String& response, bo
     http.setTimeout(60000);
     http.addHeader("Content-Type", "audio/pcm");
     http.addHeader("X-Device-Id", "esp32-s3");
-    http.addHeader("X-Device-Token", DEVICE_TOKEN);
+    addDeviceTokenHeader(http);
     if (!chipAuthToken.isEmpty()) {
         http.addHeader("Authorization", String("Bearer ") + chipAuthToken);
     }
@@ -222,7 +232,7 @@ bool speakTextWithBackend(const String& text, String& error)
     http.begin(BACKEND_TTS_URL);
     http.setTimeout(60000);
     http.addHeader("Content-Type", "application/json");
-    http.addHeader("X-Device-Token", DEVICE_TOKEN);
+    addDeviceTokenHeader(http);
     if (!chipAuthToken.isEmpty()) {
         http.addHeader("Authorization", String("Bearer ") + chipAuthToken);
     }

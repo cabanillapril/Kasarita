@@ -103,7 +103,7 @@ The backend's SQLite DDL declares these fields with SQLite `TEXT` storage. The S
 | `user_id` | SQLite `TEXT`; Supabase `uuid` | UUID | Nullable for legacy local rows; required for authenticated Supabase rows | Owning Supabase Auth user. |
 | `title` | SQLite `TEXT`; Supabase `text` | No declared maximum | Not null | Task title or description. |
 | `due_date` | SQLite `TEXT`; Supabase `text` | No declared maximum; optional free-form value | Nullable | Due date or date expression, for example `2026-11-02` or `tomorrow`; the schema does not enforce a date format. |
-| `priority` | SQLite `TEXT`; Supabase `text` | No declared maximum; application uses values such as `low`, `normal`, or `high` | Not null | Task priority. Supabase declares a `normal` default; the SQLite DDL does not declare a default. |
+| `priority` | SQLite `TEXT`; Supabase `text` | `low`, `medium`, or `high` | Not null | Task priority. New tasks default to `medium`; legacy, missing, or unrecognized values are normalized to `medium`. |
 | `status` | SQLite `TEXT`; Supabase `text` | No declared maximum; application uses values such as `pending` or `completed` | Not null | Current task status. Supabase declares a `pending` default; the SQLite DDL does not declare a default. |
 | `created_at` | SQLite `TEXT`; Supabase `timestamptz` | SQLite: no declared maximum; application writes an ISO-8601 timestamp. Supabase: timestamp with time zone | Not null | Creation time. |
 

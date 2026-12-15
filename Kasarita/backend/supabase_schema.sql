@@ -33,22 +33,36 @@ create table if not exists public.study_progress (
     updated_at timestamptz not null default now()
 );
 
-alter table public.tasks add column if not exists user_id uuid references auth.users(id) on delete cascade;
-alter table public.reminders add column if not exists user_id uuid references auth.users(id) on delete cascade;
-alter table public.conversation_memory add column if not exists user_id uuid references auth.users(id) on delete cascade;
+create table if not exists public.voice_notes (
+    id text primary key,
+    user_id uuid not null references auth.users(id) on delete cascade,
+    transcript text not null,
+    created_at timestamptz not null default now()
+);
+
+create table if not exists public.user_preferences (
+    user_id uuid primary key references auth.users(id) on delete cascade,
+    speaker_volume integer not null default 100 check (speaker_volume between 0 and 100),
+    tts_voice text not null default 'en_US-hfc_female-medium.onnx',
+    stt_provider text not null default 'local',
+    updated_at timestamptz not null default now()
+);
+
+alter table public.user_preferences
+    add column if not exists tts_voice text not null default 'en_US-hfc_female-medium.onnx';
+alter table public.user_preferences
+    add column if not exists stt_provider text not null default 'local';
 
 create table if not exists public.tasks (
     id text primary key,
     title text not null,
     subject text not null default 'General',
     due_date text,
-    priority text not null default 'normal',
+    priority text not null default 'medium'
+        check (priority in ('low', 'medium', 'high')),
     status text not null default 'pending',
     created_at timestamptz not null
 );
-
-alter table public.tasks
-    add column if not exists subject text not null default 'General';
 
 create table if not exists public.reminders (
     id text primary key,
@@ -57,6 +71,25 @@ create table if not exists public.reminders (
     status text not null default 'pending',
     created_at timestamptz not null
 );
+
+alter table public.tasks add column if not exists user_id uuid references auth.users(id) on delete cascade;
+alter table public.reminders add column if not exists user_id uuid references auth.users(id) on delete cascade;
+alter table public.conversation_memory add column if not exists user_id uuid references auth.users(id) on delete cascade;
+
+alter table public.tasks
+    add column if not exists subject text not null default 'General';
+
+update public.tasks
+set priority = 'medium'
+where lower(btrim(coalesce(priority, ''))) not in ('low', 'medium', 'high');
+
+alter table public.tasks
+    alter column priority set default 'medium';
+alter table public.tasks
+    drop constraint if exists tasks_priority_check;
+alter table public.tasks
+    add constraint tasks_priority_check
+    check (priority in ('low', 'medium', 'high'));
 
 alter table public.reminders
     add column if not exists status text not null default 'pending';
@@ -67,6 +100,8 @@ alter table public.profiles enable row level security;
 alter table public.chip_credentials enable row level security;
 alter table public.conversation_memory enable row level security;
 alter table public.study_progress enable row level security;
+alter table public.user_preferences enable row level security;
+alter table public.voice_notes enable row level security;
 
 drop policy if exists "users can read their profile" on public.profiles;
 drop policy if exists "users can update their profile" on public.profiles;
@@ -74,9 +109,13 @@ drop policy if exists "users own tasks" on public.tasks;
 drop policy if exists "users own reminders" on public.reminders;
 drop policy if exists "users own memory" on public.conversation_memory;
 drop policy if exists "users own progress" on public.study_progress;
+drop policy if exists "users own preferences" on public.user_preferences;
+drop policy if exists "users own voice notes" on public.voice_notes;
 create policy "users can read their profile" on public.profiles for select using (auth.uid() = id);
 create policy "users can update their profile" on public.profiles for update using (auth.uid() = id);
 create policy "users own tasks" on public.tasks for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 create policy "users own reminders" on public.reminders for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 create policy "users own memory" on public.conversation_memory for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 create policy "users own progress" on public.study_progress for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+create policy "users own preferences" on public.user_preferences for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+create policy "users own voice notes" on public.voice_notes for all using (auth.uid() = user_id) with check (auth.uid() = user_id);

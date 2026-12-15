@@ -6,9 +6,7 @@ import { computeStats } from '../utils.js'
 const PRIORITY_COLORS = {
   High: '#FF5D5D',
   Medium: '#FFB020',
-  Low: '#00B8A9',
-  Normal: '#818CF8',
-  Other: '#94A3B8'
+  Low: '#00B8A9'
 }
 const STATUS_COLORS = { 'To do': '#818CF8', 'In progress': '#FFB020', Done: '#00C2A8' }
 
@@ -96,7 +94,7 @@ export default function Analytics() {
           <DistributionList title="By priority" items={priorityData} total={stats.total} />
         </section>
 
-        <section className="analytics-section analytics-subject-section">
+        <section className="analytics-section analytics-subject-section" data-tour="analytics-subject">
           <div className="analytics-section-heading">
             <div>
               <span className="analytics-eyebrow">SUBJECTS</span>

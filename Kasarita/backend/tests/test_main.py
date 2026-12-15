@@ -1,3 +1,5 @@
+import sqlite3
+
 from fastapi.testclient import TestClient
 from types import SimpleNamespace
 
@@ -12,6 +14,9 @@ def test_health_endpoint():
     assert response.json() == {"status": "ok"}
 
 def test_tts_endpoint_returns_16khz_pcm(monkeypatch):
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_REQUIRE_AUTH", "true")
     audio = b"\x01\x00\x02\x00\x03\x00\x04\x00"
     chunk = SimpleNamespace(
         audio_int16_bytes=audio,
@@ -20,7 +25,14 @@ def test_tts_endpoint_returns_16khz_pcm(monkeypatch):
         sample_channels=1,
     )
     voice = SimpleNamespace(synthesize=lambda text: iter([chunk]))
-    monkeypatch.setattr("app.main.get_piper_voice", lambda: voice)
+    monkeypatch.setattr("app.main.get_piper_voice", lambda voice_name=None: voice)
+    monkeypatch.setattr(
+        "app.main.get_audio_settings",
+        lambda user_id: {
+            "speaker_volume": 100,
+            "tts_voice": "en_US-hfc_female-medium.onnx",
+        },
+    )
 
     response = client.post("/tts", json={"text": "Hello Kasarita"})
 
@@ -28,6 +40,208 @@ def test_tts_endpoint_returns_16khz_pcm(monkeypatch):
     assert response.headers["content-type"] == "audio/pcm"
     assert response.headers["x-audio-sample-rate"] == "16000"
     assert response.content == audio
+
+
+def test_audio_settings_save_and_validate_volume(tmp_path, monkeypatch):
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "audio-settings.db"))
+
+    saved = client.put("/settings/audio", json={"speaker_volume": 35})
+    loaded = client.get("/settings/audio")
+    invalid = client.put("/settings/audio", json={"speaker_volume": 101})
+
+    assert saved.status_code == 200
+    assert saved.json() == {"speaker_volume": 35}
+    assert loaded.status_code == 200
+    assert loaded.json()["speaker_volume"] == 35
+    assert loaded.json()["tts_voice"] == "en_US-hfc_female-medium.onnx"
+    assert any(voice["id"] == "en_US-hfc_female-medium.onnx" for voice in loaded.json()["tts_voices"])
+    assert invalid.status_code == 422
+
+
+def test_existing_sqlite_audio_preferences_get_new_defaults(tmp_path, monkeypatch):
+    database = tmp_path / "old-preferences.db"
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(database))
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """
+            CREATE TABLE user_preferences (
+                user_id TEXT PRIMARY KEY,
+                speaker_volume INTEGER NOT NULL DEFAULT 100,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            "INSERT INTO user_preferences (user_id, speaker_volume, updated_at) VALUES (?, ?, ?)",
+            ("existing-user", 42, "2024-01-01T00:00:00Z"),
+        )
+
+    from app.mcp import get_audio_settings
+
+    settings = get_audio_settings("existing-user")
+
+    assert settings == {
+        "speaker_volume": 42,
+        "tts_voice": "en_US-hfc_female-medium.onnx",
+    }
+
+
+def test_audio_settings_include_and_save_azure_voices(tmp_path, monkeypatch):
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "voice-provider.db"))
+    monkeypatch.setenv("AZURE_SPEECH_KEY", "test-key")
+    monkeypatch.setenv("AZURE_SPEECH_REGION", "eastus")
+
+    voice_response = client.put(
+        "/settings/audio",
+        json={"tts_voice": "azure:en-US-AriaNeural"},
+    )
+    loaded = client.get("/settings/audio")
+
+    assert voice_response.status_code == 200
+    assert voice_response.json() == {"tts_voice": "azure:en-US-AriaNeural"}
+    assert loaded.json()["tts_voice"] == "azure:en-US-AriaNeural"
+    azure_voice = next(
+        voice for voice in loaded.json()["tts_voices"]
+        if voice["id"] == "azure:en-US-AriaNeural"
+    )
+    assert azure_voice["label"] == "Azure Aria (online)"
+    assert azure_voice["available"] is True
+
+
+def test_tts_uses_azure_online_voice(monkeypatch):
+    import app.main as main
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("AZURE_SPEECH_KEY", "test-key")
+    monkeypatch.setenv("AZURE_SPEECH_REGION", "eastus")
+    monkeypatch.setattr(
+        main,
+        "get_audio_settings",
+        lambda user_id: {
+            "speaker_volume": 100,
+            "tts_voice": "azure:en-US-AriaNeural",
+        },
+    )
+    request_data = {}
+
+    class FakeResponse:
+        content = b"\x01\x00\x02\x00"
+
+        def raise_for_status(self):
+            pass
+
+    def fake_post(url, **kwargs):
+        request_data["url"] = url
+        request_data.update(kwargs)
+        return FakeResponse()
+
+    monkeypatch.setattr(main.httpx, "post", fake_post)
+    response = client.post("/tts", json={"text": "Hello & welcome"})
+
+    assert response.status_code == 200
+    assert response.content == FakeResponse.content
+    assert request_data["url"] == "https://eastus.tts.speech.microsoft.com/cognitiveservices/v1"
+    assert request_data["headers"]["Ocp-Apim-Subscription-Key"] == "test-key"
+    assert request_data["headers"]["X-Microsoft-OutputFormat"] == "raw-16khz-16bit-mono-pcm"
+    assert "name='en-US-AriaNeural'" in request_data["content"].decode("utf-8")
+    assert "Hello &amp; welcome" in request_data["content"].decode("utf-8")
+
+
+def test_tts_applies_saved_speaker_volume(monkeypatch):
+    from array import array
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_REQUIRE_AUTH", "false")
+    audio = array("h", [10000, -10000, 32767, -32768]).tobytes()
+    monkeypatch.setattr("app.main.synthesize_speech_pcm", lambda text, voice_name: audio)
+    monkeypatch.setattr(
+        "app.main.get_audio_settings",
+        lambda user_id: {
+            "speaker_volume": 50,
+            "tts_voice": "en_US-hfc_female-medium.onnx",
+        },
+    )
+
+    response = client.post("/tts", json={"text": "Hello Kasarita"})
+
+    assert response.status_code == 200
+    samples = array("h")
+    samples.frombytes(response.content)
+    assert samples.tolist() == [5000, -5000, 16384, -16384]
+
+
+def test_tts_requires_authenticated_user_for_supabase_audio_settings(monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_KEY", "test-key")
+    monkeypatch.setenv("KASARITA_REQUIRE_AUTH", "false")
+    monkeypatch.delenv("KASARITA_DEVICE_TOKEN", raising=False)
+
+    response = client.post("/tts", json={"text": "Hello Kasarita"})
+
+    assert response.status_code == 401
+    assert "enrolled RFID card" in response.json()["detail"]
+
+
+def test_tts_uses_saved_piper_voice(monkeypatch):
+    used_voices = []
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setattr(
+        "app.main.get_audio_settings",
+        lambda user_id: {
+            "speaker_volume": 100,
+            "tts_voice": "en_US-amy-medium.onnx",
+        },
+    )
+
+    def fake_synthesize(text, voice_name):
+        used_voices.append(voice_name)
+        return b"\x01\x00"
+
+    monkeypatch.setattr("app.main.synthesize_speech_pcm", fake_synthesize)
+    response = client.post("/tts", json={"text": "Hello Kasarita"})
+
+    assert response.status_code == 200
+    assert used_voices == ["en_US-amy-medium.onnx"]
+
+
+def test_tts_uses_rfid_user_for_matching_device_token(monkeypatch):
+    from array import array
+    import app.main as main
+
+    audio = array("h", [10000, -10000]).tobytes()
+    monkeypatch.setenv("KASARITA_DEVICE_TOKEN", "test-device-token")
+    monkeypatch.setattr(main, "active_device_user", {"id": "rfid-user", "email": None})
+    requested_users = []
+
+    def get_settings(user_id):
+        requested_users.append(user_id)
+        return {
+            "speaker_volume": 20,
+            "tts_voice": "en_US-hfc_female-medium.onnx",
+        }
+
+    monkeypatch.setattr("app.main.synthesize_speech_pcm", lambda text, voice_name: audio)
+    monkeypatch.setattr("app.main.get_audio_settings", get_settings)
+    response = client.post(
+        "/tts",
+        headers={"X-Device-Token": "test-device-token"},
+        json={"text": "Hello Kasarita"},
+    )
+
+    assert response.status_code == 200
+    assert requested_users == ["rfid-user"]
+    samples = array("h")
+    samples.frombytes(response.content)
+    assert samples.tolist() == [2000, -2000]
 
 
 def test_ai_completion_retries_when_answer_hits_token_limit(monkeypatch):
@@ -78,7 +292,10 @@ def test_ai_completion_retries_when_answer_hits_token_limit(monkeypatch):
 
 
 def test_tts_endpoint_reports_missing_voice_model(monkeypatch):
-    def missing_voice():
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+
+    def missing_voice(voice_name=None):
         from app.main import TTSNotConfiguredError
         raise TTSNotConfiguredError("Piper voice model is not configured.")
 
@@ -102,6 +319,26 @@ def test_chat_endpoint_returns_intent_and_reply(tmp_path, monkeypatch):
     assert payload["status"] == "ok"
     assert payload["intent"] == "command"
     assert payload["reply"] == "I created a reminder for study on November 10, 2030."
+
+
+def test_esp32_boot_chat_is_fast_backend_handshake(monkeypatch):
+    async def unexpected_ai_call(*args, **kwargs):
+        raise AssertionError("Startup handshake must not invoke AI.")
+
+    monkeypatch.setattr("app.main._invoke_ai_tutor", unexpected_ai_call)
+
+    response = client.post(
+        "/chat",
+        json={"text": "boot", "device_id": "esp32-s3"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "reply": "Backend connected.",
+        "status": "ok",
+        "intent": "health_check",
+        "device_id": "esp32-s3",
+    }
 
 
 def test_websocket_chat_creates_reminder_visible_in_rest_endpoint(tmp_path, monkeypatch):
@@ -145,6 +382,96 @@ def test_audio_endpoint_rejects_unknown_format():
     assert response.status_code == 200
     assert response.json()["status"] == "error"
 
+def test_esp32_saves_voice_note_only_for_explicit_request(tmp_path, monkeypatch):
+    import app.main as main
+    from app.mcp import get_voice_notes
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "voice-notes.db"))
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-1"})
+    monkeypatch.setattr(main, "transcribe_pcm", lambda audio_bytes: "Save this as a voice note: Review plant cells.")
+
+    response = client.post(
+        "/audio",
+        content=b"\x00\x00\x01\x00",
+        headers={"Content-Type": "audio/pcm", "X-Device-Id": "esp32-s3"},
+    )
+
+    payload = response.json()
+    assert payload["status"] == "note_saved"
+    assert payload["transcript"] == "Review plant cells."
+    assert payload["action"]["type"] == "save_voice_note"
+    assert [note["transcript"] for note in get_voice_notes("student-1")] == ["Review plant cells."]
+
+def test_regular_esp32_command_is_not_archived_as_a_voice_note(tmp_path, monkeypatch):
+    import app.main as main
+    from app.mcp import get_voice_notes
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "voice-command.db"))
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-1"})
+    monkeypatch.setattr(main, "transcribe_pcm", lambda audio_bytes: "show my tasks")
+    monkeypatch.setattr(main, "call_tool", lambda *args: [])
+
+    response = client.post(
+        "/audio",
+        content=b"\x00\x00\x01\x00",
+        headers={"Content-Type": "audio/pcm"},
+    )
+
+    assert response.json()["status"] == "action_completed"
+    assert get_voice_notes("student-1") == []
+
+def test_voice_note_task_suggestions_are_user_scoped_and_validated(tmp_path, monkeypatch):
+    import app.main as main
+    from app.mcp import save_voice_note
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "voice-note-tasks.db"))
+    note = save_voice_note("student-1", "Study plant cells and submit the worksheet tomorrow.")
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-1"})
+
+    async def fake_completion(system_prompt, transcript, max_tokens=1200):
+        assert transcript == note["transcript"]
+        return '{"tasks":[{"title":"Study plant cells","subject":"Biology","priority":"medium","due_date":null}]}'
+
+    monkeypatch.setattr(main, "_generate_voice_note_content", fake_completion)
+    response = client.post(f"/voice-notes/{note['id']}/tasks")
+
+    assert response.status_code == 200
+    assert response.json()["tasks"] == [{
+        "title": "Study plant cells",
+        "subject": "Biology",
+        "priority": "medium",
+        "due_date": None,
+    }]
+
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "another-student"})
+    denied = client.post(f"/voice-notes/{note['id']}/tasks")
+    assert denied.status_code == 404
+
+def test_voice_note_reviewer_is_generated_from_saved_transcript(tmp_path, monkeypatch):
+    import app.main as main
+    from app.mcp import save_voice_note
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "voice-note-reviewer.db"))
+    note = save_voice_note("student-1", "Plant cells contain chloroplasts.")
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-1"})
+
+    async def fake_reviewer(saved_note):
+        assert saved_note["transcript"] == note["transcript"]
+        return "Plant Cell Reviewer\nKey idea: Chloroplasts support photosynthesis."
+
+    monkeypatch.setattr(main, "generate_voice_note_reviewer", fake_reviewer)
+    response = client.post(f"/voice-notes/{note['id']}/reviewer")
+
+    assert response.status_code == 200
+    assert response.json()["reviewer"].startswith("Plant Cell Reviewer")
 
 def test_audio_endpoint_returns_ai_answer(monkeypatch):
     monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "How do Python loops work?")
@@ -259,6 +586,22 @@ def test_legacy_task_database_adds_default_subject(tmp_path, monkeypatch):
     monkeypatch.setenv("KASARITA_DB_PATH", str(database_path))
 
     assert get_tasks()[0]["subject"] == "General"
+    assert get_tasks()[0]["priority"] == "medium"
+
+
+def test_task_priorities_are_limited_to_low_medium_high(tmp_path, monkeypatch):
+    from app.mcp import create_task, get_tasks, update_task
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "task-priorities.db"))
+
+    task = create_task("Legacy priority", priority="normal")
+    assert task["priority"] == "medium"
+
+    updated = update_task(task["id"], {"priority": "not-a-priority"})
+    assert updated["priority"] == "medium"
+    assert {item["priority"] for item in get_tasks()} == {"medium"}
 
 
 def test_create_voice_task_works_with_legacy_supabase_schema(monkeypatch):

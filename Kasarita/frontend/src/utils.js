@@ -23,8 +23,13 @@ export function cap(s) {
   return s.charAt(0).toUpperCase() + s.slice(1)
 }
 
+export function normalizeTaskPriority(priority) {
+  const normalized = String(priority || '').trim().toLowerCase()
+  return ['high', 'medium', 'low'].includes(normalized) ? cap(normalized) : 'Medium'
+}
+
 export function sortTasksByPriorityAndDueDate(tasks) {
-  const priorityOrder = { high: 0, medium: 1, low: 2, normal: 3 }
+  const priorityOrder = { high: 0, medium: 1, low: 2 }
   const statusOrder = { 'in progress': 0, 'to do': 1, done: 2 }
 
   return [...tasks].sort((a, b) => {
@@ -32,8 +37,8 @@ export function sortTasksByPriorityAndDueDate(tasks) {
     if (doneDiff !== 0) return doneDiff
 
     const priorityDiff =
-      (priorityOrder[(a.priority || '').toLowerCase()] ?? 99) -
-      (priorityOrder[(b.priority || '').toLowerCase()] ?? 99)
+      priorityOrder[normalizeTaskPriority(a.priority).toLowerCase()] -
+      priorityOrder[normalizeTaskPriority(b.priority).toLowerCase()]
     if (priorityDiff !== 0) return priorityDiff
 
     const dateDiff = (a.due || '9999-12-31').localeCompare(b.due || '9999-12-31')
@@ -66,15 +71,10 @@ export function computeStats(tasks, now = new Date()) {
     return 'To do'
   }
   const priorityOf = (task) => {
-    const priority = (task.priority || '').toLowerCase()
-    if (priority === 'high') return 'High'
-    if (priority === 'medium') return 'Medium'
-    if (priority === 'low') return 'Low'
-    if (priority === 'normal') return 'Normal'
-    return 'Other'
+    return normalizeTaskPriority(task.priority)
   }
   const statusCounts = { 'To do': 0, 'In progress': 0, Done: 0 }
-  const byPriority = { High: 0, Medium: 0, Low: 0, Normal: 0, Other: 0 }
+  const byPriority = { High: 0, Medium: 0, Low: 0 }
   const bySubject = new Map()
 
   tasks.forEach((task) => {

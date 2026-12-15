@@ -82,6 +82,11 @@ export default function Dashboard() {
     return text ? text[0].toLocaleUpperCase() + text.slice(1) : text
   }
 
+  function startDashboardFocusSession() {
+    startStudySession('Coding', 25)
+    setRoute('study')
+  }
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.75rem' }}>
       {/* Header Greeting */}
@@ -90,7 +95,7 @@ export default function Dashboard() {
           <h1>Welcome back, {currentUser?.name?.split(' ')[0] || 'Student'}! </h1>
           <p className="page-subtitle">Here is your study command center and learning progress for today.</p>
         </div>
-        <button className="btn btn-primary" data-tour="dashboard-focus" onClick={() => startStudySession('Coding', 25)}>
+        <button className="btn btn-primary" data-tour="dashboard-focus" onClick={startDashboardFocusSession}>
           <Timer size={18} />
           Start 25m Focus Session
         </button>
@@ -124,7 +129,7 @@ export default function Dashboard() {
         </div>
 
         {/* Streak & Today's Progress Card */}
-        <div className="glass-card streak-card" style={{ flexDirection: 'column', alignItems: 'flex-start', justifyContent: 'center' }}>
+        <div className="glass-card streak-card" data-tour="dashboard-streak" style={{ flexDirection: 'column', alignItems: 'flex-start', justifyContent: 'center' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
             <span className="flame-icon">🔥</span>
             <div>
@@ -299,7 +304,7 @@ export default function Dashboard() {
       </section>
 
       {/* CS Fun Fact Card (Did You Know?) */}
-      <div className="funfact-card">
+      <div className="funfact-card" data-tour="dashboard-funfact">
         <div className="funfact-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <Lightbulb size={17} color="var(--accent-amber)" />

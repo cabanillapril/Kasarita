@@ -1,11 +1,13 @@
 import io
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import time
 import sys
 import wave
+from datetime import date
 from array import array
 from functools import lru_cache
 from pathlib import Path
@@ -19,6 +21,7 @@ import json
 from starlette.concurrency import run_in_threadpool
 from typing import Any, Optional
 from dotenv import load_dotenv
+from xml.sax.saxutils import escape
 from .mcp import (
     call_tool,
     get_tasks,
@@ -35,8 +38,14 @@ from .mcp import (
     enroll_chip,
     verify_chip,
     use_supabase,
+    get_audio_settings,
+    save_audio_settings,
     get_study_progress,
     save_study_progress,
+    save_voice_note,
+    get_voice_notes,
+    get_voice_note,
+    delete_voice_note,
 )
 
 load_dotenv()
@@ -119,6 +128,10 @@ class AskResponse(BaseModel):
 class TTSRequest(BaseModel):
     text: str = Field(min_length=1, max_length=600)
 
+class AudioSettingsRequest(BaseModel):
+    speaker_volume: Optional[int] = Field(default=None, ge=0, le=100)
+    tts_voice: Optional[str] = Field(default=None, min_length=1, max_length=100)
+
 class TTSNotConfiguredError(RuntimeError):
     pass
 
@@ -137,6 +150,22 @@ class ToolCallRequest(BaseModel):
 
 class TaskRequest(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+def apply_speaker_volume(pcm_audio: bytes, speaker_volume: int) -> bytes:
+    if speaker_volume == 100:
+        return pcm_audio
+
+    samples = array("h")
+    samples.frombytes(pcm_audio)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    scale = speaker_volume / 100
+    for index, sample in enumerate(samples):
+        samples[index] = round(sample * scale)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return samples.tobytes()
 
 
 async def request_ai_completion(base_url: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -177,9 +206,167 @@ async def _invoke_ai_tutor(question: str, session_id: str = "default", user_id: 
     except Exception:
         return await ask_ai_tutor(question)
 
+
+async def _generate_voice_note_content(system_prompt: str, transcript: str, max_tokens: int = 1200) -> str:
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise HTTPException(status_code=503, detail="AI generation is not configured. Set OPENAI_API_KEY in the backend environment.")
+
+    base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": transcript},
+        ],
+        "temperature": 0.2,
+        "max_tokens": max_tokens,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=45) as client:
+            response = await client.post(
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json=payload,
+            )
+        response.raise_for_status()
+        content = response.json()["choices"][0]["message"]["content"]
+    except httpx.HTTPStatusError as error:
+        logger.warning("Voice-note AI generation failed with HTTP %s.", error.response.status_code)
+        raise HTTPException(
+            status_code=502,
+            detail=f"The AI provider returned HTTP {error.response.status_code}.",
+        ) from error
+    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as error:
+        logger.warning("Could not generate voice-note content: %s", error)
+        raise HTTPException(status_code=502, detail="Could not generate content from this voice note.") from error
+
+    if not isinstance(content, str) or not content.strip():
+        raise HTTPException(status_code=502, detail="The AI provider returned an empty response.")
+    return content.strip()
+
+
+def _voice_note_for_user(user_id: str, note_id: str) -> dict[str, Any]:
+    try:
+        note = get_voice_note(user_id, note_id)
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    if not note:
+        raise HTTPException(status_code=404, detail="Voice note not found.")
+    return note
+
+
+def _parse_voice_note_request(transcript: str) -> tuple[bool, str]:
+    match = re.match(
+        r"^\s*(?:please\s+)?save\s+(?:this|that)\s+as\s+a\s+voice\s+note\b\s*[:,;-]?\s*(.*)$",
+        transcript,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return False, ""
+    content = re.sub(r"^(?:about|that says|saying)\s+", "", match.group(1).strip(), flags=re.IGNORECASE)
+    return True, content
+
+
+async def generate_voice_note_task_suggestions(note: dict[str, Any]) -> list[dict[str, Any]]:
+    system_prompt = (
+        "Extract actionable tasks from the supplied student voice note. "
+        "Return only a JSON object with a 'tasks' array. Each task must have title, subject, priority, and due_date. "
+        "Use concise titles; subject may be General; priority must be low, medium, or high; due_date must be YYYY-MM-DD or null. "
+        "Only assign a due date that is explicitly stated in the note; do not invent tasks or dates. "
+        "Return an empty array if there are no actionable tasks. Limit the result to 8 tasks."
+    )
+    raw = await _generate_voice_note_content(system_prompt, note["transcript"], max_tokens=1200)
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise HTTPException(status_code=502, detail="The AI provider returned invalid task suggestions.") from error
+
+    suggestions = payload.get("tasks") if isinstance(payload, dict) else None
+    if not isinstance(suggestions, list):
+        raise HTTPException(status_code=502, detail="The AI provider returned invalid task suggestions.")
+
+    validated: list[dict[str, Any]] = []
+    for suggestion in suggestions[:8]:
+        if not isinstance(suggestion, dict):
+            raise HTTPException(status_code=502, detail="The AI provider returned an invalid task.")
+        title = suggestion.get("title")
+        subject = suggestion.get("subject", "General")
+        priority = suggestion.get("priority", "medium")
+        due_date = suggestion.get("due_date")
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 200:
+            raise HTTPException(status_code=502, detail="The AI provider returned an invalid task title.")
+        if not isinstance(subject, str) or not subject.strip():
+            raise HTTPException(status_code=502, detail="The AI provider returned an invalid task subject.")
+        if not isinstance(priority, str) or priority not in {"low", "medium", "high"}:
+            raise HTTPException(status_code=502, detail="The AI provider returned an invalid task priority.")
+        if due_date is not None:
+            if not isinstance(due_date, str):
+                raise HTTPException(status_code=502, detail="The AI provider returned an invalid task due date.")
+            try:
+                date.fromisoformat(due_date)
+            except ValueError as error:
+                raise HTTPException(status_code=502, detail="The AI provider returned an invalid task due date.") from error
+        validated.append({
+            "title": title.strip(),
+            "subject": subject.strip(),
+            "priority": priority,
+            "due_date": due_date,
+        })
+    return validated
+
+
+async def generate_voice_note_reviewer(note: dict[str, Any]) -> str:
+    system_prompt = (
+        "Create a clear study reviewer using only the supplied student voice note. "
+        "Organize it with a title, key ideas, brief explanations, and a short self-test with answers. "
+        "Do not invent facts; identify unclear or incomplete source details as such."
+    )
+    return await _generate_voice_note_content(system_prompt, note["transcript"], max_tokens=1800)
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+@app.get("/settings/audio")
+def read_audio_settings(request: Request):
+    user = current_user(request)
+    try:
+        settings = get_audio_settings(user["id"])
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return {
+        **settings,
+        "tts_voices": available_tts_voices(),
+    }
+
+
+@app.put("/settings/audio")
+def update_audio_settings(req: AudioSettingsRequest, request: Request):
+    user = current_user(request)
+    updates = req.model_dump(exclude_unset=True)
+    if not updates:
+        raise HTTPException(status_code=422, detail="At least one audio setting is required.")
+    if any(value is None for value in updates.values()):
+        raise HTTPException(status_code=422, detail="Audio settings cannot be null.")
+    selected_voice = next(
+        (voice for voice in available_tts_voices() if voice["id"] == updates.get("tts_voice")),
+        None,
+    )
+    if "tts_voice" in updates and selected_voice is None:
+        raise HTTPException(status_code=422, detail="Select an available assistant voice.")
+    if selected_voice and not selected_voice["available"]:
+        raise HTTPException(
+            status_code=503,
+            detail="Configure AZURE_SPEECH_KEY and AZURE_SPEECH_REGION in backend/.env to enable Azure voices.",
+        )
+    try:
+        settings = save_audio_settings(user["id"], updates)
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return {key: settings[key] for key in updates}
 
 
 def current_user(request: Optional[Request]) -> dict[str, Any]:
@@ -317,17 +504,50 @@ def verify_user_chip(req: ChipRequest):
     return {"status": "ok", "user_id": user_id, "access_token": device_token}
 
 @app.post("/tts")
-async def text_to_speech(req: TTSRequest):
+async def text_to_speech(req: TTSRequest, request: Request):
     text = clean_for_speech(req.text)
     if not text:
         raise HTTPException(status_code=422, detail="Text must contain speakable content.")
 
+    authorization = request.headers.get("authorization", "")
+    device_token = request.headers.get("x-device-token", "")
+    configured_device_token = os.getenv("KASARITA_DEVICE_TOKEN", "")
+    has_device_user = (
+        device_token
+        and configured_device_token
+        and device_token == configured_device_token
+        and active_device_user is not None
+    )
+    has_authorization = authorization.lower().startswith("bearer ")
+    if (
+        not has_authorization
+        and not has_device_user
+        and os.getenv("SUPABASE_URL")
+        and os.getenv("SUPABASE_KEY")
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Authenticate the ESP32 with an enrolled RFID card to use that account's audio settings.",
+        )
+    user_id = (
+        current_user(request)["id"]
+        if has_authorization or has_device_user
+        else "local-user"
+    )
     try:
-        pcm_audio = await run_in_threadpool(synthesize_speech_pcm, text)
+        settings = get_audio_settings(user_id)
+        pcm_audio = await run_in_threadpool(
+            synthesize_speech_pcm,
+            text,
+            settings["tts_voice"],
+        )
+        pcm_audio = apply_speaker_volume(pcm_audio, settings["speaker_volume"])
     except TTSNotConfiguredError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
     except Exception as error:
-        logger.exception("Piper speech synthesis failed.")
+        logger.exception("Speech synthesis failed.")
         raise HTTPException(status_code=500, detail="Speech synthesis failed; check backend logs.") from error
 
     return Response(
@@ -338,6 +558,14 @@ async def text_to_speech(req: TTSRequest):
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest, request: Request):
+    if req.device_id == "esp32-s3" and req.text.strip().casefold() == "boot":
+        return ChatResponse(
+            reply="Backend connected.",
+            status="ok",
+            intent="health_check",
+            device_id=req.device_id,
+        )
+
     user = current_user(request)
     source = "esp32" if (req.device_id and "esp" in req.device_id.lower()) else "web"
     session_id = req.session_id or req.device_id or "default"
@@ -691,6 +919,39 @@ def delete_task_endpoint(task_id: str, request: Request):
         return {"status": "error", "error": str(error)}
     return {"status": "ok", "task_id": task_id}
 
+@app.get("/voice-notes")
+def list_voice_notes_endpoint(request: Request):
+    user = current_user(request)
+    try:
+        return {"notes": get_voice_notes(user["id"])}
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+@app.delete("/voice-notes/{note_id}")
+def delete_voice_note_endpoint(note_id: str, request: Request):
+    user = current_user(request)
+    try:
+        deleted = delete_voice_note(user["id"], note_id)
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Voice note not found.")
+    return {"status": "ok", "note_id": note_id}
+
+@app.post("/voice-notes/{note_id}/tasks")
+async def suggest_voice_note_tasks_endpoint(note_id: str, request: Request):
+    user = current_user(request)
+    note = _voice_note_for_user(user["id"], note_id)
+    tasks = await generate_voice_note_task_suggestions(note)
+    return {"tasks": tasks}
+
+@app.post("/voice-notes/{note_id}/reviewer")
+async def generate_voice_note_reviewer_endpoint(note_id: str, request: Request):
+    user = current_user(request)
+    note = _voice_note_for_user(user["id"], note_id)
+    reviewer = await generate_voice_note_reviewer(note)
+    return {"reviewer": reviewer}
+
 @app.post("/audio", response_model=AudioResponse)
 async def audio(request: Request):
     user = current_user(request)
@@ -735,6 +996,39 @@ async def audio(request: Request):
             message="No speech was detected.",
             bytes_received=len(audio_bytes),
             transcript="",
+            device_id=request.headers.get("x-device-id"),
+        )
+
+    is_voice_note_request, note_text = _parse_voice_note_request(transcript)
+    if is_voice_note_request:
+        if not note_text:
+            return AudioResponse(
+                status="error",
+                message="Please say what you want to save after the voice-note phrase.",
+                bytes_received=len(audio_bytes),
+                transcript=transcript,
+                answer="Please say what to save after, save this as a voice note.",
+                device_id=request.headers.get("x-device-id"),
+            )
+        try:
+            note = save_voice_note(user["id"], note_text)
+        except (ValueError, sqlite3.Error) as error:
+            logger.warning("Could not save an ESP32 voice note for user %s: %s", user["id"], error)
+            return AudioResponse(
+                status="error",
+                message=f"Could not save the voice note: {error}",
+                bytes_received=len(audio_bytes),
+                transcript=note_text,
+                answer="I couldn't save that voice note. Please try again.",
+                device_id=request.headers.get("x-device-id"),
+            )
+        return AudioResponse(
+            status="note_saved",
+            message="Voice note saved.",
+            bytes_received=len(audio_bytes),
+            transcript=note_text,
+            answer="I saved that voice note. You can open Voice Notes in the web app.",
+            action={"type": "save_voice_note", "note_id": note["id"]},
             device_id=request.headers.get("x-device-id"),
         )
 
@@ -833,16 +1127,47 @@ async def audio(request: Request):
     return resp
 
 
-@lru_cache(maxsize=1)
-def get_piper_voice():
-    model_setting = os.getenv("PIPER_MODEL", "models/en_US-lessac-medium.onnx")
-    model_path = Path(model_setting)
-    if not model_path.is_absolute():
-        model_path = Path(__file__).resolve().parents[1] / model_path
+def piper_models_directory() -> Path:
+    return Path(__file__).resolve().parents[1] / "models"
+
+
+AZURE_TTS_VOICES = (
+    ("azure:en-US-AriaNeural", "Azure Aria (online)", "en-US-AriaNeural"),
+    ("azure:en-US-JennyNeural", "Azure Jenny (online)", "en-US-JennyNeural"),
+)
+
+
+def available_tts_voices() -> list[dict[str, Any]]:
+    voices = []
+    for model_path in sorted(piper_models_directory().glob("*.onnx")):
+        voice_name = model_path.stem.removeprefix("en_US-").rsplit("-", 1)[0]
+        label = voice_name.replace("_", " ").title().replace("Hfc", "HFC")
+        voices.append({"id": model_path.name, "label": f"{label} (offline)", "available": True})
+    voices.extend(
+        {
+            "id": voice_id,
+            "label": label,
+            "available": azure_speech_is_configured(),
+        }
+        for voice_id, label, _ in AZURE_TTS_VOICES
+    )
+    return voices
+
+
+@lru_cache(maxsize=3)
+def get_piper_voice(voice_name: Optional[str] = None):
+    if voice_name is None:
+        model_path = Path(os.getenv("PIPER_MODEL", "models/en_US-hfc_female-medium.onnx"))
+        if not model_path.is_absolute():
+            model_path = Path(__file__).resolve().parents[1] / model_path
+    else:
+        if Path(voice_name).name != voice_name or not voice_name.endswith(".onnx"):
+            raise TTSNotConfiguredError("Select an available Piper voice.")
+        model_path = piper_models_directory() / voice_name
     if not model_path.is_file():
         raise TTSNotConfiguredError(
             f"Piper voice model not found at {model_path}. Install a Piper voice model "
-            "and set PIPER_MODEL in backend/.env."
+            "or select an installed voice in Settings."
         )
 
     try:
@@ -859,8 +1184,55 @@ def get_piper_voice():
         raise TTSNotConfiguredError(f"Could not load Piper voice model at {model_path}.") from error
 
 
-def synthesize_speech_pcm(text: str) -> bytes:
-    voice = get_piper_voice()
+def synthesize_azure_speech_pcm(text: str, voice_id: str) -> bytes:
+    voice_name = next(
+        (name for configured_id, _, name in AZURE_TTS_VOICES if configured_id == voice_id),
+        None,
+    )
+    if voice_name is None:
+        raise TTSNotConfiguredError("Select an available Azure voice.")
+    api_key = os.getenv("AZURE_SPEECH_KEY", "").strip()
+    region = os.getenv("AZURE_SPEECH_REGION", "").strip().lower()
+    if not api_key or not region or not re.fullmatch(r"[a-z0-9-]+", region):
+        raise TTSNotConfiguredError(
+            "Azure voices require AZURE_SPEECH_KEY and AZURE_SPEECH_REGION in backend/.env."
+        )
+
+    ssml = (
+        "<speak version='1.0' xml:lang='en-US'>"
+        f"<voice name='{voice_name}'>{escape(text)}</voice>"
+        "</speak>"
+    )
+    try:
+        response = httpx.post(
+            f"https://{region}.tts.speech.microsoft.com/cognitiveservices/v1",
+            content=ssml.encode("utf-8"),
+            headers={
+                "Ocp-Apim-Subscription-Key": api_key,
+                "Content-Type": "application/ssml+xml",
+                "X-Microsoft-OutputFormat": "raw-16khz-16bit-mono-pcm",
+                "User-Agent": "Kasarita",
+            },
+            timeout=45,
+        )
+        response.raise_for_status()
+    except httpx.HTTPStatusError as error:
+        raise RuntimeError(
+            f"Azure AI Speech synthesis returned HTTP {error.response.status_code}. "
+            "Check the key, region, and F0 quota."
+        ) from error
+    except httpx.HTTPError as error:
+        raise RuntimeError("Could not reach Azure AI Speech for voice synthesis.") from error
+
+    if not response.content or len(response.content) % 2:
+        raise RuntimeError("Azure AI Speech returned invalid PCM audio.")
+    return response.content
+
+
+def synthesize_speech_pcm(text: str, voice_name: Optional[str] = None) -> bytes:
+    if voice_name and voice_name.startswith("azure:"):
+        return synthesize_azure_speech_pcm(text, voice_name)
+    voice = get_piper_voice(voice_name)
     chunks = list(voice.synthesize(text))
     if not chunks:
         raise RuntimeError("Piper returned no audio.")
@@ -927,12 +1299,12 @@ def get_transcription_model():
     )
 
 
-def transcribe_pcm(audio_bytes: bytes) -> Optional[str]:
-    try:
-        model = get_transcription_model()
-    except ImportError:
-        return None
+def azure_speech_is_configured() -> bool:
+    region = os.getenv("AZURE_SPEECH_REGION", "").strip().lower()
+    return bool(os.getenv("AZURE_SPEECH_KEY", "").strip() and re.fullmatch(r"[a-z0-9-]+", region))
 
+
+def pcm_to_wav(audio_bytes: bytes) -> io.BytesIO:
     wav_buffer = io.BytesIO()
     with wave.open(wav_buffer, "wb") as wav_file:
         wav_file.setnchannels(1)
@@ -940,7 +1312,16 @@ def transcribe_pcm(audio_bytes: bytes) -> Optional[str]:
         wav_file.setframerate(16000)
         wav_file.writeframes(audio_bytes)
     wav_buffer.seek(0)
+    return wav_buffer
 
+
+def transcribe_pcm(audio_bytes: bytes) -> Optional[str]:
+    try:
+        model = get_transcription_model()
+    except ImportError:
+        return None
+
+    wav_buffer = pcm_to_wav(audio_bytes)
     segments, _ = model.transcribe(wav_buffer, beam_size=5, vad_filter=True)
     return " ".join(segment.text.strip() for segment in segments).strip()
 

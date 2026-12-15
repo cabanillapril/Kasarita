@@ -1,7 +1,7 @@
 import React from 'react'
 import { useApp } from '../context/store.jsx'
 import {
-  Trophy, Zap, Flame, Star, TrendingUp, Award, BarChart3
+  Trophy, Zap, Flame, Star, TrendingUp, Award, BarChart3, Check
 } from 'lucide-react'
 import { getLevelTitle, XP_MILESTONES } from '../levelTitles.js'
 import { DEFAULT_SUBJECT_NAMES, getSubjectColors } from '../subjectConfig.js'
@@ -172,7 +172,7 @@ export default function Progress() {
           </div>
 
           {/* XP Milestones */}
-          <div className="glass-card">
+          <div className="glass-card" data-tour="progress-milestones">
             <h3 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '1.25rem' }}>
               <Zap size={20} color="var(--accent-violet)" />
               XP Milestones
@@ -191,7 +191,7 @@ export default function Progress() {
           </div>
 
           {/* Daily Quests */}
-          <div className="glass-card">
+          <div className="glass-card" data-tour="progress-quests">
             <h3 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '1.25rem' }}>
               <Star size={20} color="var(--accent-amber)" />
               Quest Log
@@ -199,7 +199,9 @@ export default function Progress() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
               {quests.map((q) => (
                 <div key={q.id} className={`quest-row ${q.completed ? 'done' : ''}`}>
-                  <span style={{ fontSize: '1rem' }}>{q.completed ? '✅' : '⭕'}</span>
+                  <div className={`task-checkbox ${q.completed ? 'checked' : ''}`}>
+                    {q.completed && <Check size={16} strokeWidth={3} />}
+                  </div>
                   <span style={{ flex: 1, fontSize: '0.9rem', color: 'var(--text-main)' }}>
                     {q.title}
                   </span>

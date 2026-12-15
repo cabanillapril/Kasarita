@@ -1,6 +1,6 @@
 # Kasarita Compliance Matrix
 
-**Last updated:** 2026-12-07  
+**Last updated:** 2026-12-12  
 **Scope:** Recent frontend improvements recorded against the requested user experience and task-ordering behavior.
 
 > This matrix tracks implementation against the stated requirements. “Implemented” indicates source-level behavior and focused validation; it is not a claim of external certification or formal standards compliance.
@@ -14,6 +14,8 @@
 | NOTIFY-01 | In-app notifications | Show categorized notifications, allow users to manage notification content and preferences, and persist read/dismiss state. | Implemented | Production frontend build passed; notification lifecycle and preference behavior reviewed. |
 | TASK-ANALYTICS-01 | Personal task analytics | Show task metrics and breakdowns for the signed-in user’s own saved tasks. | Implemented | Production frontend build passed; focused per-user metric calculations checked. |
 | CAPABILITY-01 | Capability transparency | Inform users that AI replies are text-based and image generation is unavailable. | Implemented | Production frontend build passed; Chat UI and text-to-speech control reviewed. |
+| AUDIO-VOICE-01 | Voice controls and spoken responses | Let users choose the assistant voice, provide feedback at the 10-second recording mark, and keep spoken replies clear and natural. | Implemented | Settings voice selector, ESP32 recording status flow, and TTS response guidance reviewed. |
+| AUDIO-NOTES-01 | Voice transcription and reuse | Let users save ESP32 speech as a text reference and reuse it for task suggestions or a study reviewer. | Implemented | Focused backend voice-note tests passed; frontend production build passed. |
 | CHAT-ATTR-01 | Chat participant identity | Attribute assistant messages to the system and user messages to the signed-in person. | Implemented | Production frontend build passed; message header rendering reviewed. |
 | PROFILE-AVATAR-01 | User profile avatar | Use the signed-in user’s profile icon/photo in chat and allow an optional profile photo. | Implemented | Production frontend build passed; profile-image lifecycle and account-scoped display reviewed. |
 
@@ -28,7 +30,9 @@ New users should be introduced to the system through an interactive tutorial tha
 - The first signed-in visit starts a guided tour through Dashboard, Tasks, AI Companion, Study Focus, Progress, Analytics, and Settings.
 - Each step identifies a real target in the current page. A dimmed backdrop and highlighted target make the described area visible while a nearby callout explains its purpose.
 - The tour provides progress, Back, Next, Skip, and Close controls. Targets are scrolled into view and the callout is positioned relative to the target.
-- A **Tour this page** launcher starts only the current page’s steps, so users can learn a page without replaying the complete tour.
+- Tour steps follow each page's visible section order and cover all key sections, including Settings audio and privacy controls, Study techniques and subject-time, Progress milestones and quests, and Analytics subject breakdown.
+- The AI Companion tour covers the message history, chat composer, Voice Notes control, and Clear Memory control. Clear Memory is disabled when the conversation is empty so it remains a valid tour target.
+- A floating question-mark launcher expands to show **Tour this page** on hover or keyboard focus; activating it starts only the current page’s steps.
 - Completion is saved per user in browser storage. The new walkthrough uses a versioned completion key so an earlier generic tour does not count as completion of this improved walkthrough.
 - No walkthrough entry is added to the sidebar.
 
@@ -56,7 +60,7 @@ Show the next task based on priority and schedule. If tasks share a priority, or
 ### Ordering rules
 
 1. Unfinished tasks appear before completed tasks.
-2. Among unfinished tasks, priority is ordered **High → Medium → Low → Normal**.
+2. Among unfinished tasks, priority is ordered **High → Medium → Low**. Legacy or unrecognized values are normalized to Medium.
 3. Tasks with equal priority are ordered by earliest due date first.
 4. Tasks without a due date follow dated tasks of the same priority.
 5. If priority and due date are equal, **In progress** is listed before **To do**; otherwise the existing order is preserved.
@@ -127,7 +131,7 @@ Improve Task Analytics so each signed-in user can understand their own task work
 
 - Analytics uses only the signed-in user’s `userData.tasks`, and identifies the account the report is for.
 - Summary cards show that account’s total, completed, open, overdue, completion-rate, and current completion-streak metrics.
-- The page visualizes the same account’s weekly recorded completions, task priority distribution (including Normal and unrecognized priorities), status distribution, and subject distribution.
+- The page visualizes the same account’s weekly recorded completions, task priority distribution (High, Medium, and Low), status distribution, and subject distribution.
 - Analytics uses a compact, unboxed metric strip and a small number of open chart sections with subtle dividers, instead of placing every metric and chart in a separate card.
 - Empty states explain when there is no data to display. Subject charts show the six most-used subjects and group any remaining subjects so the chart stays readable.
 - Date-only due dates and weekly buckets use the user’s local calendar day to avoid UTC date shifts.
@@ -138,7 +142,7 @@ Improve Task Analytics so each signed-in user can understand their own task work
 |---|---|
 | Analytics showed total, completed, completion rate, streak, weekly completions, and priority, with no explicit account context. | The report names the account and clearly identifies that its metrics use only its saved tasks. |
 | Users could not see how many tasks remained open or were overdue. | Personalized summary cards surface open and overdue work at a glance. |
-| There was no breakdown by task status or subject, and Normal priority tasks were omitted from the priority chart. | New status and subject charts show individual workload patterns, and the priority distribution includes Normal and other values. |
+| There was no breakdown by task status or subject. | New status and subject charts show individual workload patterns, and the priority distribution covers High, Medium, and Low. |
 | Empty weekly data still rendered a blank chart, and date buckets were derived using UTC dates. | A no-activity message appears for empty weeks, and date buckets use local calendar dates. |
 | Each metric and chart occupied its own framed card, creating a dense grid of boxes. | Metrics now read as a single visual strip; charts share an open report layout with whitespace and subtle separators. |
 
@@ -182,6 +186,24 @@ Clearly communicate relevant system limitations to users, including that AI resp
 - Production frontend build passed after the capability note was added.
 - Source review confirms the stated limitation matches the text-message interface and that text-to-speech is identified as optional playback, not image generation.
 
+## AUDIO-VOICE-01 — Voice controls and clear spoken responses
+
+### Requirement
+
+Let users choose the assistant voice, provide clear feedback when voice recording reaches 10 seconds, and make spoken assistant replies easy to follow.
+
+### Implementation
+
+- Settings provides one **Assistant Voice** dropdown for selecting an available offline or online voice.
+- When a recording reaches 10 seconds, the ESP32 briefly displays **10s passed**. If the user keeps holding the button, recording continues and the display changes to **Continuing...**; releasing the button ends recording and sends the captured audio. The prompt is visual feedback, not a spoken yes/no question.
+- Assistant replies are guided to use brief conversational English, usually one to three short sentences, natural spoken wording, and complete sentences. TTS input is cleaned of markdown and formatting that would sound unnatural when read aloud.
+
+### Evidence
+
+- [Settings.jsx](../frontend/src/pages/Settings.jsx#L510) exposes the selectable Assistant Voice setting.
+- [state_machine.cpp](../src/app/state_machine.cpp#L110) shows the 10-second status and hold-to-continue behavior.
+- [main.py](../backend/app/main.py#L53) defines concise, natural spoken-response guidance; [clean_for_speech](../backend/app/mcp.py#L368) removes formatting before TTS.
+
 ## CHAT-ATTR-01 — AI Companion participant identity
 
 ### Requirement
@@ -212,6 +234,34 @@ In the AI Companion, identify Kasarita with the system logo instead of an ESP32 
 
 - Production frontend build passed after chat attribution changes.
 - Source review confirms the active account name is used for user messages and channel-source labels are no longer displayed in the chat headers.
+
+## AUDIO-NOTES-01 — ESP32 voice-note transcription and reuse
+
+### Requirement
+
+Allow a user to save an ESP32 voice recording as text for later reference, then use that text to create tasks or prepare a study reviewer.
+
+### Implementation
+
+- The user explicitly starts a saved note by saying **“Save this as a voice note”** followed by the content. Ordinary voice commands are not archived.
+- Kasarita saves the recognized transcript, not the original audio recording, to the signed-in user's voice-note library.
+- A small **Voice Notes** icon in the AI Companion header opens a modal listing saved transcripts, with `.txt` downloads.
+- Users can ask Kasarita to extract suggested tasks, review them, and add selected tasks to the task list. They can also generate a study reviewer and download it as a text file.
+- Task extraction and reviewer generation require `OPENAI_API_KEY`. Task suggestions are not added automatically.
+- Supabase deployments must apply the updated `backend/supabase_schema.sql` to create the account-scoped `voice_notes` table and policy.
+
+### Evidence
+
+- [main.py](../backend/app/main.py#L983) recognizes the explicit ESP32 save phrase; [voice-note endpoints](../backend/app/main.py#L903) provide account-scoped note, task-suggestion, and reviewer operations.
+- [save_voice_note](../backend/app/mcp.py#L373) persists transcripts, while list/read/delete operations are scoped to the account.
+- [Chat.jsx](../frontend/src/pages/Chat.jsx#L151) opens [VoiceNotes.jsx](../frontend/src/pages/VoiceNotes.jsx#L23) in a modal on the AI Companion page, providing the transcript list, `.txt` downloads, task approval, and reviewer download.
+- [supabase_schema.sql](../backend/supabase_schema.sql#L36) defines the voice-note table and row-level security policy.
+
+### Verification
+
+- Focused backend tests cover explicit saving, ordinary-command non-archiving, per-user task suggestion access, and reviewer output.
+- Frontend production build passed.
+- AI provider calls are mocked in tests; live provider generation has not been tested.
 
 ## PROFILE-AVATAR-01 — User profile avatar
 

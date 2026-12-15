@@ -19,14 +19,24 @@ export default function TaskForm({ existing, onDone }) {
   const [status, setStatus] = useState(existing?.status || 'To do')
   const [due, setDue] = useState(existing?.due || '')
   const [notes, setNotes] = useState(existing?.notes || '')
+  const [saving, setSaving] = useState(false)
 
-  function submit(e) {
+  async function submit(e) {
     e.preventDefault()
-    if (!title.trim()) return
+    if (!title.trim() || saving) return
     const fields = { title: cap(title.trim()), subject, priority, status, due: due || null, notes: notes.trim() }
-    if (isEdit) updateTask(existing.id, fields)
-    else addTask(fields)
-    onDone()
+    setSaving(true)
+    try {
+      if (isEdit) {
+        const saved = await updateTask(existing.id, fields)
+        if (!saved) return
+      } else {
+        addTask(fields)
+      }
+      onDone()
+    } finally {
+      setSaving(false)
+    }
   }
 
   return (
@@ -70,11 +80,12 @@ export default function TaskForm({ existing, onDone }) {
         <textarea rows="2" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Optional" />
       </label>
       <div className="modal-actions">
-        <button type="button" className="btn btn-ghost" onClick={onDone}>
+        <button type="button" className="btn btn-ghost"         onClick={onDone}
+        disabled={saving}>
           Cancel
         </button>
-        <button type="submit" className="btn btn-accent">
-          {isEdit ? 'Save changes' : 'Add task'}
+        <button type="submit" className="btn btn-accent" disabled={saving}>
+        {saving ? 'Saving...' : isEdit ? 'Save changes' : 'Add task'}
         </button>
       </div>
     </form>

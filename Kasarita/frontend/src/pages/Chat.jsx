@@ -1,11 +1,14 @@
 import React, { useState, useRef, useEffect } from 'react'
 import { useApp } from '../context/store.jsx'
-import { Send, Bot, Info, User, Volume2, Trash2 } from 'lucide-react'
+import { Send, Bot, Info, User, Volume2, Trash2, FileText } from 'lucide-react'
 import { speak } from '../utils.js'
+import Modal from '../components/Modal.jsx'
+import VoiceNotes from './VoiceNotes.jsx'
 
 export default function Chat() {
   const { currentUser, userData, sendWebChatMessage, clearChatMemory } = useApp()
   const [input, setInput] = useState('')
+  const [voiceNotesOpen, setVoiceNotesOpen] = useState(false)
   const messagesEndRef = useRef(null)
 
   const messages = userData?.messages || []
@@ -22,7 +25,7 @@ export default function Chat() {
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', height: 'calc(100vh - 100px)' }}>
+    <div className="chat-page">
       <div className="page-header" style={{ marginBottom: 0, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
         <div className="page-title-group">
           <h1 style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
@@ -32,16 +35,30 @@ export default function Chat() {
             Converse with Kasarita
           </p>
         </div>
-        {messages.length > 0 && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+          <button
+            type="button"
+            onClick={() => setVoiceNotesOpen(true)}
+            className="btn btn-secondary"
+            style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem' }}
+            title="View voice notes"
+            aria-label="View voice notes"
+            data-tour="chat-voice-notes"
+          >
+            <FileText size={18} />
+            <span>Voice Notes</span>
+          </button>
           <button
             onClick={clearChatMemory}
             className="btn btn-secondary"
             style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem' }}
             title="Reset conversation context & clear history"
+            disabled={!messages.length}
+            data-tour="chat-clear-memory"
           >
             <Trash2 size={15} /> Clear Memory
           </button>
-        )}
+        </div>
       </div>
 
       <div className="chat-container">
@@ -131,6 +148,12 @@ export default function Chat() {
           </button>
         </form>
       </div>
+
+      {voiceNotesOpen && (
+        <Modal title="Voice Notes" onClose={() => setVoiceNotesOpen(false)}>
+          <VoiceNotes />
+        </Modal>
+      )}
     </div>
   )
 }

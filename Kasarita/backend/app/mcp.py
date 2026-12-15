@@ -9,6 +9,15 @@ from pathlib import Path
 from typing import Any, Optional
 from uuid import uuid4
 
+DEFAULT_SPEAKER_VOLUME = 100
+DEFAULT_TTS_VOICE = "en_US-hfc_female-medium.onnx"
+TASK_PRIORITIES = {"low", "medium", "high"}
+
+
+def normalize_task_priority(priority: Optional[str]) -> str:
+    normalized = str(priority or "").strip().lower()
+    return normalized if normalized in TASK_PRIORITIES else "medium"
+
 
 def database_path() -> Path:
     return Path(os.getenv("KASARITA_DB_PATH", "data/kasarita.db"))
@@ -132,6 +141,19 @@ def initialize_database() -> None:
                 progress_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS voice_notes (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                transcript TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS user_preferences (
+                user_id TEXT PRIMARY KEY,
+                speaker_volume INTEGER NOT NULL DEFAULT 100 CHECK (speaker_volume BETWEEN 0 AND 100),
+                tts_voice TEXT NOT NULL DEFAULT 'en_US-hfc_female-medium.onnx',
+                stt_provider TEXT NOT NULL DEFAULT 'local',
+                updated_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS chip_credentials (
                 user_id TEXT PRIMARY KEY,
                 chip_uid TEXT NOT NULL UNIQUE,
@@ -143,6 +165,18 @@ def initialize_database() -> None:
             columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
             if column not in columns:
                 connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+        preference_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(user_preferences)").fetchall()
+        }
+        if "tts_voice" not in preference_columns:
+            connection.execute(
+                "ALTER TABLE user_preferences ADD COLUMN tts_voice TEXT NOT NULL "
+                "DEFAULT 'en_US-hfc_female-medium.onnx'"
+            )
+        if "stt_provider" not in preference_columns:
+            connection.execute(
+                "ALTER TABLE user_preferences ADD COLUMN stt_provider TEXT NOT NULL DEFAULT 'local'"
+            )
         task_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(tasks)").fetchall()
         }
@@ -150,6 +184,10 @@ def initialize_database() -> None:
             connection.execute(
                 "ALTER TABLE tasks ADD COLUMN subject TEXT NOT NULL DEFAULT 'General'"
             )
+        connection.execute(
+            "UPDATE tasks SET priority = 'medium' "
+            "WHERE lower(trim(coalesce(priority, ''))) NOT IN ('low', 'medium', 'high')"
+        )
         reminder_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(reminders)").fetchall()
         }
@@ -174,8 +212,130 @@ def initialize_database() -> None:
             connection.execute("DROP TABLE chip_credentials_hashed")
 
 
+def get_audio_settings(user_id: str) -> dict[str, Any]:
+    defaults = {
+        "speaker_volume": DEFAULT_SPEAKER_VOLUME,
+        "tts_voice": DEFAULT_TTS_VOICE,
+    }
+    if use_supabase() and user_id != "local-user":
+        result = supabase_request(
+            "GET",
+            "user_preferences",
+            params={
+                "user_id": f"eq.{user_id}",
+                "select": "speaker_volume,tts_voice",
+            },
+        )
+        if not result:
+            return defaults
+        return {
+            "speaker_volume": int(result[0]["speaker_volume"]),
+            "tts_voice": result[0]["tts_voice"],
+        }
+
+    initialize_database()
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT speaker_volume, tts_voice FROM user_preferences WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    if not row:
+        return defaults
+    return {
+        "speaker_volume": int(row["speaker_volume"]),
+        "tts_voice": row["tts_voice"],
+    }
+
+
+def save_audio_settings(user_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+    valid_fields = {"speaker_volume", "tts_voice"}
+    if not updates or not set(updates).issubset(valid_fields):
+        raise ValueError("At least one valid audio setting is required.")
+    if "speaker_volume" in updates:
+        volume = updates["speaker_volume"]
+        if not isinstance(volume, int) or not 0 <= volume <= 100:
+            raise ValueError("Speaker volume must be between 0 and 100.")
+    if "tts_voice" in updates:
+        voice = updates["tts_voice"]
+        if not isinstance(voice, str) or not re.fullmatch(
+            r"(?:[A-Za-z0-9_-]+\.onnx|azure:[A-Za-z0-9-]+)",
+            voice,
+        ):
+            raise ValueError("Select an available assistant voice.")
+    if use_supabase() and user_id != "local-user":
+        existing = supabase_request(
+            "GET",
+            "user_preferences",
+            params={
+                "user_id": f"eq.{user_id}",
+                "select": "speaker_volume,tts_voice",
+            },
+        )
+        current_settings = (
+            {
+                "speaker_volume": int(existing[0]["speaker_volume"]),
+                "tts_voice": existing[0]["tts_voice"],
+            }
+            if existing
+            else {
+                "speaker_volume": DEFAULT_SPEAKER_VOLUME,
+                "tts_voice": DEFAULT_TTS_VOICE,
+            }
+        )
+        settings = {**current_settings, **updates}
+        updated_at = datetime.now(timezone.utc).isoformat()
+        if existing:
+            supabase_request(
+                "PATCH",
+                "user_preferences",
+                params={"user_id": f"eq.{user_id}"},
+                json={**updates, "updated_at": updated_at},
+            )
+        else:
+            supabase_request(
+                "POST",
+                "user_preferences",
+                json={"user_id": user_id, **settings, "updated_at": updated_at},
+            )
+        return settings
+
+    settings = {**get_audio_settings(user_id), **updates}
+    updated_at = datetime.now(timezone.utc).isoformat()
+    initialize_database()
+    with connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO user_preferences (
+                user_id, speaker_volume, tts_voice, updated_at
+            )
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                speaker_volume = excluded.speaker_volume,
+                tts_voice = excluded.tts_voice,
+                updated_at = excluded.updated_at
+            """,
+            (
+                user_id,
+                settings["speaker_volume"],
+                settings["tts_voice"],
+                updated_at,
+            ),
+        )
+    return settings
+
+
+def get_speaker_volume(user_id: str) -> int:
+    return get_audio_settings(user_id)["speaker_volume"]
+
+
+def save_speaker_volume(user_id: str, speaker_volume: int) -> int:
+    return save_audio_settings(user_id, {"speaker_volume": speaker_volume})["speaker_volume"]
+
+
 def get_study_progress(user_id: str) -> dict[str, Any] | None:
     if use_supabase():
+        if user_id == "local-user":
+            return None
         result = supabase_request(
             "GET",
             "study_progress",
@@ -193,6 +353,8 @@ def get_study_progress(user_id: str) -> dict[str, Any] | None:
 
 def save_study_progress(user_id: str, progress: dict[str, Any]) -> dict[str, Any]:
     if use_supabase():
+        if user_id == "local-user":
+            return progress
         record = {"user_id": user_id, "progress": progress}
         updated = supabase_request(
             "PATCH",
@@ -216,6 +378,94 @@ def save_study_progress(user_id: str, progress: dict[str, Any]) -> dict[str, Any
             (user_id, json.dumps(progress), datetime.now(timezone.utc).isoformat()),
         )
     return progress
+
+
+def save_voice_note(user_id: str, transcript: str) -> dict[str, Any]:
+    note = {
+        "id": str(uuid4()),
+        "user_id": user_id,
+        "transcript": transcript,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if use_supabase():
+        if not user_id or user_id == "local-user":
+            raise ValueError("Sign in and link the ESP32 to save voice notes.")
+        return supabase_request("POST", "voice_notes", json=note)[0]
+
+    initialize_database()
+    with connect() as connection:
+        connection.execute(
+            "INSERT INTO voice_notes (id, user_id, transcript, created_at) VALUES (?, ?, ?, ?)",
+            (note["id"], note["user_id"], note["transcript"], note["created_at"]),
+        )
+    return note
+
+
+def get_voice_notes(user_id: str) -> list[dict[str, Any]]:
+    if use_supabase():
+        if not user_id or user_id == "local-user":
+            return []
+        return supabase_request(
+            "GET",
+            "voice_notes",
+            params={
+                "select": "id,transcript,created_at",
+                "user_id": f"eq.{user_id}",
+                "order": "created_at.desc",
+            },
+        )
+
+    initialize_database()
+    with connect() as connection:
+        rows = connection.execute(
+            "SELECT id, transcript, created_at FROM voice_notes WHERE user_id = ? ORDER BY created_at DESC",
+            (user_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_voice_note(user_id: str, note_id: str) -> dict[str, Any] | None:
+    if use_supabase():
+        if not user_id or user_id == "local-user":
+            return None
+        result = supabase_request(
+            "GET",
+            "voice_notes",
+            params={
+                "select": "id,transcript,created_at",
+                "user_id": f"eq.{user_id}",
+                "id": f"eq.{note_id}",
+            },
+        )
+        return result[0] if result else None
+
+    initialize_database()
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT id, transcript, created_at FROM voice_notes WHERE user_id = ? AND id = ?",
+            (user_id, note_id),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def delete_voice_note(user_id: str, note_id: str) -> bool:
+    if use_supabase():
+        if not user_id or user_id == "local-user":
+            return False
+        result = supabase_request(
+            "DELETE",
+            "voice_notes",
+            params={"user_id": f"eq.{user_id}", "id": f"eq.{note_id}"},
+        )
+        return bool(result)
+
+    initialize_database()
+    with connect() as connection:
+        cursor = connection.execute(
+            "DELETE FROM voice_notes WHERE user_id = ? AND id = ?",
+            (user_id, note_id),
+        )
+    return cursor.rowcount > 0
 
 
 def clean_for_speech(text: str) -> str:
@@ -265,7 +515,7 @@ def add_memory_message(session_id: str, role: str, content: str, user_id: Option
         "content": content.strip(),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    if user_id:
+    if user_id and user_id != "local-user":
         msg["user_id"] = user_id
     if use_supabase():
         return supabase_request("POST", "conversation_memory", json=msg)[0]
@@ -342,7 +592,7 @@ OPENAI_TOOL_DEFINITIONS = [
                     "title": {"type": "string", "description": "The title or description of the task to create."},
                     "subject": {"type": "string", "description": "The subject associated with this task."},
                     "due_date": {"type": "string", "description": "Optional due date; accepts calendar dates, weekdays, today, and tomorrow."},
-                    "priority": {"type": "string", "enum": ["low", "normal", "high"], "description": "Task priority level."}
+                    "priority": {"type": "string", "enum": ["low", "medium", "high"], "description": "Task priority level."}
                 },
                 "required": ["title"]
             }
@@ -607,7 +857,7 @@ def _clean_item_title(title: str) -> str:
 def create_task(
     title: str,
     due_date: Optional[str] = None,
-    priority: str = "normal",
+    priority: str = "medium",
     subject: str = "General",
     user_id: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -620,11 +870,11 @@ def create_task(
         "title": title,
         "subject": subject,
         "due_date": _normalize_date_value(due_date) if due_date is not None else extracted_date,
-        "priority": priority,
+        "priority": normalize_task_priority(priority),
         "status": "pending",
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    if user_id:
+    if user_id and user_id != "local-user":
         task["user_id"] = user_id
     if use_supabase():
         try:
@@ -662,9 +912,16 @@ def create_task(
 
 def get_tasks(user_id: Optional[str] = None) -> list[dict[str, Any]]:
     if use_supabase():
+        if user_id == "local-user":
+            return []
         params = {"select": "*", "order": "created_at.asc"}
         if user_id: params["user_id"] = f"eq.{user_id}"
-        return supabase_request("GET", "tasks", params=params)
+        tasks = supabase_request("GET", "tasks", params=params)
+        for task in tasks:
+            task["priority"] = normalize_task_priority(task.get("priority"))
+        return tasks
+    if user_id == "local-user":
+        user_id = None
     initialize_database()
     with connect() as connection:
         query = "SELECT * FROM tasks"
@@ -673,7 +930,10 @@ def get_tasks(user_id: Optional[str] = None) -> list[dict[str, Any]]:
             query += " WHERE user_id = ?"
             params = (user_id,)
         rows = connection.execute(query + " ORDER BY created_at", params).fetchall()
-    return [row_to_dict(row) for row in rows]
+    return [
+        {**row_to_dict(row), "priority": normalize_task_priority(row["priority"])}
+        for row in rows
+    ]
 
 
 def complete_task(task_id: str, user_id: Optional[str] = None) -> dict[str, Any]:
@@ -699,6 +959,8 @@ def complete_task(task_id: str, user_id: Optional[str] = None) -> dict[str, Any]
 def update_task(task_id: str, fields: dict[str, Any], user_id: Optional[str] = None) -> dict[str, Any]:
     task_id = find_task_id(task_id, user_id) if user_id else find_task_id(task_id)
     allowed = {key: value for key, value in fields.items() if key in {"title", "subject", "due_date", "priority", "status"}}
+    if "priority" in allowed:
+        allowed["priority"] = normalize_task_priority(allowed["priority"])
     if "title" in allowed:
         title, extracted_date = extract_calendar_date(str(allowed["title"]))
         title = _clean_item_title(title)
@@ -774,7 +1036,7 @@ def create_reminder(title: str, remind_at: Optional[str] = None, user_id: Option
         "status": "pending",
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    if user_id:
+    if user_id and user_id != "local-user":
         reminder["user_id"] = user_id
     if use_supabase():
         try:
@@ -855,9 +1117,13 @@ def delete_reminder(reminder_id: str, user_id: Optional[str] = None) -> None:
 
 def get_schedule(user_id: Optional[str] = None) -> list[dict[str, Any]]:
     if use_supabase():
+        if user_id == "local-user":
+            return []
         params = {"select": "*", "order": "created_at.asc"}
         if user_id: params["user_id"] = f"eq.{user_id}"
         return supabase_request("GET", "reminders", params=params)
+    if user_id == "local-user":
+        user_id = None
     initialize_database()
     with connect() as connection:
         query = "SELECT * FROM reminders"
@@ -887,8 +1153,9 @@ def call_tool(name: str, arguments: dict[str, Any], user_id: Optional[str] = Non
     if handler is None:
         raise ValueError(f"Unknown tool: {name}")
     tool_arguments = dict(arguments)
-    if user_id and name in TOOL_HANDLERS:
-        tool_arguments["user_id"] = user_id
+    effective_user_id = None if user_id == "local-user" else user_id
+    if effective_user_id and name in TOOL_HANDLERS:
+        tool_arguments["user_id"] = effective_user_id
     return handler(**tool_arguments)
 
 

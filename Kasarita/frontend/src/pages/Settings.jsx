@@ -1,8 +1,8 @@
-import React, { useRef, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useApp } from '../context/store.jsx'
 import {
-  Settings as SettingsIcon, User, Bell, Wifi, Cpu, Moon, Volume2,
-  Key, Shield, Trash2, RefreshCw, ExternalLink, CheckCircle2,
+  Settings as SettingsIcon, User, Bell, Wifi, Cpu, Moon,
+  Shield, Trash2, RefreshCw, ExternalLink, CheckCircle2,
   BookOpen, Pencil, Plus, Check, X
 } from 'lucide-react'
 import { DEFAULT_SUBJECT_NAMES } from '../subjectConfig.js'
@@ -83,6 +83,7 @@ export default function Settings() {
     currentUser,
     state,
     userData,
+    authFetch,
     logout,
     showToast,
     setProfileImage,
@@ -102,23 +103,96 @@ export default function Settings() {
   const [enrollingChip, setEnrollingChip] = useState(false)
   const [confirmLogout, setConfirmLogout] = useState(false)
   const [processingProfileImage, setProcessingProfileImage] = useState(false)
+  const [speakerVolume, setSpeakerVolume] = useState(100)
+  const [speakerVolumeStatus, setSpeakerVolumeStatus] = useState('Loading...')
+  const [speakerVolumeError, setSpeakerVolumeError] = useState('')
+  const [ttsVoice, setTtsVoice] = useState('en_US-hfc_female-medium.onnx')
+  const [ttsVoices, setTtsVoices] = useState([])
   const profileImageInputRef = useRef(null)
-
-  // Local preferences state
-  const [prefs, setPrefs] = useState({
-    soundEnabled: true,
-    autoSync: true,
-    xpAnimations: true,
-    compactView: false
-  })
+  const volumeSaveTimerRef = useRef(null)
+  const volumeRequestRef = useRef(0)
+  const volumeSaveChainRef = useRef(Promise.resolve())
 
   const user = currentUser || { name: 'Student', email: 'student@email.com' }
   const subjects = Array.isArray(userData?.gamification?.subjects) && userData.gamification.subjects.length > 0
     ? userData.gamification.subjects
     : DEFAULT_SUBJECT_NAMES
 
-  function setPref(key, val) {
-    setPrefs((p) => ({ ...p, [key]: val }))
+  useEffect(() => {
+    let active = true
+    authFetch(`${API_BASE}/settings/audio`)
+      .then(async (response) => {
+        const payload = await response.json()
+        if (!response.ok) throw new Error(payload.detail || 'Could not load speaker volume.')
+        return payload
+      })
+      .then((payload) => {
+        if (!active) return
+        setSpeakerVolume(payload.speaker_volume ?? 100)
+        setTtsVoice(payload.tts_voice || 'en_US-hfc_female-medium.onnx')
+        setTtsVoices(payload.tts_voices || [])
+        setSpeakerVolumeStatus('Saved')
+      })
+      .catch((error) => {
+        if (!active) return
+        setSpeakerVolumeStatus('Unavailable')
+        setSpeakerVolumeError(error.message)
+      })
+    return () => {
+      active = false
+      volumeRequestRef.current += 1
+      clearTimeout(volumeSaveTimerRef.current)
+    }
+  }, [authFetch])
+
+  function changeSpeakerVolume(value) {
+    const nextVolume = Number(value)
+    setSpeakerVolume(nextVolume)
+    setSpeakerVolumeError('')
+    setSpeakerVolumeStatus('Saving...')
+    clearTimeout(volumeSaveTimerRef.current)
+    const requestId = ++volumeRequestRef.current
+    volumeSaveTimerRef.current = setTimeout(() => {
+      volumeSaveChainRef.current = volumeSaveChainRef.current
+        .catch(() => {})
+        .then(async () => {
+          if (requestId !== volumeRequestRef.current) return
+          const response = await authFetch(`${API_BASE}/settings/audio`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ speaker_volume: nextVolume })
+          })
+          const payload = await response.json()
+          if (!response.ok) throw new Error(payload.detail || 'Could not save speaker volume.')
+          if (requestId === volumeRequestRef.current) setSpeakerVolumeStatus('Saved')
+        })
+        .catch((error) => {
+          if (requestId !== volumeRequestRef.current) return
+          setSpeakerVolumeStatus('Save failed')
+          setSpeakerVolumeError(error.message)
+        })
+    }, 350)
+  }
+
+  function saveAudioSetting(field, value) {
+    setSpeakerVolumeError('')
+    setSpeakerVolumeStatus('Saving...')
+    volumeSaveChainRef.current = volumeSaveChainRef.current
+      .catch(() => {})
+      .then(async () => {
+        const response = await authFetch(`${API_BASE}/settings/audio`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ [field]: value })
+        })
+        const payload = await response.json()
+        if (!response.ok) throw new Error(payload.detail || 'Could not save audio settings.')
+        setSpeakerVolumeStatus('Saved')
+      })
+      .catch((error) => {
+        setSpeakerVolumeStatus('Save failed')
+        setSpeakerVolumeError(error.message)
+      })
   }
 
   async function handleProfileImageChange(event) {
@@ -301,13 +375,9 @@ export default function Settings() {
                 </button>
               )}
             </div>
-            <p className="profile-picture-hint">JPG, PNG, or WebP up to 5 MB. Stored locally for this account.</p>
           </div>
         </div>
         <div style={{ display: 'flex', gap: '0.75rem' }}>
-          <button className="btn btn-ghost" id="edit-profile-btn" style={{ fontSize: '0.85rem' }}>
-            <User size={14} /> Edit Profile
-          </button>
           <button className="btn btn-ghost" id="logout-btn" onClick={() => setConfirmLogout(true)} style={{ fontSize: '0.85rem', color: 'var(--accent-rose)' }}>
             Sign Out
           </button>
@@ -343,15 +413,12 @@ export default function Settings() {
         </form>
       </Section>
 
-      <div className="grid-2">
-        {/* Preferences */}
-        <Section title="App Preferences" icon={<Moon size={18} />} tourId="settings-preferences">
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0rem' }}>
+      <Section title="Preferences, Notifications & Audio" icon={<Bell size={18} />} tourId="settings-preferences">
+        <div className="settings-controls-grid">
+          <div className="settings-control-group">
+            <h4>App Preferences</h4>
             <SettingRow label="Dark Mode" desc="Use a darker color palette">
               <Toggle id="dark-mode-toggle" checked={theme === 'dark'} onChange={(enabled) => setTheme(enabled ? 'dark' : 'light')} />
-            </SettingRow>
-            <SettingRow label="Sound Effects" desc="XP and completion chimes">
-              <Toggle id="sound-toggle" checked={prefs.soundEnabled} onChange={(v) => setPref('soundEnabled', v)} />
             </SettingRow>
             <SettingRow label="Notifications" desc="Task reminders and alerts">
               <Toggle
@@ -360,21 +427,56 @@ export default function Settings() {
                 onChange={(enabled) => setNotificationPreference('enabled', enabled)}
               />
             </SettingRow>
-            <SettingRow label="Auto-sync Tasks" desc="Sync tasks with backend on load">
-              <Toggle id="sync-toggle" checked={prefs.autoSync} onChange={(v) => setPref('autoSync', v)} />
-            </SettingRow>
-            <SettingRow label="XP Animations" desc="Level up and XP visual effects">
-              <Toggle id="xp-anim-toggle" checked={prefs.xpAnimations} onChange={(v) => setPref('xpAnimations', v)} />
-            </SettingRow>
-            <SettingRow label="Compact View" desc="Denser task list layout">
-              <Toggle id="compact-toggle" checked={prefs.compactView} onChange={(v) => setPref('compactView', v)} />
-            </SettingRow>
           </div>
-        </Section>
 
-        {/* Notifications */}
-        <Section title="Notifications & Audio" icon={<Bell size={18} />}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0rem' }}>
+          <div className="settings-control-group">
+            <h4>Voice Controls</h4>
+            <SettingRow label="Voice Volume" desc="Set the spoken reply volume on your ESP32 speaker">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                <input
+                  aria-label="ESP32 speaker volume"
+                  id="speaker-volume"
+                  type="range"
+                  min="0"
+                  max="100"
+                  step="5"
+                  value={speakerVolume}
+                  disabled={speakerVolumeStatus === 'Loading...' || speakerVolumeStatus === 'Unavailable'}
+                  onChange={(event) => changeSpeakerVolume(event.target.value)}
+                  style={{ width: '130px' }}
+                />
+                <span style={{ minWidth: '3rem', fontVariantNumeric: 'tabular-nums' }}>{speakerVolume}%</span>
+              </div>
+            </SettingRow>
+            <SettingRow label="Assistant Voice">
+              <select
+                aria-label="Assistant voice"
+                value={ttsVoice}
+                disabled={
+                  speakerVolumeStatus === 'Loading...' ||
+                  speakerVolumeStatus === 'Unavailable' ||
+                  ttsVoices.length === 0
+                }
+                onChange={(event) => {
+                  const voice = event.target.value
+                  setTtsVoice(voice)
+                  saveAudioSetting('tts_voice', voice)
+                }}
+              >
+                {ttsVoices.map((voice) => (
+                  <option key={voice.id} value={voice.id} disabled={!voice.available}>
+                    {voice.label}
+                  </option>
+                ))}
+              </select>
+            </SettingRow>
+            <div aria-live="polite" style={{ minHeight: '1.2rem', fontSize: '0.78rem', color: speakerVolumeError ? 'var(--accent-rose)' : 'var(--text-muted)' }}>
+              {speakerVolumeError || speakerVolumeStatus}
+            </div>
+          </div>
+
+          <div className="settings-control-group">
+            <h4>Notification Types</h4>
             <SettingRow label="Task Due Reminders" desc="Notify once when a task reaches its due date">
               <Toggle
                 id="remind-task-toggle"
@@ -389,7 +491,7 @@ export default function Settings() {
                 onChange={(enabled) => setNotificationPreference('reminder', enabled)}
               />
             </SettingRow>
-            <SettingRow label="Study Session Alerts" desc="Notify when focus sessions start or finish">
+            <SettingRow label="Study Session Alerts" desc="Notify when a focus session finishes">
               <Toggle
                 id="remind-study-toggle"
                 checked={notificationPreferences.study}
@@ -403,16 +505,9 @@ export default function Settings() {
                 onChange={(enabled) => setNotificationPreference('reward', enabled)}
               />
             </SettingRow>
-            <SettingRow label="Voice Volume" desc="TTS response volume">
-              <select className="filter-select" id="volume-select" defaultValue="medium" style={{ width: '110px' }}>
-                <option value="low">Low</option>
-                <option value="medium">Medium</option>
-                <option value="high">High</option>
-              </select>
-            </SettingRow>
           </div>
-        </Section>
-      </div>
+        </div>
+      </Section>
 
       <Section title="Subjects" icon={<BookOpen size={18} />} tourId="settings-subjects">
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
@@ -528,7 +623,7 @@ export default function Settings() {
         </Section>
 
         {/* Danger Zone */}
-        <Section title="Data & Privacy" icon={<Shield size={18} />}>
+        <Section title="Data & Privacy" icon={<Shield size={18} />} tourId="settings-privacy">
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
             <div style={{ padding: '0.85rem 1rem', background: 'var(--bg-card)', border: '1px solid var(--border-card)', borderRadius: 'var(--radius-md)', fontSize: '0.85rem', color: 'var(--text-muted)' }}>
               Your information is securely protected.

@@ -13,7 +13,7 @@ import Chat from './pages/Chat.jsx'
 import Study from './pages/Study.jsx'
 import Progress from './pages/Progress.jsx'
 import Settings from './pages/Settings.jsx'
-import { Menu, X, Bot, CircleHelp } from 'lucide-react'
+import { Menu, X, Bot } from 'lucide-react'
 
 const Analytics = lazy(() => import('./pages/Analytics.jsx'))
 
@@ -150,9 +150,9 @@ export default function App() {
         />
       )}
       {!tour && (
-        <button className="walkthrough-launcher" onClick={startPageTour} aria-label={`Take a tour of ${route}`}>
-          <CircleHelp size={20} />
-          <span>Tour this page</span>
+        <button className="walkthrough-launcher" onClick={startPageTour} aria-label="Tour this page">
+          <span className="walkthrough-launcher-icon" aria-hidden="true">?</span>
+          <span className="walkthrough-launcher-label">Tour this page</span>
         </button>
       )}
 

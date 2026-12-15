@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
-import { uid, todayISO, fmtDate, cap, parseLooseDate, speak } from '../utils.js'
+import { uid, todayISO, fmtDate, cap, speak, normalizeTaskPriority } from '../utils.js'
 import { DEFAULT_SUBJECT_NAMES } from '../subjectConfig.js'
 
 const STORAGE_KEY = 'kasarita_state_v3'
@@ -37,36 +37,12 @@ function fromApiTask(task) {
     id: task.id,
     title: task.title,
     subject: task.subject || task.category || 'General',
-    priority: cap(task.priority || 'normal'),
+    priority: normalizeTaskPriority(task.priority),
     status: task.status === 'completed' ? 'Done' : 'To do',
     due: task.due_date || null,
     notes: task.notes || '',
     completedOn: task.status === 'completed' ? task.completed_on : undefined
   }
-}
-
-function sampleTasks() {
-  return [
-    { id: uid(), title: 'Finish CS elective proposal', subject: 'Coding', priority: 'High', status: 'In progress', due: todayISO(), notes: '' },
-    { id: uid(), title: 'Read Chapter 4 Embedded Systems notes', subject: 'Study', priority: 'Medium', status: 'To do', due: null, notes: '' },
-    { id: uid(), title: 'Submit SQL Database lab report', subject: 'Database', priority: 'Low', status: 'Done', due: todayISO(), notes: '' }
-  ]
-}
-
-function sampleEvents() {
-  const t = todayISO()
-  return [
-    { id: uid(), title: 'Software Engineering lecture', date: t, time: '09:00', type: 'Class' },
-    { id: uid(), title: 'Study session — Data Structures', date: t, time: '19:00', type: 'Study' }
-  ]
-}
-
-function sampleMessages() {
-  return [
-    { id: uid(), role: 'assistant', content: 'Welcome back! Your Database assignment is due tomorrow. Would you like to start a 25-minute study session?', source: 'esp32', timestamp: new Date(Date.now() - 3600000).toISOString() },
-    { id: uid(), role: 'user', content: 'Show my tasks for today', source: 'web', timestamp: new Date(Date.now() - 1800000).toISOString() },
-    { id: uid(), role: 'assistant', content: 'You have 3 tasks for today: Finish CS proposal, Read Chapter 4 notes, and Submit SQL lab report.', source: 'web', timestamp: new Date(Date.now() - 1790000).toISOString() }
-  ]
 }
 
 function defaultUserData() {
@@ -110,7 +86,14 @@ function loadState() {
     parsed.data = Object.fromEntries(
       Object.entries(parsed.data).map(([userId, data]) => [
         userId,
-        { ...data, gamification: defaultUserData().gamification }
+        {
+          ...data,
+          tasks: (data.tasks || []).map((task) => ({
+            ...task,
+            priority: normalizeTaskPriority(task.priority)
+          })),
+          gamification: defaultUserData().gamification
+        }
       ])
     )
     return parsed
@@ -143,7 +126,7 @@ export function AppProvider({ children }) {
   const progressSaveChainRef = useRef(Promise.resolve())
   const refreshPromiseRef = useRef(null)
 
-  async function refreshAccessToken() {
+  const refreshAccessToken = useCallback(async () => {
     if (!state.refreshToken) return null
     if (!refreshPromiseRef.current) {
       refreshPromiseRef.current = fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
@@ -167,9 +150,9 @@ export function AppProvider({ children }) {
         })
     }
     return refreshPromiseRef.current
-  }
+  }, [state.refreshToken])
 
-  async function authFetch(url, options = {}) {
+  const authFetch = useCallback(async (url, options = {}) => {
     const request = (token) => {
       const headers = { ...(options.headers || {}) }
       if (token) headers.Authorization = `Bearer ${token}`
@@ -182,7 +165,7 @@ export function AppProvider({ children }) {
       if (accessToken) response = await request(accessToken)
     }
     return response
-  }
+  }, [refreshAccessToken, state.authToken, state.refreshToken])
 
   function syncProgress(progress) {
     progressSaveChainRef.current = progressSaveChainRef.current
@@ -568,7 +551,7 @@ export function AppProvider({ children }) {
         addNotification(
           'task',
           task.due < today ? 'Task overdue' : 'Task due today',
-          `${task.title} · ${task.priority || 'Normal'} priority`,
+          `${task.title} · ${normalizeTaskPriority(task.priority)} priority`,
           `task-due:${task.id}:${task.due}`
         )
       })
@@ -733,7 +716,6 @@ export function AppProvider({ children }) {
       secondsLeft: minutes * 60
     })
     showToast(`Started ${minutes}-minute focus session for ${subject}!`)
-    addNotification('study', 'Focus session started', `${subject} · ${minutes} minutes`)
   }
 
   function pauseStudySession() {
@@ -794,7 +776,11 @@ export function AppProvider({ children }) {
   function addTask(task) {
     if (!currentUser) return
     const localId = uid()
-    const normalizedTask = { ...task, title: cap(task.title.trim()) }
+    const normalizedTask = {
+      ...task,
+      title: cap(task.title.trim()),
+      priority: normalizeTaskPriority(task.priority)
+    }
     authFetch(`${API_BASE}/tasks`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -834,7 +820,12 @@ export function AppProvider({ children }) {
   async function updateTask(id, task) {
     if (!currentUser) return
     const userId = currentUser.id
-    const updatedTask = { ...task, title: cap(task.title.trim()), subject: task.subject || task.category || 'General' }
+    const updatedTask = {
+      ...task,
+      title: cap(task.title.trim()),
+      subject: task.subject || task.category || 'General',
+      priority: normalizeTaskPriority(task.priority)
+    }
     const previousTask = userData.tasks.find((item) => item.id === id)
 
     mutateUserData(userId, (d) => ({
@@ -856,11 +847,19 @@ export function AppProvider({ children }) {
           }
         })
       })
-      const payload = await response.json()
+      let payload
+      try {
+        payload = await response.json()
+      } catch {
+        throw new Error(`Backend returned an unreadable response (HTTP ${response.status}).`)
+      }
       if (!response.ok || payload.status !== 'ok' || !payload.task) {
-        throw new Error(payload.error || `Task update failed with status ${response.status}`)
+        const detail = payload.error || payload.detail
+        const message = typeof detail === 'string' ? detail : detail ? JSON.stringify(detail) : null
+        throw new Error(message || `Task update failed with status ${response.status}`)
       }
       showToast(`Task updated: "${updatedTask.title}"`)
+      return true
     } catch (error) {
       console.warn('Kasarita: could not sync task changes.', error)
       if (previousTask) {
@@ -869,7 +868,11 @@ export function AppProvider({ children }) {
           tasks: d.tasks.map((item) => item.id === id ? previousTask : item)
         }))
       }
-      showToast('Could not save task changes. Please try again.')
+      const message = error instanceof TypeError && error.message === 'Failed to fetch'
+        ? 'Could not reach the backend. Check that it is running and VITE_API_URL is correct.'
+        : error.message
+      showToast(`Could not save task changes: ${message || 'Unknown error.'}`)
+      return false
     }
   }
 
@@ -1070,6 +1073,7 @@ export function AppProvider({ children }) {
     state,
     currentUser,
     userData,
+    authFetch,
     reminders,
     remindersLoadError,
     markReminderDone,

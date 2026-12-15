@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react'
 import { useApp } from '../context/store.jsx'
 import {
-  Plus, Search, Filter, Check, Trash2,
+  Plus, Filter, Check, Trash2,
   Clock, AlertTriangle, ChevronDown, ListTodo, BookOpen,
   Code, Database, Wifi, FlaskConical, Pencil
 } from 'lucide-react'
@@ -62,7 +62,7 @@ function TaskCard({ task, onToggle, onDelete, onEdit, tourId }) {
       <div className="task-card-footer">
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
           <span className={`badge badge-${(task.priority || 'medium').toLowerCase()}`}>
-            {task.priority || 'Normal'}
+            {task.priority || 'Medium'}
           </span>
           <span className="category-tag">
             {CATEGORY_ICONS[task.subject || task.category] || CATEGORY_ICONS.General}
@@ -141,7 +141,7 @@ export default function Tasks() {
       </div>
 
       {/* Progress Bar */}
-      <div className="glass-card" style={{ padding: '1.25rem 1.5rem' }}>
+      <div className="glass-card" data-tour="tasks-progress" style={{ padding: '1.25rem 1.5rem' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.5rem', fontSize: '0.85rem', fontWeight: '600' }}>
           <span>Overall Completion</span>
           <span style={{ color: 'var(--accent-emerald)' }}>{completionRate}%</span>
@@ -159,7 +159,6 @@ export default function Tasks() {
         <div className="tasks-filter-row" data-tour="tasks-filters">
           {/* Search */}
           <div className="search-box">
-            <Search size={16} className="search-icon" />
             <input
               type="text"
               placeholder="Search tasks..."
