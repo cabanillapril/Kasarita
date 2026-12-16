@@ -216,7 +216,8 @@ bool sendAudioToBackend(const int16_t* audio, size_t bytes, String& response, bo
 
     String status = responseDoc["status"].as<String>();
     return status == "accepted" || status == "transcribed" ||
-           status == "answered" || status == "action_completed";
+           status == "answered" || status == "action_completed" ||
+           status == "note_saved";
 }
 
 bool speakTextWithBackend(const String& text, String& error)

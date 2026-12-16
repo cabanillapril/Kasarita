@@ -62,7 +62,7 @@ export default function Voice() {
         <div>
           <h1 className="page-title">Voice commands</h1>
           <div className="page-sub">
-            Type or speak — this mirrors the on-device ASR → NLU → dialogue → TTS pipeline for testing without hardware.
+            Type or speak to test command recognition and text replies without hardware.
           </div>
         </div>
       </div>

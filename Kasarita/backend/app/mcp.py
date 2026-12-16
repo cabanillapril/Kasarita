@@ -11,12 +11,27 @@ from uuid import uuid4
 
 DEFAULT_SPEAKER_VOLUME = 100
 DEFAULT_TTS_VOICE = "en_US-hfc_female-medium.onnx"
+DEFAULT_TTS_RATE = "normal"
+TTS_RATES = {"slow", "normal", "fast"}
 TASK_PRIORITIES = {"low", "medium", "high"}
 
 
 def normalize_task_priority(priority: Optional[str]) -> str:
     normalized = str(priority or "").strip().lower()
     return normalized if normalized in TASK_PRIORITIES else "medium"
+
+
+def normalize_task_status(status: str) -> str:
+    if not isinstance(status, str):
+        raise ValueError("Task status must be a string")
+    normalized = status.strip().lower().replace("_", " ")
+    if normalized in {"completed", "done"}:
+        return "completed"
+    if normalized == "in progress":
+        return "in_progress"
+    if normalized in {"pending", "to do", "todo"}:
+        return "pending"
+    raise ValueError(f"Unsupported task status: {status}")
 
 
 def database_path() -> Path:
@@ -98,6 +113,11 @@ def supabase_request(method: str, table: str, **kwargs: Any) -> list[dict[str, A
     return response.json() if response.content else []
 
 
+def is_missing_supabase_column(error: ValueError, column: str) -> bool:
+    detail = str(error).lower()
+    return column in detail and ("column" in detail or "schema cache" in detail)
+
+
 def connect() -> sqlite3.Connection:
     path = database_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -151,6 +171,8 @@ def initialize_database() -> None:
                 user_id TEXT PRIMARY KEY,
                 speaker_volume INTEGER NOT NULL DEFAULT 100 CHECK (speaker_volume BETWEEN 0 AND 100),
                 tts_voice TEXT NOT NULL DEFAULT 'en_US-hfc_female-medium.onnx',
+                tts_rate TEXT NOT NULL DEFAULT 'normal'
+                    CHECK (tts_rate IN ('slow', 'normal', 'fast')),
                 stt_provider TEXT NOT NULL DEFAULT 'local',
                 updated_at TEXT NOT NULL
             );
@@ -172,6 +194,11 @@ def initialize_database() -> None:
             connection.execute(
                 "ALTER TABLE user_preferences ADD COLUMN tts_voice TEXT NOT NULL "
                 "DEFAULT 'en_US-hfc_female-medium.onnx'"
+            )
+        if "tts_rate" not in preference_columns:
+            connection.execute(
+                "ALTER TABLE user_preferences ADD COLUMN tts_rate TEXT NOT NULL "
+                "DEFAULT 'normal' CHECK (tts_rate IN ('slow', 'normal', 'fast'))"
             )
         if "stt_provider" not in preference_columns:
             connection.execute(
@@ -216,27 +243,48 @@ def get_audio_settings(user_id: str) -> dict[str, Any]:
     defaults = {
         "speaker_volume": DEFAULT_SPEAKER_VOLUME,
         "tts_voice": DEFAULT_TTS_VOICE,
+        "tts_rate": DEFAULT_TTS_RATE,
     }
     if use_supabase() and user_id != "local-user":
-        result = supabase_request(
-            "GET",
-            "user_preferences",
-            params={
-                "user_id": f"eq.{user_id}",
-                "select": "speaker_volume,tts_voice",
-            },
-        )
+        try:
+            result = supabase_request(
+                "GET",
+                "user_preferences",
+                params={
+                    "user_id": f"eq.{user_id}",
+                    "select": "speaker_volume,tts_voice,tts_rate",
+                },
+            )
+        except ValueError as error:
+            if not is_missing_supabase_column(error, "tts_rate"):
+                raise
+            result = supabase_request(
+                "GET",
+                "user_preferences",
+                params={
+                    "user_id": f"eq.{user_id}",
+                    "select": "speaker_volume,tts_voice",
+                },
+            )
+            if not result:
+                return defaults
+            return {
+                "speaker_volume": int(result[0]["speaker_volume"]),
+                "tts_voice": result[0]["tts_voice"],
+                "tts_rate": DEFAULT_TTS_RATE,
+            }
         if not result:
             return defaults
         return {
             "speaker_volume": int(result[0]["speaker_volume"]),
             "tts_voice": result[0]["tts_voice"],
+            "tts_rate": result[0]["tts_rate"],
         }
 
     initialize_database()
     with connect() as connection:
         row = connection.execute(
-            "SELECT speaker_volume, tts_voice FROM user_preferences WHERE user_id = ?",
+            "SELECT speaker_volume, tts_voice, tts_rate FROM user_preferences WHERE user_id = ?",
             (user_id,),
         ).fetchone()
     if not row:
@@ -244,11 +292,12 @@ def get_audio_settings(user_id: str) -> dict[str, Any]:
     return {
         "speaker_volume": int(row["speaker_volume"]),
         "tts_voice": row["tts_voice"],
+        "tts_rate": row["tts_rate"],
     }
 
 
 def save_audio_settings(user_id: str, updates: dict[str, Any]) -> dict[str, Any]:
-    valid_fields = {"speaker_volume", "tts_voice"}
+    valid_fields = {"speaker_volume", "tts_voice", "tts_rate"}
     if not updates or not set(updates).issubset(valid_fields):
         raise ValueError("At least one valid audio setting is required.")
     if "speaker_volume" in updates:
@@ -262,24 +311,46 @@ def save_audio_settings(user_id: str, updates: dict[str, Any]) -> dict[str, Any]
             voice,
         ):
             raise ValueError("Select an available assistant voice.")
+    if "tts_rate" in updates and updates["tts_rate"] not in TTS_RATES:
+        raise ValueError("Speech rate must be slow, normal, or fast.")
     if use_supabase() and user_id != "local-user":
-        existing = supabase_request(
-            "GET",
-            "user_preferences",
-            params={
-                "user_id": f"eq.{user_id}",
-                "select": "speaker_volume,tts_voice",
-            },
-        )
+        legacy_schema = False
+        try:
+            existing = supabase_request(
+                "GET",
+                "user_preferences",
+                params={
+                    "user_id": f"eq.{user_id}",
+                    "select": "speaker_volume,tts_voice,tts_rate",
+                },
+            )
+        except ValueError as error:
+            if not is_missing_supabase_column(error, "tts_rate"):
+                raise
+            if "tts_rate" in updates:
+                raise ValueError(
+                    "Apply backend/supabase_schema.sql before saving Azure speech speed."
+                ) from error
+            legacy_schema = True
+            existing = supabase_request(
+                "GET",
+                "user_preferences",
+                params={
+                    "user_id": f"eq.{user_id}",
+                    "select": "speaker_volume,tts_voice",
+                },
+            )
         current_settings = (
             {
                 "speaker_volume": int(existing[0]["speaker_volume"]),
                 "tts_voice": existing[0]["tts_voice"],
+                "tts_rate": existing[0].get("tts_rate", DEFAULT_TTS_RATE),
             }
             if existing
             else {
                 "speaker_volume": DEFAULT_SPEAKER_VOLUME,
                 "tts_voice": DEFAULT_TTS_VOICE,
+                "tts_rate": DEFAULT_TTS_RATE,
             }
         )
         settings = {**current_settings, **updates}
@@ -292,10 +363,13 @@ def save_audio_settings(user_id: str, updates: dict[str, Any]) -> dict[str, Any]
                 json={**updates, "updated_at": updated_at},
             )
         else:
+            new_settings = {"user_id": user_id, **settings, "updated_at": updated_at}
+            if legacy_schema:
+                new_settings.pop("tts_rate")
             supabase_request(
                 "POST",
                 "user_preferences",
-                json={"user_id": user_id, **settings, "updated_at": updated_at},
+                json=new_settings,
             )
         return settings
 
@@ -306,18 +380,20 @@ def save_audio_settings(user_id: str, updates: dict[str, Any]) -> dict[str, Any]
         connection.execute(
             """
             INSERT INTO user_preferences (
-                user_id, speaker_volume, tts_voice, updated_at
+                user_id, speaker_volume, tts_voice, tts_rate, updated_at
             )
-            VALUES (?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 speaker_volume = excluded.speaker_volume,
                 tts_voice = excluded.tts_voice,
+                tts_rate = excluded.tts_rate,
                 updated_at = excluded.updated_at
             """,
             (
                 user_id,
                 settings["speaker_volume"],
                 settings["tts_voice"],
+                settings["tts_rate"],
                 updated_at,
             ),
         )
@@ -859,6 +935,7 @@ def create_task(
     due_date: Optional[str] = None,
     priority: str = "medium",
     subject: str = "General",
+    status: str = "pending",
     user_id: Optional[str] = None,
 ) -> dict[str, Any]:
     title, extracted_date = extract_calendar_date(title)
@@ -871,7 +948,7 @@ def create_task(
         "subject": subject,
         "due_date": _normalize_date_value(due_date) if due_date is not None else extracted_date,
         "priority": normalize_task_priority(priority),
-        "status": "pending",
+        "status": normalize_task_status(status),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     if user_id and user_id != "local-user":
@@ -971,6 +1048,8 @@ def update_task(task_id: str, fields: dict[str, Any], user_id: Optional[str] = N
             allowed["due_date"] = extracted_date
     if "due_date" in allowed:
         allowed["due_date"] = _normalize_date_value(allowed["due_date"])
+    if "status" in allowed:
+        allowed["status"] = normalize_task_status(allowed["status"])
     if not allowed:
         raise ValueError("No updatable task fields supplied")
     if use_supabase():

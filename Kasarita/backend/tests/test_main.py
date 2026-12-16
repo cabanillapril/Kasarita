@@ -50,14 +50,17 @@ def test_audio_settings_save_and_validate_volume(tmp_path, monkeypatch):
     saved = client.put("/settings/audio", json={"speaker_volume": 35})
     loaded = client.get("/settings/audio")
     invalid = client.put("/settings/audio", json={"speaker_volume": 101})
+    invalid_rate = client.put("/settings/audio", json={"tts_rate": "extreme"})
 
     assert saved.status_code == 200
     assert saved.json() == {"speaker_volume": 35}
     assert loaded.status_code == 200
     assert loaded.json()["speaker_volume"] == 35
     assert loaded.json()["tts_voice"] == "en_US-hfc_female-medium.onnx"
+    assert loaded.json()["tts_rate"] == "normal"
     assert any(voice["id"] == "en_US-hfc_female-medium.onnx" for voice in loaded.json()["tts_voices"])
     assert invalid.status_code == 422
+    assert invalid_rate.status_code == 422
 
 
 def test_existing_sqlite_audio_preferences_get_new_defaults(tmp_path, monkeypatch):
@@ -87,6 +90,7 @@ def test_existing_sqlite_audio_preferences_get_new_defaults(tmp_path, monkeypatc
     assert settings == {
         "speaker_volume": 42,
         "tts_voice": "en_US-hfc_female-medium.onnx",
+        "tts_rate": "normal",
     }
 
 
@@ -99,19 +103,46 @@ def test_audio_settings_include_and_save_azure_voices(tmp_path, monkeypatch):
 
     voice_response = client.put(
         "/settings/audio",
-        json={"tts_voice": "azure:en-US-AriaNeural"},
+        json={"tts_voice": "azure:en-US-GuyNeural"},
     )
+    rate_response = client.put("/settings/audio", json={"tts_rate": "slow"})
     loaded = client.get("/settings/audio")
 
     assert voice_response.status_code == 200
-    assert voice_response.json() == {"tts_voice": "azure:en-US-AriaNeural"}
-    assert loaded.json()["tts_voice"] == "azure:en-US-AriaNeural"
+    assert voice_response.json() == {"tts_voice": "azure:en-US-GuyNeural"}
+    assert rate_response.status_code == 200
+    assert rate_response.json() == {"tts_rate": "slow"}
+    assert loaded.json()["tts_voice"] == "azure:en-US-GuyNeural"
+    assert loaded.json()["tts_rate"] == "slow"
     azure_voice = next(
         voice for voice in loaded.json()["tts_voices"]
-        if voice["id"] == "azure:en-US-AriaNeural"
+        if voice["id"] == "azure:en-US-GuyNeural"
     )
-    assert azure_voice["label"] == "Azure Aria (online)"
+    assert azure_voice["label"] == "Azure Guy (online)"
     assert azure_voice["available"] is True
+
+
+def test_legacy_supabase_audio_settings_default_rate_until_schema_migration(monkeypatch):
+    import pytest
+    import app.mcp as mcp
+
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_KEY", "test-key")
+
+    def fake_supabase_request(method, table, **kwargs):
+        if kwargs["params"]["select"] == "speaker_volume,tts_voice,tts_rate":
+            raise ValueError("column user_preferences.tts_rate does not exist")
+        return [{"speaker_volume": 30, "tts_voice": "azure:en-US-GuyNeural"}]
+
+    monkeypatch.setattr(mcp, "supabase_request", fake_supabase_request)
+
+    assert mcp.get_audio_settings("existing-user") == {
+        "speaker_volume": 30,
+        "tts_voice": "azure:en-US-GuyNeural",
+        "tts_rate": "normal",
+    }
+    with pytest.raises(ValueError, match="Apply backend/supabase_schema.sql"):
+        mcp.save_audio_settings("existing-user", {"tts_rate": "slow"})
 
 
 def test_tts_uses_azure_online_voice(monkeypatch):
@@ -127,6 +158,7 @@ def test_tts_uses_azure_online_voice(monkeypatch):
         lambda user_id: {
             "speaker_volume": 100,
             "tts_voice": "azure:en-US-AriaNeural",
+            "tts_rate": "fast",
         },
     )
     request_data = {}
@@ -151,6 +183,7 @@ def test_tts_uses_azure_online_voice(monkeypatch):
     assert request_data["headers"]["Ocp-Apim-Subscription-Key"] == "test-key"
     assert request_data["headers"]["X-Microsoft-OutputFormat"] == "raw-16khz-16bit-mono-pcm"
     assert "name='en-US-AriaNeural'" in request_data["content"].decode("utf-8")
+    assert "<prosody rate='+20%'>Hello &amp; welcome</prosody>" in request_data["content"].decode("utf-8")
     assert "Hello &amp; welcome" in request_data["content"].decode("utf-8")
 
 
@@ -319,6 +352,43 @@ def test_chat_endpoint_returns_intent_and_reply(tmp_path, monkeypatch):
     assert payload["status"] == "ok"
     assert payload["intent"] == "command"
     assert payload["reply"] == "I created a reminder for study on November 10, 2030."
+
+
+def test_http_web_chat_does_not_broadcast_response_twice(tmp_path, monkeypatch):
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "web-chat-broadcast.db"))
+    broadcasts = []
+
+    async def record_broadcast(payload):
+        broadcasts.append(payload)
+
+    monkeypatch.setattr("app.main.manager.broadcast", record_broadcast)
+    response = client.post("/chat", json={"text": "add task finish report"})
+
+    assert response.json()["status"] == "ok"
+    assert response.json()["intent"] == "command"
+    assert broadcasts == []
+
+
+def test_authenticated_chat_actions_appear_in_user_scoped_dashboard_endpoints(tmp_path, monkeypatch):
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "authenticated-chat.db"))
+    monkeypatch.setattr("app.main.current_user", lambda request: {"id": "student-1", "email": None})
+
+    task_response = client.post("/chat", json={"text": "add task finish report"})
+    assert task_response.json()["status"] == "ok"
+    assert client.get("/tasks").json()["tasks"][0]["title"] == "Finish report"
+
+    reminder_response = client.post(
+        "/chat",
+        json={"text": "set a reminder for study on November 10, 2030"},
+    )
+    assert reminder_response.json()["status"] == "ok"
+    reminders = client.get("/reminders").json()["reminders"]
+    assert len(reminders) == 1
+    assert reminders[0]["title"] == "study"
 
 
 def test_esp32_boot_chat_is_fast_backend_handshake(monkeypatch):
@@ -545,19 +615,26 @@ def test_task_rest_endpoints(tmp_path, monkeypatch):
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "tasks.db"))
     create_response = client.post(
         "/tasks",
-        json={"arguments": {"title": "REST task", "subject": "Programming"}},
+        json={"arguments": {"title": "REST task", "subject": "Programming", "status": "pending"}},
     )
     assert create_response.json()["status"] == "ok"
     task = create_response.json()["task"]
     assert task["subject"] == "Programming"
-    assert create_response.json()["status"] == "ok"
+    assert task["status"] == "pending"
 
     list_response = client.get("/tasks")
-    assert any(item["id"] == task["id"] for item in list_response.json()["tasks"])
+    saved_task = next(item for item in list_response.json()["tasks"] if item["id"] == task["id"])
+    assert saved_task["status"] == "pending"
+
+    progress_response = client.patch(
+        f"/tasks/{task['id']}",
+        json={"arguments": {"status": "in_progress"}},
+    )
+    assert progress_response.json()["task"]["status"] == "in_progress"
 
     update_response = client.patch(
         f"/tasks/{task['id']}",
-        json={"arguments": {"title": "updated task title", "status": "completed", "subject": "Algorithms"}},
+        json={"arguments": {"title": "updated task title", "status": "done", "subject": "Algorithms"}},
     )
     assert update_response.json()["task"]["title"] == "Updated task title"
     assert update_response.json()["task"]["status"] == "completed"
@@ -674,11 +751,12 @@ def test_reminders_rest_endpoint(tmp_path, monkeypatch):
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "reminders.db"))
     create_response = client.post(
-        "/mcp/call",
-        json={"name": "create_reminder", "arguments": {"title": "Call Mom", "remind_at": "2030-11-10"}},
+        "/reminders",
+        json={"title": "Call Mom", "remind_at": "2030-11-10T09:30:00"},
     )
     assert create_response.json()["status"] == "ok"
-    reminder = create_response.json()["result"]
+    reminder = create_response.json()["reminder"]
+    assert reminder["remind_at"] == "2030-11-10T09:30:00"
 
     list_response = client.get("/reminders")
     assert list_response.json()["reminders"] == [reminder]
@@ -734,6 +812,26 @@ def test_voice_command_creates_task_without_ai(tmp_path, monkeypatch):
     assert payload["action"]["result"]["title"] == "Math homework"
     from app.mcp import resolve_calendar_date
     assert payload["action"]["result"]["due_date"] == resolve_calendar_date("tomorrow")
+
+
+def test_audio_broadcast_includes_event_id_for_duplicate_delivery_deduplication(tmp_path, monkeypatch):
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "audio-event-id.db"))
+    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "add task Math homework")
+
+    with client.websocket_connect("/ws") as websocket:
+        response = client.post(
+            "/audio",
+            content=b"\x00\x00\x01\x00",
+            headers={"Content-Type": "audio/pcm"},
+        )
+        event = websocket.receive_json()
+
+    assert response.json()["status"] == "action_completed"
+    assert event["source"] == "esp32"
+    assert event["event_id"]
+    assert event["transcript"] == "add task Math homework"
 
 
 def test_set_up_review_tasks_voice_command_creates_task_not_reminder(tmp_path, monkeypatch):

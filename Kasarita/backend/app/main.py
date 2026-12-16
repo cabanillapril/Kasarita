@@ -40,6 +40,8 @@ from .mcp import (
     use_supabase,
     get_audio_settings,
     save_audio_settings,
+    DEFAULT_TTS_RATE,
+    TTS_RATES,
     get_study_progress,
     save_study_progress,
     save_voice_note,
@@ -131,6 +133,7 @@ class TTSRequest(BaseModel):
 class AudioSettingsRequest(BaseModel):
     speaker_volume: Optional[int] = Field(default=None, ge=0, le=100)
     tts_voice: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    tts_rate: Optional[str] = Field(default=None, min_length=1, max_length=10)
 
 class TTSNotConfiguredError(RuntimeError):
     pass
@@ -150,6 +153,10 @@ class ToolCallRequest(BaseModel):
 
 class TaskRequest(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
+
+class ReminderRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=500)
+    remind_at: Optional[str] = None
 
 
 def apply_speaker_volume(pcm_audio: bytes, speaker_volume: int) -> bytes:
@@ -351,6 +358,8 @@ def update_audio_settings(req: AudioSettingsRequest, request: Request):
         raise HTTPException(status_code=422, detail="At least one audio setting is required.")
     if any(value is None for value in updates.values()):
         raise HTTPException(status_code=422, detail="Audio settings cannot be null.")
+    if "tts_rate" in updates and updates["tts_rate"] not in TTS_RATES:
+        raise HTTPException(status_code=422, detail="Speech rate must be slow, normal, or fast.")
     selected_voice = next(
         (voice for voice in available_tts_voices() if voice["id"] == updates.get("tts_voice")),
         None,
@@ -536,10 +545,12 @@ async def text_to_speech(req: TTSRequest, request: Request):
     )
     try:
         settings = get_audio_settings(user_id)
+        synthesis_args = [text, settings["tts_voice"]]
+        if settings["tts_voice"].startswith("azure:"):
+            synthesis_args.append(settings.get("tts_rate", DEFAULT_TTS_RATE))
         pcm_audio = await run_in_threadpool(
             synthesize_speech_pcm,
-            text,
-            settings["tts_voice"],
+            *synthesis_args,
         )
         pcm_audio = apply_speaker_volume(pcm_audio, settings["speaker_volume"])
     except TTSNotConfiguredError as error:
@@ -569,6 +580,10 @@ async def chat(req: ChatRequest, request: Request):
     user = current_user(request)
     source = "esp32" if (req.device_id and "esp" in req.device_id.lower()) else "web"
     session_id = req.session_id or req.device_id or "default"
+
+    async def broadcast_chat_update(payload: dict[str, Any]) -> None:
+        if request is None or source == "esp32":
+            await manager.broadcast(payload)
 
     # Check if this text is a task or schedule command
     command = interpret_command(req.text)
@@ -605,7 +620,7 @@ async def chat(req: ChatRequest, request: Request):
             add_memory_message(session_id, "user", req.text)
             add_memory_message(session_id, "assistant", reply_text)
 
-            await manager.broadcast({
+            await broadcast_chat_update({
                 "reply": reply_text,
                 "transcript": req.text,
                 "status": "action_completed",
@@ -617,7 +632,7 @@ async def chat(req: ChatRequest, request: Request):
         except (TypeError, ValueError, sqlite3.Error) as error:
             logger.warning("Task/reminder command failed for %s: %s", tool_name, error)
             reply_text = "I couldn't save that task or reminder. Please try again."
-            await manager.broadcast({
+            await broadcast_chat_update({
                 "reply": reply_text,
                 "transcript": req.text,
                 "status": "error",
@@ -629,7 +644,7 @@ async def chat(req: ChatRequest, request: Request):
 
     intent, fallback_reply = generate_reply(req.text)
     if intent in ("reminder", "timer", "study"):
-        await manager.broadcast({
+        await broadcast_chat_update({
             "reply": fallback_reply,
             "transcript": req.text,
             "status": "ok",
@@ -640,7 +655,7 @@ async def chat(req: ChatRequest, request: Request):
 
     ai_status, reply = await _invoke_ai_tutor(req.text, session_id=user["id"], user_id=user["id"])
     if ai_status == "answered":
-        await manager.broadcast({
+        await broadcast_chat_update({
             "reply": reply,
             "transcript": req.text,
             "status": "answered",
@@ -649,7 +664,7 @@ async def chat(req: ChatRequest, request: Request):
         })
         return ChatResponse(reply=reply, status="ok", intent=intent, device_id=req.device_id)
     if ai_status == "rate_limited":
-        await manager.broadcast({
+        await broadcast_chat_update({
             "reply": reply,
             "transcript": req.text,
             "status": "rate_limited",
@@ -658,7 +673,7 @@ async def chat(req: ChatRequest, request: Request):
         })
         return ChatResponse(reply=reply, status="rate_limited", intent=intent, device_id=req.device_id)
 
-    await manager.broadcast({
+    await broadcast_chat_update({
         "reply": fallback_reply,
         "transcript": req.text,
         "status": "ok",
@@ -874,6 +889,19 @@ def list_reminders(request: Request):
     user = current_user(request)
     return {"reminders": get_schedule(user["id"])}
 
+@app.post("/reminders")
+def create_reminder_endpoint(req: ReminderRequest, request: Request):
+    user = current_user(request)
+    try:
+        result = call_tool(
+            "create_reminder",
+            {"title": req.title, "remind_at": req.remind_at},
+            user["id"],
+        )
+    except (TypeError, ValueError, sqlite3.Error) as error:
+        return {"status": "error", "error": str(error)}
+    return {"status": "ok", "reminder": result}
+
 @app.patch("/reminders/{reminder_id}")
 def mark_reminder_done(reminder_id: str, request: Request):
     user = current_user(request)
@@ -999,6 +1027,7 @@ async def audio(request: Request):
             device_id=request.headers.get("x-device-id"),
         )
 
+    event_id = secrets.token_urlsafe(12)
     is_voice_note_request, note_text = _parse_voice_note_request(transcript)
     if is_voice_note_request:
         if not note_text:
@@ -1086,6 +1115,7 @@ async def audio(request: Request):
             device_id=request.headers.get("x-device-id"),
         )
         await manager.broadcast({
+            "event_id": event_id,
             "reply": reply_text,
             "transcript": transcript,
             "status": "action_completed",
@@ -1099,6 +1129,7 @@ async def audio(request: Request):
     if ai_result is not None:
         broadcast_answer = ai_result.answer or ai_result.message
         await manager.broadcast({
+            "event_id": event_id,
             "reply": broadcast_answer,
             "transcript": transcript,
             "status": ai_result.status,
@@ -1118,6 +1149,7 @@ async def audio(request: Request):
         device_id=request.headers.get("x-device-id"),
     )
     await manager.broadcast({
+        "event_id": event_id,
         "reply": answer,
         "transcript": transcript,
         "status": ai_status,
@@ -1134,7 +1166,14 @@ def piper_models_directory() -> Path:
 AZURE_TTS_VOICES = (
     ("azure:en-US-AriaNeural", "Azure Aria (online)", "en-US-AriaNeural"),
     ("azure:en-US-JennyNeural", "Azure Jenny (online)", "en-US-JennyNeural"),
+    ("azure:en-US-GuyNeural", "Azure Guy (online)", "en-US-GuyNeural"),
 )
+
+AZURE_SPEECH_RATES = {
+    "slow": "-20%",
+    "normal": "+0%",
+    "fast": "+20%",
+}
 
 
 def available_tts_voices() -> list[dict[str, Any]]:
@@ -1184,13 +1223,19 @@ def get_piper_voice(voice_name: Optional[str] = None):
         raise TTSNotConfiguredError(f"Could not load Piper voice model at {model_path}.") from error
 
 
-def synthesize_azure_speech_pcm(text: str, voice_id: str) -> bytes:
+def synthesize_azure_speech_pcm(
+    text: str,
+    voice_id: str,
+    speech_rate: str = DEFAULT_TTS_RATE,
+) -> bytes:
     voice_name = next(
         (name for configured_id, _, name in AZURE_TTS_VOICES if configured_id == voice_id),
         None,
     )
     if voice_name is None:
         raise TTSNotConfiguredError("Select an available Azure voice.")
+    if speech_rate not in AZURE_SPEECH_RATES:
+        raise ValueError("Speech rate must be slow, normal, or fast.")
     api_key = os.getenv("AZURE_SPEECH_KEY", "").strip()
     region = os.getenv("AZURE_SPEECH_REGION", "").strip().lower()
     if not api_key or not region or not re.fullmatch(r"[a-z0-9-]+", region):
@@ -1200,7 +1245,9 @@ def synthesize_azure_speech_pcm(text: str, voice_id: str) -> bytes:
 
     ssml = (
         "<speak version='1.0' xml:lang='en-US'>"
-        f"<voice name='{voice_name}'>{escape(text)}</voice>"
+        f"<voice name='{voice_name}'>"
+        f"<prosody rate='{AZURE_SPEECH_RATES[speech_rate]}'>{escape(text)}</prosody>"
+        "</voice>"
         "</speak>"
     )
     try:
@@ -1229,9 +1276,13 @@ def synthesize_azure_speech_pcm(text: str, voice_id: str) -> bytes:
     return response.content
 
 
-def synthesize_speech_pcm(text: str, voice_name: Optional[str] = None) -> bytes:
+def synthesize_speech_pcm(
+    text: str,
+    voice_name: Optional[str] = None,
+    speech_rate: str = DEFAULT_TTS_RATE,
+) -> bytes:
     if voice_name and voice_name.startswith("azure:"):
-        return synthesize_azure_speech_pcm(text, voice_name)
+        return synthesize_azure_speech_pcm(text, voice_name, speech_rate)
     voice = get_piper_voice(voice_name)
     chunks = list(voice.synthesize(text))
     if not chunks:

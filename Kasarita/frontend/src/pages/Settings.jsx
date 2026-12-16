@@ -107,6 +107,7 @@ export default function Settings() {
   const [speakerVolumeStatus, setSpeakerVolumeStatus] = useState('Loading...')
   const [speakerVolumeError, setSpeakerVolumeError] = useState('')
   const [ttsVoice, setTtsVoice] = useState('en_US-hfc_female-medium.onnx')
+  const [ttsRate, setTtsRate] = useState('normal')
   const [ttsVoices, setTtsVoices] = useState([])
   const profileImageInputRef = useRef(null)
   const volumeSaveTimerRef = useRef(null)
@@ -130,6 +131,7 @@ export default function Settings() {
         if (!active) return
         setSpeakerVolume(payload.speaker_volume ?? 100)
         setTtsVoice(payload.tts_voice || 'en_US-hfc_female-medium.onnx')
+        setTtsRate(payload.tts_rate || 'normal')
         setTtsVoices(payload.tts_voices || [])
         setSpeakerVolumeStatus('Saved')
       })
@@ -470,6 +472,27 @@ export default function Settings() {
                 ))}
               </select>
             </SettingRow>
+            {ttsVoice.startsWith('azure:') && (
+              <SettingRow label="Speaking Speed" desc="Azure online voices only">
+                <select
+                  aria-label="Speaking speed"
+                  value={ttsRate}
+                  disabled={
+                    speakerVolumeStatus === 'Loading...' ||
+                    speakerVolumeStatus === 'Unavailable'
+                  }
+                  onChange={(event) => {
+                    const rate = event.target.value
+                    setTtsRate(rate)
+                    saveAudioSetting('tts_rate', rate)
+                  }}
+                >
+                  <option value="slow">Slow</option>
+                  <option value="normal">Normal</option>
+                  <option value="fast">Fast</option>
+                </select>
+              </SettingRow>
+            )}
             <div aria-live="polite" style={{ minHeight: '1.2rem', fontSize: '0.78rem', color: speakerVolumeError ? 'var(--accent-rose)' : 'var(--text-muted)' }}>
               {speakerVolumeError || speakerVolumeStatus}
             </div>

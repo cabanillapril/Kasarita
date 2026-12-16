@@ -1,7 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react'
 import { useApp } from '../context/store.jsx'
-import { Send, Bot, Info, User, Volume2, Trash2, FileText } from 'lucide-react'
-import { speak } from '../utils.js'
+import { Send, Bot, Info, User, Trash2, FileText } from 'lucide-react'
 import Modal from '../components/Modal.jsx'
 import VoiceNotes from './VoiceNotes.jsx'
 
@@ -98,26 +97,6 @@ export default function Chat() {
                       {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                     </span>
                   </div>
-                  {msg.role === 'assistant' && (
-                    <button
-                      onClick={() => speak(msg.content)}
-                      style={{
-                        background: 'none',
-                        border: 'none',
-                        cursor: 'pointer',
-                        color: 'var(--accent-violet)',
-                        padding: '2px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '0.2rem',
-                        fontSize: '0.75rem'
-                      }}
-                      title="Listen with Text-To-Speech"
-                      aria-label="Read response aloud"
-                    >
-                      <Volume2 size={15} aria-hidden="true" />
-                    </button>
-                  )}
                 </div>
                 <div>{msg.content}</div>
               </div>
@@ -129,7 +108,7 @@ export default function Chat() {
         <div className="chat-capability-note" role="note">
           <Info size={15} aria-hidden="true" />
           <span>
-            Kasarita generates text replies only. Image generation isn’t available; optional text-to-speech can read replies aloud.
+            Kasarita generates text replies only. Image generation isn’t available.
           </span>
         </div>
 

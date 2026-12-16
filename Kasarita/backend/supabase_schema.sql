@@ -44,12 +44,17 @@ create table if not exists public.user_preferences (
     user_id uuid primary key references auth.users(id) on delete cascade,
     speaker_volume integer not null default 100 check (speaker_volume between 0 and 100),
     tts_voice text not null default 'en_US-hfc_female-medium.onnx',
+    tts_rate text not null default 'normal'
+        check (tts_rate in ('slow', 'normal', 'fast')),
     stt_provider text not null default 'local',
     updated_at timestamptz not null default now()
 );
 
 alter table public.user_preferences
     add column if not exists tts_voice text not null default 'en_US-hfc_female-medium.onnx';
+alter table public.user_preferences
+    add column if not exists tts_rate text not null default 'normal'
+        check (tts_rate in ('slow', 'normal', 'fast'));
 alter table public.user_preferences
     add column if not exists stt_provider text not null default 'local';
 

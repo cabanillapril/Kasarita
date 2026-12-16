@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import { useApp } from '../context/store.jsx'
 import { Sparkles, Check, CheckCircle2, Flame, Timer, ArrowRight, Trophy, BookOpen, ChevronLeft, ChevronRight, Lightbulb, Bell, Trash2 } from 'lucide-react'
-import { fmtDate, sortTasksByPriorityAndDueDate } from '../utils.js'
+import { fmtDate, fmtDateTime, sortTasksByPriorityAndDueDate } from '../utils.js'
 import { getLevelTitle } from '../levelTitles.js'
 
 const CS_FACTS = [
@@ -270,7 +270,11 @@ export default function Dashboard() {
                 <div className="dashboard-reminder-details">
                   <span className="dashboard-reminder-title">{sentenceCase(reminder.title)}</span>
                   <span className="dashboard-reminder-date">
-                    {reminder.remind_at ? fmtDate(reminder.remind_at) : 'Date not set'}
+                    {reminder.remind_at
+                      ? (/^\d{4}-\d{2}-\d{2}$/.test(reminder.remind_at)
+                        ? fmtDate(reminder.remind_at)
+                        : fmtDateTime(reminder.remind_at))
+                      : 'Date not set'}
                   </span>
                 </div>
                 <div className="dashboard-reminder-actions">

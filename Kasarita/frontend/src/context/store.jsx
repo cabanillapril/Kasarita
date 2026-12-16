@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
-import { uid, todayISO, fmtDate, cap, speak, normalizeTaskPriority } from '../utils.js'
+import { uid, todayISO, fmtDate, cap, normalizeTaskPriority } from '../utils.js'
 import { DEFAULT_SUBJECT_NAMES } from '../subjectConfig.js'
 
 const STORAGE_KEY = 'kasarita_state_v3'
@@ -33,16 +33,27 @@ const INITIAL_QUESTS = [
 ]
 
 function fromApiTask(task) {
+  const status = String(task.status || '').trim().toLowerCase().replace(/_/g, ' ')
   return {
     id: task.id,
     title: task.title,
     subject: task.subject || task.category || 'General',
     priority: normalizeTaskPriority(task.priority),
-    status: task.status === 'completed' ? 'Done' : 'To do',
+    status: status === 'completed' || status === 'done'
+      ? 'Done'
+      : status === 'in progress'
+        ? 'In progress'
+        : 'To do',
     due: task.due_date || null,
     notes: task.notes || '',
-    completedOn: task.status === 'completed' ? task.completed_on : undefined
+    completedOn: status === 'completed' || status === 'done' ? task.completed_on : undefined
   }
+}
+
+function toApiTaskStatus(status) {
+  if (status === 'Done') return 'completed'
+  if (status === 'In progress') return 'in_progress'
+  return 'pending'
 }
 
 function defaultUserData() {
@@ -64,6 +75,24 @@ function defaultUserData() {
       subjectTime: {}
     }
   }
+}
+
+function mergeProgressItems(defaultItems, localItems, remoteItems, completionField) {
+  const items = new Map()
+  const collections = [defaultItems, localItems, remoteItems]
+  collections.forEach((collection) => {
+    if (!Array.isArray(collection)) return
+    collection.forEach((item) => {
+      if (!item || typeof item.id !== 'string') return
+      const previous = items.get(item.id)
+      items.set(item.id, {
+        ...previous,
+        ...item,
+        [completionField]: Boolean(previous?.[completionField] || item[completionField])
+      })
+    })
+  })
+  return Array.from(items.values())
 }
 
 function defaultState() {
@@ -92,7 +121,22 @@ function loadState() {
             ...task,
             priority: normalizeTaskPriority(task.priority)
           })),
-          gamification: defaultUserData().gamification
+          gamification: {
+            ...defaultUserData().gamification,
+            ...(data.gamification || {}),
+            achievements: mergeProgressItems(
+              INITIAL_ACHIEVEMENTS,
+              data.gamification?.achievements,
+              null,
+              'unlocked'
+            ),
+            quests: mergeProgressItems(
+              INITIAL_QUESTS,
+              data.gamification?.quests,
+              null,
+              'completed'
+            )
+          }
         }
       ])
     )
@@ -122,9 +166,10 @@ export function AppProvider({ children }) {
   const [toast, setToast] = useState('')
   const toastTimer = useRef(null)
   const wsRef = useRef(null)
-  const pendingWebMessagesRef = useRef(new Map())
+  const recentRealtimeEventsRef = useRef(new Map())
   const progressSaveChainRef = useRef(Promise.resolve())
   const refreshPromiseRef = useRef(null)
+  const pendingTaskTogglesRef = useRef(new Set())
 
   const refreshAccessToken = useCallback(async () => {
     if (!state.refreshToken) return null
@@ -475,13 +520,34 @@ export function AppProvider({ children }) {
     authFetch(`${API_BASE}/progress`)
       .then((res) => (res.ok ? res.json() : Promise.reject()))
       .then(({ progress }) => {
+        if (!progress || typeof progress !== 'object') return
         setState((s) => ({
           ...s,
           data: {
             ...s.data,
             [user.id]: {
               ...(s.data[user.id] || defaultUserData()),
-              gamification: progress || defaultUserData().gamification
+              gamification: {
+                ...defaultUserData().gamification,
+                ...(s.data[user.id]?.gamification || {}),
+                ...progress,
+                xp: Math.max(
+                  s.data[user.id]?.gamification?.xp || 0,
+                  progress.xp || 0
+                ),
+                achievements: mergeProgressItems(
+                  INITIAL_ACHIEVEMENTS,
+                  s.data[user.id]?.gamification?.achievements,
+                  progress.achievements,
+                  'unlocked'
+                ),
+                quests: mergeProgressItems(
+                  INITIAL_QUESTS,
+                  s.data[user.id]?.gamification?.quests,
+                  progress.quests,
+                  'completed'
+                )
+              }
             }
           }
         }))
@@ -612,31 +678,6 @@ export function AppProvider({ children }) {
     return msg
   }
 
-  function markPendingWebMessage(text) {
-    const pending = pendingWebMessagesRef.current
-    const entries = pending.get(text) || []
-    const entry = { timer: null }
-    entry.timer = setTimeout(() => {
-      const currentEntries = pending.get(text) || []
-      const remaining = currentEntries.filter((item) => item !== entry)
-      if (remaining.length) pending.set(text, remaining)
-      else pending.delete(text)
-    }, 60000)
-    pending.set(text, [...entries, entry])
-  }
-
-  function consumePendingWebMessage(text) {
-    const pending = pendingWebMessagesRef.current
-    const entries = pending.get(text)
-    if (!entries?.length) return false
-
-    const [entry, ...remaining] = entries
-    clearTimeout(entry.timer)
-    if (remaining.length) pending.set(text, remaining)
-    else pending.delete(text)
-    return true
-  }
-
   // Real-time WebSocket connection to backend
   useEffect(() => {
     let reconnectTimer = null
@@ -652,11 +693,19 @@ export function AppProvider({ children }) {
           try {
             const payload = JSON.parse(event.data)
             const source = payload.source || 'esp32'
+            const eventId = payload.event_id
+            if (source === 'esp32' && typeof eventId === 'string') {
+              const now = Date.now()
+              for (const [id, receivedAt] of recentRealtimeEventsRef.current) {
+                if (now - receivedAt > 60000) recentRealtimeEventsRef.current.delete(id)
+              }
+              if (recentRealtimeEventsRef.current.has(eventId)) return
+              recentRealtimeEventsRef.current.set(eventId, now)
+            }
 
             // Record transcript as user msg + reply as assistant msg
             if (payload.transcript) {
-              const isOwnWebMessage = source === 'web' && consumePendingWebMessage(payload.transcript)
-              if (!isOwnWebMessage) addMessage('user', payload.transcript, source)
+              addMessage('user', payload.transcript, source)
             }
             if (payload.reply) {
               addMessage('assistant', payload.reply, source)
@@ -790,7 +839,7 @@ export function AppProvider({ children }) {
           subject: normalizedTask.subject || normalizedTask.category || 'General',
           due_date: normalizedTask.due || null,
           priority: (normalizedTask.priority || 'Medium').toLowerCase(),
-          status: normalizedTask.status === 'Done' ? 'completed' : 'pending'
+          status: toApiTaskStatus(normalizedTask.status)
         }
       })
     })
@@ -843,7 +892,7 @@ export function AppProvider({ children }) {
             subject: updatedTask.subject,
             due_date: updatedTask.due,
             priority: (updatedTask.priority || 'Medium').toLowerCase(),
-            status: updatedTask.status === 'Done' ? 'completed' : 'pending'
+            status: toApiTaskStatus(updatedTask.status)
           }
         })
       })
@@ -876,32 +925,43 @@ export function AppProvider({ children }) {
     }
   }
 
-  function toggleTask(id) {
-    if (!currentUser) return
+  async function toggleTask(id) {
+    const user = currentUserRef.current
+    if (!user || pendingTaskTogglesRef.current.has(id)) return
     const task = userData.tasks.find((t) => t.id === id)
     if (!task) return
     const isNowDone = task.status !== 'Done'
-
-    authFetch(`${API_BASE}/tasks/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ arguments: { status: isNowDone ? 'completed' : 'pending' } })
-    }).catch(() => {})
-
-    mutateUserData(currentUser.id, (d) => {
-      d.tasks = d.tasks.map((t) => {
-        if (t.id !== id) return t
-        return {
-          ...t,
-          status: isNowDone ? 'Done' : 'To do',
-          completedOn: isNowDone ? todayISO() : undefined
-        }
+    pendingTaskTogglesRef.current.add(id)
+    try {
+      const response = await authFetch(`${API_BASE}/tasks/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ arguments: { status: isNowDone ? 'completed' : 'pending' } })
       })
-      return d
-    })
+      const payload = await response.json()
+      if (!response.ok || payload.status !== 'ok' || !payload.task) {
+        throw new Error(payload.error || `Task update failed with status ${response.status}`)
+      }
 
-    if (isNowDone) {
-      awardXp(10, `Completed task "${task.title}"`)
+      const savedStatus = fromApiTask(payload.task).status
+      mutateUserData(user.id, (data) => ({
+        ...data,
+        tasks: data.tasks.map((item) => item.id === id
+          ? {
+              ...item,
+              status: savedStatus,
+              completedOn: savedStatus === 'Done' ? (payload.task.completed_on || todayISO()) : undefined
+            }
+          : item)
+      }))
+      if (savedStatus === 'Done') {
+        awardXp(10, `Completed task "${task.title}"`)
+      }
+    } catch (error) {
+      console.warn('Kasarita: could not update task status.', error)
+      showToast('Could not update task status. Please try again.')
+    } finally {
+      pendingTaskTogglesRef.current.delete(id)
     }
   }
 
@@ -915,31 +975,81 @@ export function AppProvider({ children }) {
     showToast('Task removed.')
   }
 
-  function sendWebChatMessage(text) {
+  async function addEvent(event) {
+    const user = currentUserRef.current
+    if (!user) throw new Error('Sign in before adding a schedule entry.')
+    const newEvent = { ...event, id: uid() }
+    if (event.type === 'Reminder') {
+      const response = await authFetch(`${API_BASE}/reminders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: event.title,
+          remind_at: `${event.date}T${event.time}:00`
+        })
+      })
+      const payload = await response.json()
+      if (!response.ok || payload.status !== 'ok' || !payload.reminder) {
+        throw new Error(payload.error || payload.detail || `Reminder save failed with status ${response.status}`)
+      }
+      newEvent.reminderId = payload.reminder.id
+      setReminders((items) => [payload.reminder, ...items.filter((item) => item.id !== payload.reminder.id)])
+    }
+    mutateUserData(user.id, (data) => ({
+      ...data,
+      events: [...data.events, newEvent]
+    }))
+    showToast(`Schedule entry created: "${newEvent.title}"`)
+  }
+
+  async function deleteEvent(id) {
+    const user = currentUserRef.current
+    if (!user) return
+    const event = userData.events.find((item) => item.id === id)
+    if (event?.reminderId) {
+      try {
+        const response = await authFetch(`${API_BASE}/reminders/${event.reminderId}`, { method: 'DELETE' })
+        const payload = await response.json()
+        if (!response.ok || payload.status !== 'ok') {
+          throw new Error(payload.error || payload.detail || `Reminder deletion failed with status ${response.status}`)
+        }
+        setReminders((items) => items.filter((item) => item.id !== event.reminderId))
+      } catch (error) {
+        console.warn('Kasarita: could not delete saved reminder.', error)
+        showToast(error.message || 'Could not delete the reminder. Please try again.')
+        return
+      }
+    }
+    mutateUserData(user.id, (data) => ({
+      ...data,
+      events: data.events.filter((event) => event.id !== id)
+    }))
+    showToast('Schedule entry removed.')
+  }
+
+  async function sendWebChatMessage(text) {
     const message = text.trim()
     if (!message || !currentUser) return
     addMessage('user', message, 'web')
 
-    // Send via WebSocket for a real AI reply with session memory
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      markPendingWebMessage(message)
-      wsRef.current.send(JSON.stringify({ text: message, source: 'web', session_id: currentUser.id }))
-    } else {
-      // Fallback: use HTTP /chat endpoint if WS is down
-      authFetch(`${API_BASE}/chat`, {
+    try {
+      const response = await authFetch(`${API_BASE}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: message, session_id: currentUser.id })
       })
-        .then((res) => res.json())
-        .then((data) => {
-          if (data.reply) {
-            addMessage('assistant', data.reply, 'web')
-          }
-        })
-        .catch(() => {
-          addMessage('assistant', 'Sorry, I could not reach the server. Please check the backend is running.', 'web')
-        })
+      const data = await response.json()
+      if (!response.ok) {
+        throw new Error(data.detail || `Chat request failed with status ${response.status}`)
+      }
+      if (data.reply) addMessage('assistant', data.reply, 'web')
+      if (data.status === 'ok' && data.intent === 'command') {
+        reloadTasks()
+        reloadReminders()
+      }
+    } catch (error) {
+      console.warn('Kasarita: could not send chat message.', error)
+      addMessage('assistant', 'Sorry, I could not reach the server. Please check the backend is running.', 'web')
     }
   }
 
@@ -1113,6 +1223,8 @@ export function AppProvider({ children }) {
     updateTask,
     toggleTask,
     deleteTask,
+    addEvent,
+    deleteEvent,
     sendWebChatMessage,
     clearChatMemory,
     completeQuest,

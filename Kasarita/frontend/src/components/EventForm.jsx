@@ -8,16 +8,27 @@ export default function EventForm({ onDone }) {
   const [date, setDate] = useState(todayISO())
   const [time, setTime] = useState('09:00')
   const [type, setType] = useState('Class')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
 
-  function submit(e) {
+  async function submit(e) {
     e.preventDefault()
-    if (!title.trim()) return
-    addEvent({ title: title.trim(), date, time, type })
-    onDone()
+    if (!title.trim() || saving) return
+    setSaving(true)
+    setError('')
+    try {
+      await addEvent({ title: title.trim(), date, time, type })
+      onDone()
+    } catch (saveError) {
+      setError(saveError.message || 'Could not save this schedule entry.')
+    } finally {
+      setSaving(false)
+    }
   }
 
   return (
     <form className="authform" onSubmit={submit}>
+      {error && <p role="alert" style={{ color: '#ef4444' }}>{error}</p>}
       <label>
         Title
         <input value={title} onChange={(e) => setTitle(e.target.value)} required placeholder="e.g. Databases lecture" />
@@ -45,8 +56,8 @@ export default function EventForm({ onDone }) {
         <button type="button" className="btn btn-ghost" onClick={onDone}>
           Cancel
         </button>
-        <button type="submit" className="btn btn-accent">
-          Add entry
+        <button type="submit" className="btn btn-accent" disabled={saving}>
+          {saving ? 'Saving...' : 'Add entry'}
         </button>
       </div>
     </form>
