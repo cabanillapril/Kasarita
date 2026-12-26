@@ -602,6 +602,7 @@ def test_mcp_tools_can_create_and_complete_task(tmp_path, monkeypatch):
         json={"name": "complete_task", "arguments": {"task_id": created_task["id"]}},
     )
     assert complete_response.json()["result"]["status"] == "completed"
+    assert complete_response.json()["result"]["completed_on"]
 
 
 def test_mcp_rejects_unknown_tools():
@@ -639,6 +640,19 @@ def test_task_rest_endpoints(tmp_path, monkeypatch):
     assert update_response.json()["task"]["title"] == "Updated task title"
     assert update_response.json()["task"]["status"] == "completed"
     assert update_response.json()["task"]["subject"] == "Algorithms"
+    completed_on = update_response.json()["task"]["completed_on"]
+    assert completed_on
+
+    refreshed_task = next(
+        item for item in client.get("/tasks").json()["tasks"] if item["id"] == task["id"]
+    )
+    assert refreshed_task["completed_on"] == completed_on
+
+    reopened_response = client.patch(
+        f"/tasks/{task['id']}",
+        json={"arguments": {"status": "pending"}},
+    )
+    assert reopened_response.json()["task"]["completed_on"] is None
 
     delete_response = client.delete(f"/tasks/{task['id']}")
     assert delete_response.json()["status"] == "ok"
@@ -662,8 +676,10 @@ def test_legacy_task_database_adds_default_subject(tmp_path, monkeypatch):
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_DB_PATH", str(database_path))
 
-    assert get_tasks()[0]["subject"] == "General"
-    assert get_tasks()[0]["priority"] == "medium"
+    task = get_tasks()[0]
+    assert task["subject"] == "General"
+    assert task["priority"] == "medium"
+    assert task["completed_on"] is None
 
 
 def test_task_priorities_are_limited_to_low_medium_high(tmp_path, monkeypatch):

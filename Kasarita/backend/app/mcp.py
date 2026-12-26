@@ -138,7 +138,8 @@ def initialize_database() -> None:
                 due_date TEXT,
                 priority TEXT NOT NULL,
                 status TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                completed_on TEXT
             );
             CREATE TABLE IF NOT EXISTS reminders (
                 id TEXT PRIMARY KEY,
@@ -211,6 +212,8 @@ def initialize_database() -> None:
             connection.execute(
                 "ALTER TABLE tasks ADD COLUMN subject TEXT NOT NULL DEFAULT 'General'"
             )
+        if "completed_on" not in task_columns:
+            connection.execute("ALTER TABLE tasks ADD COLUMN completed_on TEXT")
         connection.execute(
             "UPDATE tasks SET priority = 'medium' "
             "WHERE lower(trim(coalesce(priority, ''))) NOT IN ('low', 'medium', 'high')"
@@ -942,22 +945,36 @@ def create_task(
     title = _clean_item_title(title)
     if title:
         title = title[0].upper() + title[1:]
+    normalized_status = normalize_task_status(status)
+    created_at = datetime.now(timezone.utc).isoformat()
     task = {
         "id": str(uuid4()),
         "title": title,
         "subject": subject,
         "due_date": _normalize_date_value(due_date) if due_date is not None else extracted_date,
         "priority": normalize_task_priority(priority),
-        "status": normalize_task_status(status),
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "status": normalized_status,
+        "created_at": created_at,
+        "completed_on": created_at if normalized_status == "completed" else None,
     }
     if user_id and user_id != "local-user":
         task["user_id"] = user_id
     if use_supabase():
+        if task["completed_on"] is None:
+            task.pop("completed_on")
         try:
             result = supabase_request("POST", "tasks", json=task)
         except ValueError as error:
             detail = str(error).lower()
+            missing_completion_column = (
+                "completed_on" in detail
+                and ("column" in detail or "schema cache" in detail)
+            )
+            if missing_completion_column:
+                raise ValueError(
+                    "The Supabase tasks table does not have a completed_on column. "
+                    "Run backend/supabase_schema.sql to persist task completion dates."
+                ) from error
             missing_subject_column = (
                 "subject" in detail
                 and ("column" in detail or "schema cache" in detail)
@@ -981,8 +998,19 @@ def create_task(
     initialize_database()
     with connect() as connection:
         connection.execute(
-            "INSERT INTO tasks (id, user_id, title, subject, due_date, priority, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (task["id"], task.get("user_id"), task["title"], task["subject"], task["due_date"], task["priority"], task["status"], task["created_at"]),
+            "INSERT INTO tasks (id, user_id, title, subject, due_date, priority, status, created_at, completed_on) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                task["id"],
+                task.get("user_id"),
+                task["title"],
+                task["subject"],
+                task["due_date"],
+                task["priority"],
+                task["status"],
+                task["created_at"],
+                task["completed_on"],
+            ),
         )
     return task
 
@@ -1014,23 +1042,7 @@ def get_tasks(user_id: Optional[str] = None) -> list[dict[str, Any]]:
 
 
 def complete_task(task_id: str, user_id: Optional[str] = None) -> dict[str, Any]:
-    task_id = find_task_id(task_id, user_id) if user_id else find_task_id(task_id)
-    if use_supabase():
-        params = {"id": f"eq.{task_id}"}
-        if user_id: params["user_id"] = f"eq.{user_id}"
-        result = supabase_request("PATCH", "tasks", params=params, json={"status": "completed"})
-        if result:
-            return result[0]
-        raise ValueError(f"Task not found: {task_id}")
-    initialize_database()
-    with connect() as connection:
-        condition = "id = ?" + (" AND user_id = ?" if user_id else "")
-        values = (task_id, user_id) if user_id else (task_id,)
-        connection.execute("UPDATE tasks SET status = 'completed' WHERE " + condition, values)
-        row = connection.execute("SELECT * FROM tasks WHERE " + condition, values).fetchone()
-    if row is not None:
-        return row_to_dict(row)
-    raise ValueError(f"Task not found: {task_id}")
+    return update_task(task_id, {"status": "completed"}, user_id)
 
 
 def update_task(task_id: str, fields: dict[str, Any], user_id: Optional[str] = None) -> dict[str, Any]:
@@ -1053,9 +1065,39 @@ def update_task(task_id: str, fields: dict[str, Any], user_id: Optional[str] = N
     if not allowed:
         raise ValueError("No updatable task fields supplied")
     if use_supabase():
+        params = {"id": f"eq.{task_id}"}
+        if user_id:
+            params["user_id"] = f"eq.{user_id}"
+        if "status" in allowed:
+            has_completion_column = True
+            try:
+                existing = supabase_request(
+                    "GET",
+                    "tasks",
+                    params={**params, "select": "status,completed_on"},
+                )
+            except ValueError as error:
+                if not is_missing_supabase_column(error, "completed_on"):
+                    raise
+                has_completion_column = False
+                existing = supabase_request(
+                    "GET",
+                    "tasks",
+                    params={**params, "select": "status"},
+                )
+            if not existing:
+                raise ValueError(f"Task not found: {task_id}")
+            current_status = normalize_task_status(str(existing[0].get("status", "pending")))
+            if allowed["status"] == "completed" and current_status != "completed":
+                if not has_completion_column:
+                    raise ValueError(
+                        "The Supabase tasks table does not have a completed_on column. "
+                        "Run backend/supabase_schema.sql to persist task completion dates."
+                    )
+                allowed["completed_on"] = datetime.now(timezone.utc).isoformat()
+            elif allowed["status"] != "completed" and has_completion_column:
+                allowed["completed_on"] = None
         try:
-            params = {"id": f"eq.{task_id}"}
-            if user_id: params["user_id"] = f"eq.{user_id}"
             result = supabase_request("PATCH", "tasks", params=params, json=allowed)
         except ValueError as error:
             detail = str(error).lower()
@@ -1083,10 +1125,30 @@ def update_task(task_id: str, fields: dict[str, Any], user_id: Optional[str] = N
             return result[0]
         raise ValueError(f"Task not found: {task_id}")
     initialize_database()
-    assignments = ", ".join(f"{key} = ?" for key in allowed)
     with connect() as connection:
-        connection.execute(f"UPDATE tasks SET {assignments} WHERE id = ?", (*allowed.values(), task_id))
-        row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        condition = "id = ?" + (" AND user_id = ?" if user_id else "")
+        values = (task_id, user_id) if user_id else (task_id,)
+        existing = connection.execute(
+            "SELECT status, completed_on FROM tasks WHERE " + condition,
+            values,
+        ).fetchone()
+        if existing is None:
+            raise ValueError(f"Task not found: {task_id}")
+        if "status" in allowed:
+            current_status = normalize_task_status(str(existing["status"]))
+            if allowed["status"] == "completed" and current_status != "completed":
+                allowed["completed_on"] = datetime.now(timezone.utc).isoformat()
+            elif allowed["status"] != "completed":
+                allowed["completed_on"] = None
+        assignments = ", ".join(f"{key} = ?" for key in allowed)
+        connection.execute(
+            f"UPDATE tasks SET {assignments} WHERE {condition}",
+            (*allowed.values(), *values),
+        )
+        row = connection.execute(
+            "SELECT * FROM tasks WHERE " + condition,
+            values,
+        ).fetchone()
     if row is None:
         raise ValueError(f"Task not found: {task_id}")
     return row_to_dict(row)

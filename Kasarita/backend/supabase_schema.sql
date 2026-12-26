@@ -66,7 +66,8 @@ create table if not exists public.tasks (
     priority text not null default 'medium'
         check (priority in ('low', 'medium', 'high')),
     status text not null default 'pending',
-    created_at timestamptz not null
+    created_at timestamptz not null,
+    completed_on text
 );
 
 create table if not exists public.reminders (
@@ -83,6 +84,8 @@ alter table public.conversation_memory add column if not exists user_id uuid ref
 
 alter table public.tasks
     add column if not exists subject text not null default 'General';
+alter table public.tasks
+    add column if not exists completed_on text;
 
 update public.tasks
 set priority = 'medium'

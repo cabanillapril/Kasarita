@@ -7,17 +7,17 @@
 
 ## Summary
 
-| ID | Area | Requirement | Status | Verification |
-|---|---|---|---|---|
-| UX-TOUR-01 | New-user onboarding | Guide users through the application with page-specific steps that spotlight real interface areas. | Implemented | Production frontend build passed; tour definitions and target markers reviewed. |
-| TASK-ORDER-01 | Task prioritization | Surface the next task by priority and due date; do not change another task’s status when a task is completed. | Implemented | Production frontend build and focused priority/date ordering checks passed. |
-| NOTIFY-01 | In-app notifications | Show categorized notifications, allow users to manage notification content and preferences, and persist read/dismiss state. | Implemented | Production frontend build passed; notification lifecycle and preference behavior reviewed. |
-| TASK-ANALYTICS-01 | Personal task analytics | Show task metrics and breakdowns for the signed-in user’s own saved tasks. | Implemented | Production frontend build passed; focused per-user metric calculations checked. |
-| CAPABILITY-01 | Capability transparency | Inform users that AI replies are text-based and image generation is unavailable. | Implemented | Production frontend build passed; Chat UI and text-to-speech control reviewed. |
-| AUDIO-VOICE-01 | Voice controls and spoken responses | Let users choose the assistant voice, provide feedback at the 10-second recording mark, and keep spoken replies clear and natural. | Implemented | Settings voice selector, ESP32 recording status flow, and TTS response guidance reviewed. |
-| AUDIO-NOTES-01 | Voice transcription and reuse | Let users save ESP32 speech as a text reference and reuse it for task suggestions or a study reviewer. | Implemented | Focused backend voice-note tests passed; frontend production build passed. |
-| CHAT-ATTR-01 | Chat participant identity | Attribute assistant messages to the system and user messages to the signed-in person. | Implemented | Production frontend build passed; message header rendering reviewed. |
-| PROFILE-AVATAR-01 | User profile avatar | Use the signed-in user’s profile icon/photo in chat and allow an optional profile photo. | Implemented | Production frontend build passed; profile-image lifecycle and account-scoped display reviewed. |
+| ID                | Area                                | Requirement                                                                                                                        | Status      | Verification                                                                                   |
+| ----------------- | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------- | ---------------------------------------------------------------------------------------------- |
+| UX-TOUR-01        | New-user onboarding                 | Guide users through the application with page-specific steps that spotlight real interface areas.                                  | Implemented | Production frontend build passed; tour definitions and target markers reviewed.                |
+| TASK-ORDER-01     | Task prioritization                 | Surface the next task by priority and due date; do not change another task’s status when a task is completed.                      | Implemented | Production frontend build and focused priority/date ordering checks passed.                    |
+| NOTIFY-01         | In-app notifications                | Show categorized notifications, allow users to manage notification content and preferences, and persist read/dismiss state.        | Implemented | Production frontend build passed; notification lifecycle and preference behavior reviewed.     |
+| TASK-ANALYTICS-01 | Personal task analytics             | Show task metrics and breakdowns for the signed-in user’s own saved tasks.                                                         | Implemented | Production frontend build passed; focused per-user metric calculations checked.                |
+| CAPABILITY-01     | Capability transparency             | Inform users that AI replies are text-based and image generation is unavailable.                                                   | Implemented | Production frontend build passed; Chat UI and text-to-speech control reviewed.                 |
+| AUDIO-VOICE-01    | Voice controls and spoken responses | Let users choose the assistant voice, provide feedback at the 10-second recording mark, and keep spoken replies clear and natural. | Implemented | Settings voice selector, ESP32 recording status flow, and TTS response guidance reviewed.      |
+| AUDIO-NOTES-01    | Voice transcription and reuse       | Let users save ESP32 speech as a text reference and reuse it for task suggestions or a study reviewer.                             | Implemented | Focused backend voice-note tests passed; frontend production build passed.                     |
+| CHAT-ATTR-01      | Chat participant identity           | Attribute assistant messages to the system and user messages to the signed-in person.                                              | Implemented | Production frontend build passed; message header rendering reviewed.                           |
+| PROFILE-AVATAR-01 | User profile avatar                 | Use the signed-in user’s profile icon/photo in chat and allow an optional profile photo.                                           | Implemented | Production frontend build passed; profile-image lifecycle and account-scoped display reviewed. |
 
 ## UX-TOUR-01 — Page-specific walkthrough
 
@@ -38,11 +38,11 @@ New users should be introduced to the system through an interactive tutorial tha
 
 ### Before and improvement
 
-| Before | Improved behavior |
-|---|---|
+| Before                                                                                                                                     | Improved behavior                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
 | The earlier version showed a general explanatory dialog for each page, without pointing to the actual controls or content being explained. | Each step highlights an actual page section or control, such as the task filters, chat composer, study timer, analytics charts, or settings sections. |
-| The tour was a single linear overview; a user could not launch a focused tour of the page they were currently using. | Users get the full first-time tour and can later launch a separate page-specific tour from the floating launcher. |
-| The first revision added a **Take a tour** item to the sidebar. | That sidebar item was removed; page tours are launched outside the navigation menu. |
+| The tour was a single linear overview; a user could not launch a focused tour of the page they were currently using.                       | Users get the full first-time tour and can later launch a separate page-specific tour from the floating launcher.                                     |
+| The first revision added a **Take a tour** item to the sidebar.                                                                            | That sidebar item was removed; page tours are launched outside the navigation menu.                                                                   |
 
 ### Evidence
 
@@ -68,12 +68,12 @@ Show the next task based on priority and schedule. If tasks share a priority, or
 
 ### Before and improvement
 
-| Before | Improved behavior |
-|---|---|
+| Before                                                                                                                                                            | Improved behavior                                                                                                                  |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | The Tasks page sorted by status first, so an In-progress task could appear ahead of a higher-priority To-do task. Priority only applied within each status group. | Open tasks are now ranked by priority first, then due date; status is only a final tie-breaker. Completed tasks remain at the end. |
-| Tasks with the same priority had no due-date ordering. | The earliest scheduled task of a given priority is shown first; undated tasks follow dated tasks. |
-| The Dashboard showed tasks in stored/insertion order despite labeling the section “Today's Priority Tasks.” | The Dashboard uses the same ranking and labels the first result **Next up**. |
-| Completing a task did not provide an explicit, deterministic next-task recommendation. | The next task is consistently surfaced after task state changes while other task statuses remain unchanged. |
+| Tasks with the same priority had no due-date ordering.                                                                                                            | The earliest scheduled task of a given priority is shown first; undated tasks follow dated tasks.                                  |
+| The Dashboard showed tasks in stored/insertion order despite labeling the section “Today's Priority Tasks.”                                                       | The Dashboard uses the same ranking and labels the first result **Next up**.                                                       |
+| Completing a task did not provide an explicit, deterministic next-task recommendation.                                                                            | The next task is consistently surfaced after task state changes while other task statuses remain unchanged.                        |
 
 ### Evidence
 
@@ -103,11 +103,11 @@ Show how notifications are delivered and support managing different kinds of not
 
 ### Before and improvement
 
-| Before | Improved behavior |
-|---|---|
-| Notification settings were placeholder toggles and did not control categorized notification content. | The master switch and per-category Settings controls now govern task, reminder, study, and reward alerts. |
-| There was no central inbox for reviewing different notification types or tracking unread items. | A bell opens a filterable inbox with category labels, unread counts, timestamps, and read/dismiss actions. |
-| Due alerts had no persisted read/dismiss state or duplicate protection. | Notification records persist per user, and due-task/reminder alerts are deduplicated and stay dismissed for their source. |
+| Before                                                                                               | Improved behavior                                                                                                         |
+| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| Notification settings were placeholder toggles and did not control categorized notification content. | The master switch and per-category Settings controls now govern task, reminder, study, and reward alerts.                 |
+| There was no central inbox for reviewing different notification types or tracking unread items.      | A bell opens a filterable inbox with category labels, unread counts, timestamps, and read/dismiss actions.                |
+| Due alerts had no persisted read/dismiss state or duplicate protection.                              | Notification records persist per user, and due-task/reminder alerts are deduplicated and stay dismissed for their source. |
 
 ### Evidence
 
@@ -138,13 +138,13 @@ Improve Task Analytics so each signed-in user can understand their own task work
 
 ### Before and improvement
 
-| Before | Improved behavior |
-|---|---|
-| Analytics showed total, completed, completion rate, streak, weekly completions, and priority, with no explicit account context. | The report names the account and clearly identifies that its metrics use only its saved tasks. |
-| Users could not see how many tasks remained open or were overdue. | Personalized summary cards surface open and overdue work at a glance. |
-| There was no breakdown by task status or subject. | New status and subject charts show individual workload patterns, and the priority distribution covers High, Medium, and Low. |
-| Empty weekly data still rendered a blank chart, and date buckets were derived using UTC dates. | A no-activity message appears for empty weeks, and date buckets use local calendar dates. |
-| Each metric and chart occupied its own framed card, creating a dense grid of boxes. | Metrics now read as a single visual strip; charts share an open report layout with whitespace and subtle separators. |
+| Before                                                                                                                          | Improved behavior                                                                                                            |
+| ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Analytics showed total, completed, completion rate, streak, weekly completions, and priority, with no explicit account context. | The report names the account and clearly identifies that its metrics use only its saved tasks.                               |
+| Users could not see how many tasks remained open or were overdue.                                                               | Personalized summary cards surface open and overdue work at a glance.                                                        |
+| There was no breakdown by task status or subject.                                                                               | New status and subject charts show individual workload patterns, and the priority distribution covers High, Medium, and Low. |
+| Empty weekly data still rendered a blank chart, and date buckets were derived using UTC dates.                                  | A no-activity message appears for empty weeks, and date buckets use local calendar dates.                                    |
+| Each metric and chart occupied its own framed card, creating a dense grid of boxes.                                             | Metrics now read as a single visual strip; charts share an open report layout with whitespace and subtle separators.         |
 
 ### Evidence
 
@@ -170,10 +170,10 @@ Clearly communicate relevant system limitations to users, including that AI resp
 
 ### Before and improvement
 
-| Before | Improved behavior |
-|---|---|
-| The Chat page did not explain response-format or image-generation limitations. | A persistent note next to the composer sets expectations before users send a request. |
-| The assistant message included an empty, unlabeled playback button. | The playback control now displays a speaker icon and has an accessible name; the limitation note clarifies that this is text-to-speech. |
+| Before                                                                         | Improved behavior                                                                                                                       |
+| ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| The Chat page did not explain response-format or image-generation limitations. | A persistent note next to the composer sets expectations before users send a request.                                                   |
+| The assistant message included an empty, unlabeled playback button.            | The playback control now displays a speaker icon and has an accessible name; the limitation note clarifies that this is text-to-speech. |
 
 ### Evidence
 
@@ -219,10 +219,10 @@ In the AI Companion, identify Kasarita with the system logo instead of an ESP32 
 
 ### Before and improvement
 
-| Before | Improved behavior |
-|---|---|
-| Message headers showed **ESP32 Voice** or **Web App**, which described the input source rather than who was speaking. | Assistant messages use the Kasarita logo/name, and user messages show the signed-in person’s profile name. |
-| The conversation did not consistently identify the logged-in person. | User messages are tied to the active account and fall back to **You** only when a profile name is unavailable. |
+| Before                                                                                                                | Improved behavior                                                                                              |
+| --------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| Message headers showed **ESP32 Voice** or **Web App**, which described the input source rather than who was speaking. | Assistant messages use the Kasarita logo/name, and user messages show the signed-in person’s profile name.     |
+| The conversation did not consistently identify the logged-in person.                                                  | User messages are tied to the active account and fall back to **You** only when a profile name is unavailable. |
 
 ### Evidence
 
@@ -278,10 +278,10 @@ Use the signed-in user’s profile icon in the AI Companion and allow the user t
 
 ### Before and improvement
 
-| Before | Improved behavior |
-|---|---|
-| User messages showed only the signed-in person’s name, and the profile had no photo option. | Chat combines the signed-in name with their profile icon or selected photo. |
-| Profile imagery could not be customized. | Users can add, replace, and remove an image in Settings; the selected image is resized to limit local storage use. |
+| Before                                                                                      | Improved behavior                                                                                                  |
+| ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| User messages showed only the signed-in person’s name, and the profile had no photo option. | Chat combines the signed-in name with their profile icon or selected photo.                                        |
+| Profile imagery could not be customized.                                                    | Users can add, replace, and remove an image in Settings; the selected image is resized to limit local storage use. |
 
 ### Evidence
 

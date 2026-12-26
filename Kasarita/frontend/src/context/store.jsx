@@ -907,6 +907,13 @@ export function AppProvider({ children }) {
         const message = typeof detail === 'string' ? detail : detail ? JSON.stringify(detail) : null
         throw new Error(message || `Task update failed with status ${response.status}`)
       }
+      const savedTask = fromApiTask(payload.task)
+      mutateUserData(userId, (d) => ({
+        ...d,
+        tasks: d.tasks.map((item) => item.id === id
+          ? { ...item, status: savedTask.status, completedOn: savedTask.completedOn }
+          : item)
+      }))
       showToast(`Task updated: "${updatedTask.title}"`)
       return true
     } catch (error) {

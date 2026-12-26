@@ -445,7 +445,10 @@ export default function Settings() {
                   value={speakerVolume}
                   disabled={speakerVolumeStatus === 'Loading...' || speakerVolumeStatus === 'Unavailable'}
                   onChange={(event) => changeSpeakerVolume(event.target.value)}
-                  style={{ width: '130px' }}
+                  style={{
+                    width: '130px',
+                    '--range-progress': `${speakerVolume}%`
+                  }}
                 />
                 <span style={{ minWidth: '3rem', fontVariantNumeric: 'tabular-nums' }}>{speakerVolume}%</span>
               </div>

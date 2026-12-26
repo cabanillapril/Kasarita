@@ -92,6 +92,12 @@ export function computeStats(tasks, now = new Date()) {
     String(date.getMonth() + 1).padStart(2, '0'),
     String(date.getDate()).padStart(2, '0')
   ].join('-')
+  const completionDay = (value) => {
+    if (typeof value !== 'string') return null
+    if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value
+    const completedAt = new Date(value)
+    return Number.isNaN(completedAt.getTime()) ? null : dateKey(completedAt)
+  }
   const todayKey = dateKey(today)
   const overdue = tasks.filter((task) =>
     statusOf(task) !== 'Done' && task.due && task.due < todayKey
@@ -105,8 +111,7 @@ export function computeStats(tasks, now = new Date()) {
   }
   const weekly = days.map((day) => tasks.filter((task) =>
     statusOf(task) === 'Done' &&
-    typeof task.completedOn === 'string' &&
-    task.completedOn.slice(0, 10) === day
+    completionDay(task.completedOn) === day
   ).length)
 
   let streak = 0
