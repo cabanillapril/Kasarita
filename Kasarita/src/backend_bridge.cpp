@@ -220,7 +220,10 @@ bool sendAudioToBackend(const int16_t* audio, size_t bytes, String& response, bo
            status == "note_saved";
 }
 
-bool speakTextWithBackend(const String& text, String& error)
+bool speakTextWithBackend(
+    const String& text,
+    String& error,
+    void (*onPlaybackStarted)())
 {
     if (WiFi.status() != WL_CONNECTED) {
         error = "WiFi not connected";
@@ -268,6 +271,7 @@ bool speakTextWithBackend(const String& text, String& error)
     uint8_t buffer[1024];
     int remaining = contentLength;
     bool playbackOk = true;
+    bool playbackStarted = false;
     digitalWrite(I2S_SD_SPK, HIGH);
     delay(10);
     while (remaining > 0) {
@@ -308,6 +312,12 @@ bool speakTextWithBackend(const String& text, String& error)
                 break;
             }
             bytesWritten += written;
+            if (!playbackStarted) {
+                playbackStarted = true;
+                if (onPlaybackStarted != nullptr) {
+                    onPlaybackStarted();
+                }
+            }
         }
         if (!playbackOk) {
             break;

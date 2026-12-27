@@ -23,7 +23,8 @@ void setup()
         Serial.println("Playing speaker self-test tone.");
         playTone(880, 180);
     } else {
-        displayText("Speaker init failed");
+        setEyeAnimation(EyeAnimation::ERROR);
+        displayNotification("Speaker unavailable", 1800);
     }
 
     if (initNetwork()) {
@@ -40,7 +41,6 @@ void setup()
 
 void loop()
 {
-
-stateMachineUpdate();
-
+    updateEyeAnimation();
+    stateMachineUpdate();
 }

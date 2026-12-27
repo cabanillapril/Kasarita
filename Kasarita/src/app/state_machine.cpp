@@ -9,11 +9,231 @@
 
 #include <Arduino.h>
 #include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
 #include <string.h>
 
-State current = IDLE;
-
 namespace {
+State current = IDLE;
+uint32_t stateEnteredAt = 0;
+int16_t* recordedAudio = nullptr;
+size_t recordedAudioBytes = 0;
+
+constexpr uint32_t LISTENING_STATE_MS = 600;
+constexpr uint32_t SPEAKING_STATE_MS = 350;
+constexpr uint32_t ERROR_STATE_MS = 1900;
+
+enum class VoiceTaskKind : uint8_t
+{
+    NONE,
+    BUFFER_WARNING,
+    SEND_AUDIO
+};
+
+enum class VoiceTaskEvent : uint8_t
+{
+    PLAYBACK_STARTED,
+    COMPLETED
+};
+
+struct VoiceTaskResult
+{
+    VoiceTaskKind kind;
+    bool uploadSucceeded;
+    bool hasAnswer;
+    bool speechAttempted;
+    bool speechSucceeded;
+    String response;
+    String error;
+
+    VoiceTaskResult()
+        : kind(VoiceTaskKind::NONE),
+          uploadSucceeded(false),
+          hasAnswer(false),
+          speechAttempted(false),
+          speechSucceeded(false)
+    {
+    }
+};
+
+QueueHandle_t voiceTaskEvents = nullptr;
+VoiceTaskKind pendingVoiceTask = VoiceTaskKind::NONE;
+VoiceTaskKind activeVoiceTask = VoiceTaskKind::NONE;
+bool voiceTaskRunning = false;
+int16_t* voiceTaskAudio = nullptr;
+size_t voiceTaskAudioBytes = 0;
+VoiceTaskResult voiceTaskResult;
+
+void releaseRecordedAudio()
+{
+    if (recordedAudio != nullptr) {
+        heap_caps_free(recordedAudio);
+        recordedAudio = nullptr;
+    }
+    recordedAudioBytes = 0;
+}
+
+void notifyVoicePlaybackStarted()
+{
+    const VoiceTaskEvent event = VoiceTaskEvent::PLAYBACK_STARTED;
+    xQueueSend(voiceTaskEvents, &event, portMAX_DELAY);
+}
+
+void voiceTaskWorker(void*)
+{
+    VoiceTaskResult result;
+    result.kind = activeVoiceTask;
+
+    if (activeVoiceTask == VoiceTaskKind::BUFFER_WARNING) {
+        result.speechAttempted = true;
+        result.speechSucceeded = speakTextWithBackend(
+            "I couldn't store more audio, so I'll send what I captured.",
+            result.error,
+            notifyVoicePlaybackStarted
+        );
+    } else if (activeVoiceTask == VoiceTaskKind::SEND_AUDIO) {
+        result.uploadSucceeded = sendAudioToBackend(
+            voiceTaskAudio,
+            voiceTaskAudioBytes,
+            result.response,
+            result.hasAnswer
+        );
+        if (voiceTaskAudio != nullptr) {
+            heap_caps_free(voiceTaskAudio);
+            voiceTaskAudio = nullptr;
+            voiceTaskAudioBytes = 0;
+        }
+
+        if (result.uploadSucceeded && result.hasAnswer) {
+            result.speechAttempted = true;
+            result.speechSucceeded = speakTextWithBackend(
+                result.response,
+                result.error,
+                notifyVoicePlaybackStarted
+            );
+        }
+    }
+
+    voiceTaskResult = result;
+    const VoiceTaskEvent event = VoiceTaskEvent::COMPLETED;
+    xQueueSend(voiceTaskEvents, &event, portMAX_DELAY);
+    vTaskDelete(nullptr);
+}
+
+bool startVoiceTask(VoiceTaskKind kind)
+{
+    if (voiceTaskEvents == nullptr) {
+        voiceTaskEvents = xQueueCreate(4, sizeof(VoiceTaskEvent));
+        if (voiceTaskEvents == nullptr) {
+            return false;
+        }
+    }
+
+    activeVoiceTask = kind;
+    if (kind == VoiceTaskKind::SEND_AUDIO) {
+        voiceTaskAudio = recordedAudio;
+        voiceTaskAudioBytes = recordedAudioBytes;
+    }
+
+    if (xTaskCreate(voiceTaskWorker, "voice-task", 12288, nullptr, 1, nullptr) != pdPASS) {
+        voiceTaskAudio = nullptr;
+        voiceTaskAudioBytes = 0;
+        return false;
+    }
+
+    if (kind == VoiceTaskKind::SEND_AUDIO) {
+        recordedAudio = nullptr;
+        recordedAudioBytes = 0;
+    }
+    voiceTaskRunning = true;
+    return true;
+}
+
+void enterState(State state)
+{
+    current = state;
+    stateEnteredAt = millis();
+
+    switch (state) {
+        case IDLE:
+            setEyeAnimation(EyeAnimation::IDLE);
+            break;
+        case WAKE_DETECTED:
+            setEyeAnimation(EyeAnimation::WAKE_DETECTED);
+            break;
+        case LISTENING:
+            setEyeAnimation(EyeAnimation::LISTENING);
+            break;
+        case RECORDING:
+            setEyeAnimation(EyeAnimation::RECORDING);
+            break;
+        case SENDING:
+            setEyeAnimation(EyeAnimation::SENDING);
+            break;
+        case SPEAKING:
+            setEyeAnimation(EyeAnimation::SPEAKING);
+            break;
+        case ERROR:
+            setEyeAnimation(EyeAnimation::ERROR);
+            break;
+    }
+}
+
+void handleVoiceTaskEvents()
+{
+    if (voiceTaskEvents == nullptr) {
+        return;
+    }
+
+    VoiceTaskEvent event;
+    while (xQueueReceive(voiceTaskEvents, &event, 0) == pdTRUE) {
+        if (event == VoiceTaskEvent::PLAYBACK_STARTED) {
+            if (current == SENDING) {
+                enterState(SPEAKING);
+            }
+            continue;
+        }
+
+        voiceTaskRunning = false;
+        if (voiceTaskResult.kind == VoiceTaskKind::BUFFER_WARNING) {
+            if (!voiceTaskResult.speechSucceeded) {
+                Serial.print("Recording-buffer warning playback failed: ");
+                Serial.println(voiceTaskResult.error);
+            }
+            pendingVoiceTask = VoiceTaskKind::SEND_AUDIO;
+            enterState(SENDING);
+        } else if (voiceTaskResult.kind == VoiceTaskKind::SEND_AUDIO) {
+            if (!voiceTaskResult.uploadSucceeded) {
+                enterState(ERROR);
+                displayNotification("Could not send audio", 1000);
+                Serial.print("Audio request failed: ");
+                Serial.println(voiceTaskResult.response);
+                playTone(220, 180);
+                delay(80);
+                playTone(180, 180);
+            } else if (voiceTaskResult.hasAnswer &&
+                       !voiceTaskResult.speechSucceeded) {
+                enterState(ERROR);
+                displayNotification("Speech failed", 1000);
+                Serial.print("TTS playback failed: ");
+                Serial.println(voiceTaskResult.error);
+                playTone(880, 120);
+                delay(80);
+                playTone(1320, 120);
+            } else if (!voiceTaskResult.hasAnswer) {
+                playTone(880, 120);
+                delay(80);
+                playTone(1320, 120);
+                enterState(IDLE);
+            } else {
+                stateEnteredAt = millis();
+            }
+            pendingVoiceTask = VoiceTaskKind::NONE;
+        }
+    }
+}
+
 bool appendAudio(
     int16_t*& recording,
     size_t& recordingBytes,
@@ -51,40 +271,67 @@ bool appendAudio(
 
 void stateMachineUpdate()
 {
+    updateEyeAnimation();
+    handleVoiceTaskEvents();
+
     switch (current)
     {
         case IDLE:
         {
             String uid;
-            if (rfidReadUid(uid)) {
+            const RfidReadStatus cardStatus = rfidReadUid(uid);
+            if (cardStatus == RfidReadStatus::READ_FAILED) {
+                enterState(ERROR);
+                displayNotification("Card read failed", 900);
+                playTone(220, 180);
+                break;
+            }
+            if (cardStatus == RfidReadStatus::READ) {
+                displayNotification("Scanning card...", 900);
+                delay(250);
+
                 String response;
-                displayText("Checking card...");
                 if (verifyChipWithBackend(uid, response)) {
-                    displayText("Card accepted");
+                    displayNotification("Card accepted", 1100);
                     playTone(880, 120);
                 } else {
-                    displayText("Card not enrolled");
+                    enterState(ERROR);
+                    displayNotification(
+                        response == "RFID verification unavailable"
+                            ? "WiFi unavailable"
+                            : "Card not accepted",
+                        1000
+                    );
                     playTone(220, 180);
                 }
-                delay(1200);
-                displayText("Ready");
                 break;
             }
             if (buttonIsDown())
             {
-                current = LISTENING;
+                enterState(WAKE_DETECTED);
             }
             break;
         }
 
+        case WAKE_DETECTED:
+            if (millis() - stateEnteredAt >= 250) {
+                enterState(LISTENING);
+            }
+            break;
+
         case LISTENING:
+            if (millis() - stateEnteredAt >= LISTENING_STATE_MS) {
+                enterState(RECORDING);
+            }
+            break;
+
+        case RECORDING:
         {
             int16_t* audio = nullptr;
             size_t audioBytes = 0;
             bool captureFailed = false;
             bool bufferFull = false;
 
-            displayText("Recording...");
             while (true) {
                 size_t segmentBytes = 0;
                 bool limitReached = false;
@@ -107,77 +354,73 @@ void stateMachineUpdate()
                 if (!limitReached) {
                     break;
                 }
-                displayText("10s passed");
+                displayNotification("10s limit reached", 900);
                 delay(300);
                 if (!buttonIsDown()) {
                     break;
                 }
-                displayText("Continuing...");
             }
 
             if (captureFailed || audio == nullptr || audioBytes == 0) {
                 Serial.println("Audio capture failed");
-                displayText("Capture failed");
-                current = IDLE;
+                enterState(ERROR);
+                displayNotification("Recording failed", 1000);
                 break;
             }
 
+            recordedAudio = audio;
+            recordedAudioBytes = audioBytes;
+
             if (bufferFull) {
-                displayText("Buffer full; sending");
-                String promptError;
-                if (!speakTextWithBackend(
-                        "I couldn't store more audio, so I'll send what I captured.",
-                        promptError)) {
-                    Serial.print("Recording-buffer warning playback failed: ");
-                    Serial.println(promptError);
-                }
+                displayNotification("Audio buffer full", 900);
+                pendingVoiceTask = VoiceTaskKind::BUFFER_WARNING;
+            } else {
+                pendingVoiceTask = VoiceTaskKind::SEND_AUDIO;
             }
 
-            displayText("Sending...");
-            String response;
-            bool hasAnswer = false;
-            bool ok = sendAudioToBackend(audio, audioBytes, response, hasAnswer);
-            heap_caps_free(audio);
-            if (ok)
-            {
-                if (hasAnswer)
-                {
-                    displayText("Speaking...");
-                    String speechError;
-                    if (!speakTextWithBackend(response, speechError))
-                    {
-                        displayText("Speech failed");
-                        Serial.print("TTS playback failed: ");
-                        Serial.println(speechError);
-                        playTone(880, 120);
-                        delay(80);
-                        playTone(1320, 120);
-                    }
-                }
-                else
-                {
-                    displayText(response);
-                    playTone(880, 120);
-                    delay(80);
-                    playTone(1320, 120);
-                }
-            }
-            else
-            {
-                displayText(response);
-                playTone(220, 180);
-                delay(80);
-                playTone(180, 180);
-            }
-
-            current = IDLE;
-            delay(1000);
-            displayText("Ready");
+            enterState(SENDING);
             break;
         }
 
+        case SENDING:
+            if (!voiceTaskRunning) {
+                const VoiceTaskKind task = pendingVoiceTask;
+                if (task == VoiceTaskKind::NONE) {
+                    releaseRecordedAudio();
+                    enterState(ERROR);
+                    displayNotification("Voice task unavailable", 1000);
+                    Serial.println("Cannot start voice task: no pending operation.");
+                    break;
+                }
 
-        case PLAYING:
+                if (!startVoiceTask(task)) {
+                    if (task == VoiceTaskKind::BUFFER_WARNING) {
+                        Serial.println("Could not start the audio-buffer warning task.");
+                        pendingVoiceTask = VoiceTaskKind::SEND_AUDIO;
+                    } else {
+                        releaseRecordedAudio();
+                        pendingVoiceTask = VoiceTaskKind::NONE;
+                        enterState(ERROR);
+                        displayNotification("Voice task unavailable", 1000);
+                        Serial.println("Could not start the audio send task.");
+                    }
+                    break;
+                }
+                pendingVoiceTask = VoiceTaskKind::NONE;
+            }
+            break;
+
+        case SPEAKING:
+            if (!voiceTaskRunning &&
+                millis() - stateEnteredAt >= SPEAKING_STATE_MS) {
+                enterState(IDLE);
+            }
+            break;
+
+        case ERROR:
+            if (millis() - stateEnteredAt >= ERROR_STATE_MS) {
+                enterState(IDLE);
+            }
             break;
     }
 }

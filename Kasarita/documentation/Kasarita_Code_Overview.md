@@ -28,19 +28,21 @@ File: [`src/app/state_machine.cpp`](../src/app/state_machine.cpp)
 
 The device uses these states:
 
-- `IDLE` — waits for the button.
-- `LISTENING` — records audio while the button is held.
-- `PLAYING` — reserved for playback behavior.
+- `IDLE` — watches for an RFID card or button press and shows open cube eyes with occasional blinks.
+- `WAKE_DETECTED` — briefly shows a surprised expression after a button press.
+- `LISTENING` — moves its eyes curiously before recording begins.
+- `RECORDING` — pulses the eyes while capturing audio as the button is held.
+- `SENDING` — keeps an animated thinking/working expression while audio uploads and TTS is prepared.
+- `SPEAKING` — begins when audio is written to the speaker; the eyes wander and blink slowly during playback.
+- `ERROR` — shakes and glitches the eyes before returning to idle.
 
 `stateMachineUpdate()` controls the main device workflow:
 
-1. Detect a button press.
-2. Record microphone input.
-3. Send audio to the backend.
-4. Display the response.
-5. Request TTS audio when an answer is available.
-6. Play success or error tones.
-7. Return to the idle state.
+1. Check for a presented RFID card or a button press.
+2. Show temporary card-scan/result notices, or move through wake, listening, and recording states.
+3. Send recorded audio to the backend and request TTS audio when an answer is available.
+4. Show short notices for important events and failures; timed notices return to the current eye animation.
+5. Play success or error tones and return to idle.
 
 ### Wi-Fi and HTTP communication
 
@@ -86,8 +88,8 @@ Important functions:
 File: [`src/hardware/display.cpp`](../src/hardware/display.cpp)
 
 - Initializes the SSD1306 OLED.
-- Displays device states such as `Kasarita Ready`, `Recording...`, and `Sending...`.
-- Truncates long messages to fit the 128x64 display.
+- Draws rounded rectangular eye expressions without pupils for the device states.
+- Shows brief centered text notices for important events such as card scans and errors, then returns to the current eye animation.
 
 ### Button input
 

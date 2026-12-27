@@ -17,10 +17,13 @@ void rfidInit()
     Serial.println("RC522 initialized.");
 }
 
-bool rfidReadUid(String& uid)
+RfidReadStatus rfidReadUid(String& uid)
 {
-    if (!reader.PICC_IsNewCardPresent() || !reader.PICC_ReadCardSerial()) {
-        return false;
+    if (!reader.PICC_IsNewCardPresent()) {
+        return RfidReadStatus::NO_CARD;
+    }
+    if (!reader.PICC_ReadCardSerial()) {
+        return RfidReadStatus::READ_FAILED;
     }
 
     uid = "";
@@ -33,5 +36,5 @@ bool rfidReadUid(String& uid)
     Serial.println(uid);
     reader.PICC_HaltA();
     reader.PCD_StopCrypto1();
-    return true;
+    return RfidReadStatus::READ;
 }

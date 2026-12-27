@@ -2,6 +2,19 @@
 
 #include <Arduino.h>
 
+enum class EyeAnimation : uint8_t
+{
+    IDLE,
+    WAKE_DETECTED,
+    LISTENING,
+    RECORDING,
+    SENDING,
+    SPEAKING,
+    ERROR
+};
+
 void displayInit();
 
-void displayText(String text);
+void displayNotification(const String& text, uint32_t durationMs = 1200);
+void setEyeAnimation(EyeAnimation animation);
+void updateEyeAnimation();

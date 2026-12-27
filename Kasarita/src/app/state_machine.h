@@ -3,13 +3,13 @@
 
 enum State
 {
-
-IDLE,
-
-LISTENING,
-
-PLAYING
-
+    IDLE,
+    WAKE_DETECTED,
+    LISTENING,
+    RECORDING,
+    SENDING,
+    SPEAKING,
+    ERROR
 };
 
 

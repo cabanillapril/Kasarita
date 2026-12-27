@@ -1,0 +1,5 @@
+dependencies:
+  idf: ">=5.3"
+  microWakeWord:
+    git: https://github.com/bibidentuhanoi/MicroWakeWord-IDF.git
+    version: f5e213f427d5400ee9e8bfc117e0b7b642058f09

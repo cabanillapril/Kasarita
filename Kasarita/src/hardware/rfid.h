@@ -2,5 +2,12 @@
 
 #include <Arduino.h>
 
+enum class RfidReadStatus : uint8_t
+{
+    NO_CARD,
+    READ,
+    READ_FAILED
+};
+
 void rfidInit();
-bool rfidReadUid(String& uid);
+RfidReadStatus rfidReadUid(String& uid);

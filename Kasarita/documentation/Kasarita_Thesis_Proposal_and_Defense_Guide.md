@@ -72,12 +72,12 @@ The diagram is a logical summary, not a claim that audio is streamed continuousl
 ### Source-level call sequence
 
 1. `src/main.cpp` initializes the peripherals and calls `initNetwork()`. The main loop repeatedly calls `stateMachineUpdate()`.
-2. In `IDLE`, `src/app/state_machine.cpp` waits for `buttonIsDown()`. In `LISTENING`, it displays “Recording...” and calls `recordAudioWhilePressed()`.
+2. In `IDLE`, `src/app/state_machine.cpp` checks for RFID cards and `buttonIsDown()`. A button press passes through `WAKE_DETECTED` and `LISTENING`, then `RECORDING` calls `recordAudioWhilePressed()`.
 3. `src/hardware/microphone.cpp` reads I2S microphone samples into a heap allocation. It stops when the button is released or the buffer reaches its maximum.
 4. The state machine calls `sendAudioToBackend()`. `src/backend_bridge.cpp` posts the captured bytes to `/audio` with `Content-Type: audio/pcm` and an ESP32 device identifier header.
 5. `backend/app/main.py` validates the content type and even byte length, then calls `transcribe_pcm()` in a worker thread. Transcription makes a mono, 16-bit, 16-kHz WAV container from the uploaded sample bytes and calls the cached `faster-whisper` model.
 6. If a transcript exists, the backend first tries the deterministic `interpret_command()` rules from `mcp.py`. Supported operations call only registered handlers (`create_task`, `get_tasks`, `complete_task`, `update_task`, `delete_task`, `create_reminder`, `get_schedule`). If it is not a recognized command, the AI route may answer or select a declared tool when an AI API key is configured; otherwise the tutor returns its configuration/error response.
-7. The API returns JSON, including status and when available transcript, answer, and action. The firmware displays the response. For an answer, it calls `/tts`; for a command result without an answer, it plays success tones. Errors produce the displayed error and failure tones.
+7. The API returns JSON, including status and when available transcript, answer, and action. The firmware moves through `SENDING` and `SPEAKING`; it calls `/tts` for an answer, or plays success tones for a command result without an answer. Important events and failures use brief centered OLED notices, while the eye animation represents device states.
 8. The backend's `/tts` route cleans the answer for speech, Piper generates audio, and the backend normalizes sample rate to 16 kHz if necessary. The device checks the response format and streams even-numbered byte chunks to the speaker's I2S output.
 
 ## 3. Voice: capture, processing, and output
@@ -105,7 +105,7 @@ The diagram is a logical summary, not a claim that audio is streamed continuousl
 2. Piper loads the configured local `.onnx` voice model (`PIPER_MODEL`, default path under `backend/models/`) and synthesizes speech. This is local TTS in the backend process, not TTS running on the ESP32.
 3. Backend output is validated as mono, signed 16-bit PCM; sample rate is converted to 16 kHz when needed. The HTTP response uses `audio/pcm` and `X-Audio-Sample-Rate: 16000`.
 4. The firmware accepts only a successful HTTP response with the expected content type, 16-kHz header, positive even byte length. It enables the MAX98357A amplifier, streams the audio in chunks to I2S TX (`I2S_NUM_1`), waits for DMA drain, and disables the amplifier.
-5. If TTS is not configured or playback fails, the firmware logs an error and uses tones as a fallback. The OLED displays short status/answer text (truncated by the display implementation).
+5. If TTS is not configured or playback fails, the firmware logs an error, shows a brief OLED notice, and uses tones as a fallback. The OLED otherwise shows state-driven rectangular eye animations.
 
 ### Browser voice is a separate path
 
@@ -261,7 +261,7 @@ Firmware modules expose headers for hardware and backend functions; the state ma
 It separates interaction flow from device-specific input/output. This makes the state transitions easier to reason about and hardware operations reusable, although the current implementation remains a small prototype and still requires hardware integration tests.
 
 **22. What is the current device state machine?**  
-`IDLE` waits for a pressed button; `LISTENING` records until release or buffer cap, uploads, displays the response, and plays speech or tones; then it returns to `IDLE`. `PLAYING` is defined but currently has no active behavior in the state switch.
+`IDLE` checks for RFID cards and a pressed button. The button path passes through `WAKE_DETECTED` and `LISTENING`, then `RECORDING` captures until release or buffer cap. `SENDING` keeps animating while the firmware uploads audio and waits for TTS; `SPEAKING` starts when the first audio chunk is written to the speaker. `ERROR` shows a temporary notice and glitching eyes before returning to `IDLE`.
 
 **23. Is there a wake word?**  
 No. The actual device interaction is push-to-talk. A wake-word field or UI label is not evidence that wake-word recognition runs.

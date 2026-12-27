@@ -1,5 +1,6 @@
 #include "microphone.h"
 #include "button.h"
+#include "display.h"
 
 #include <Arduino.h>
 #include "driver/i2s.h"
@@ -60,6 +61,7 @@ int16_t* recordAudioWhilePressed(size_t &bytes, bool &limitReached)
             pdMS_TO_TICKS(50)
         );
         bytes += read_bytes;
+        updateEyeAnimation();
     }
     limitReached = bytes == max_bytes;
 
