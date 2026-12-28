@@ -5,5 +5,11 @@
 #include <cstdint>
 
 void microphoneInit();
-int16_t* recordAudio(size_t &bytes);
-int16_t* recordAudioWhilePressed(size_t &bytes, bool &limitReached);
+bool microphoneReady();
+bool wakeWordDetectionReady();
+bool consumeWakeWordDetection();
+void pauseWakeWordDetection();
+void resumeWakeWordDetection();
+bool beginAudioCapture(bool handsFree, bool continueCapture = false);
+bool audioCaptureComplete();
+int16_t* takeAudioCapture(size_t& bytes, bool& limitReached);

@@ -1,13 +1,15 @@
 #include "speaker.h"
 
 #include <Arduino.h>
-#include "driver/i2s.h"
+#include <driver/i2s_std.h>
 
 #include "../../include/pins.h"
 
 namespace {
 constexpr uint32_t SPEAKER_STARTUP_MS = 10;
 constexpr uint32_t SPEAKER_DRAIN_MARGIN_MS = 10;
+constexpr uint32_t SAMPLE_RATE_HZ = 16000;
+i2s_chan_handle_t txChannel = nullptr;
 }
 
 bool speakerInit()
@@ -15,34 +17,51 @@ bool speakerInit()
     pinMode(I2S_SD_SPK, OUTPUT);
     digitalWrite(I2S_SD_SPK, LOW);
 
-    i2s_config_t config = {
-        .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
-        .sample_rate = 16000,
-        .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
-        .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
-        .communication_format = I2S_COMM_FORMAT_STAND_I2S,
-        .dma_buf_count = 8,
-        .dma_buf_len = 1024,
-        .tx_desc_auto_clear = true
-    };
+    i2s_chan_config_t channelConfig =
+        I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
+    channelConfig.dma_desc_num = 8;
+    channelConfig.dma_frame_num = 1024;
 
-    i2s_pin_config_t pins = {
-        .bck_io_num = I2S_BCLK_SPK,
-        .ws_io_num = I2S_LRC_SPK,
-        .data_out_num = I2S_DOUT_SPK,
-        .data_in_num = I2S_PIN_NO_CHANGE
-    };
-
-    esp_err_t result = i2s_driver_install(I2S_NUM_1, &config, 0, NULL);
+    esp_err_t result = i2s_new_channel(
+        &channelConfig,
+        &txChannel,
+        nullptr
+    );
     if (result != ESP_OK) {
-        Serial.printf("Speaker I2S driver install failed: %s\n", esp_err_to_name(result));
+        Serial.printf("Speaker I2S channel creation failed: %s\n", esp_err_to_name(result));
         return false;
     }
 
-    result = i2s_set_pin(I2S_NUM_1, &pins);
+    i2s_std_config_t standardConfig = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE_HZ),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(
+            I2S_DATA_BIT_WIDTH_16BIT,
+            I2S_SLOT_MODE_MONO
+        ),
+        .gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = static_cast<gpio_num_t>(I2S_BCLK_SPK),
+            .ws = static_cast<gpio_num_t>(I2S_LRC_SPK),
+            .dout = static_cast<gpio_num_t>(I2S_DOUT_SPK),
+            .din = I2S_GPIO_UNUSED,
+            .invert_flags = {},
+        },
+    };
+    standardConfig.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
+
+    result = i2s_channel_init_std_mode(txChannel, &standardConfig);
     if (result != ESP_OK) {
         Serial.printf("Speaker I2S pin setup failed: %s\n", esp_err_to_name(result));
-        i2s_driver_uninstall(I2S_NUM_1);
+        i2s_del_channel(txChannel);
+        txChannel = nullptr;
+        return false;
+    }
+
+    result = i2s_channel_enable(txChannel);
+    if (result != ESP_OK) {
+        Serial.printf("Speaker I2S enable failed: %s\n", esp_err_to_name(result));
+        i2s_del_channel(txChannel);
+        txChannel = nullptr;
         return false;
     }
 
@@ -68,16 +87,8 @@ delay(SPEAKER_STARTUP_MS);
 
 
 
-size_t written;
-
-
-i2s_write(
-I2S_NUM_1,
-buffer,
-bytes,
-&written,
-portMAX_DELAY
-);
+size_t written = 0;
+i2s_channel_write(txChannel, buffer, bytes, &written, portMAX_DELAY);
 
 
 
@@ -86,6 +97,28 @@ I2S_SD_SPK,
 LOW
 );
 
+}
+
+bool writeSpeakerAudio(
+const int16_t* buffer,
+size_t bytes,
+size_t& written
+)
+{
+    if (txChannel == nullptr || buffer == nullptr || bytes == 0) {
+        written = 0;
+        return false;
+    }
+
+    written = 0;
+    const esp_err_t result = i2s_channel_write(
+        txChannel,
+        buffer,
+        bytes,
+        &written,
+        portMAX_DELAY
+    );
+    return result == ESP_OK && written > 0;
 }
 
 void playTone(
@@ -118,7 +151,13 @@ uint32_t durationMs
         }
 
         size_t written = 0;
-        i2s_write(I2S_NUM_1, buffer, count * sizeof(int16_t), &written, portMAX_DELAY);
+        i2s_channel_write(
+            txChannel,
+            buffer,
+            count * sizeof(int16_t),
+            &written,
+            portMAX_DELAY
+        );
         sent += count;
     }
 

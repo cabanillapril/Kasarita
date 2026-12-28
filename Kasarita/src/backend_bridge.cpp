@@ -2,7 +2,6 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
-#include "driver/i2s.h"
 #include "hardware/speaker.h"
 #include "../include/pins.h"
 #include "kasarita_device_config.h"
@@ -179,6 +178,9 @@ bool sendAudioToBackend(const int16_t* audio, size_t bytes, String& response, bo
     }
 
     uint8_t* payload = reinterpret_cast<uint8_t*>(const_cast<int16_t*>(audio));
+    Serial.printf("Uploading %u audio bytes to %s\n",
+                  static_cast<unsigned int>(bytes),
+                  BACKEND_AUDIO_URL);
     int httpCode = http.POST(payload, bytes);
     Serial.print("Audio HTTP code: ");
     Serial.println(httpCode);
@@ -208,11 +210,14 @@ bool sendAudioToBackend(const int16_t* audio, size_t bytes, String& response, bo
     if (responseDoc["answer"].is<String>() && !responseDoc["answer"].as<String>().isEmpty()) {
         response = responseDoc["answer"].as<String>();
         hasAnswer = true;
-    } else if (responseDoc["transcript"].is<String>()) {
+    } else if (responseDoc["transcript"].is<String>() &&
+               !responseDoc["transcript"].as<String>().isEmpty()) {
         response = responseDoc["transcript"].as<String>();
-    } else {
+    } else if (responseDoc["message"].is<String>()) {
         response = responseDoc["message"].as<String>();
-        }
+    } else {
+        response = "No speech was detected.";
+    }
 
     String status = responseDoc["status"].as<String>();
     return status == "accepted" || status == "transcribed" ||
@@ -300,14 +305,12 @@ bool speakTextWithBackend(
         size_t bytesWritten = 0;
         while (bytesWritten < bytesRead) {
             size_t written = 0;
-            const esp_err_t writeResult = i2s_write(
-                I2S_NUM_1,
-                buffer + bytesWritten,
+            const bool writeResult = writeSpeakerAudio(
+                reinterpret_cast<const int16_t*>(buffer + bytesWritten),
                 bytesRead - bytesWritten,
-                &written,
-                portMAX_DELAY
+                written
             );
-            if (writeResult != ESP_OK || written == 0) {
+            if (!writeResult) {
                 playbackOk = false;
                 break;
             }

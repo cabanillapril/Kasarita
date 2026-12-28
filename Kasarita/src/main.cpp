@@ -18,6 +18,12 @@ void setup()
     displayInit();
     buttonInit();
     microphoneInit();
+    if (!microphoneReady()) {
+        setEyeAnimation(EyeAnimation::ERROR);
+        displayNotification("Microphone unavailable", 1800);
+    } else if (!wakeWordDetectionReady()) {
+        displayNotification("Use button to record", 1800);
+    }
     rfidInit();
     if (speakerInit()) {
         Serial.println("Playing speaker self-test tone.");

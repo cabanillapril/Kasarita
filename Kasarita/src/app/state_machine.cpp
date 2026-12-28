@@ -19,6 +19,7 @@ State current = IDLE;
 uint32_t stateEnteredAt = 0;
 int16_t* recordedAudio = nullptr;
 size_t recordedAudioBytes = 0;
+bool handsFreeCapture = false;
 
 constexpr uint32_t LISTENING_STATE_MS = 600;
 constexpr uint32_t SPEAKING_STATE_MS = 350;
@@ -74,6 +75,20 @@ void releaseRecordedAudio()
     recordedAudioBytes = 0;
 }
 
+const char* stateName(State state)
+{
+    switch (state) {
+        case IDLE: return "IDLE";
+        case WAKE_DETECTED: return "WAKE_DETECTED";
+        case LISTENING: return "LISTENING";
+        case RECORDING: return "RECORDING";
+        case SENDING: return "SENDING";
+        case SPEAKING: return "SPEAKING";
+        case ERROR: return "ERROR";
+    }
+    return "UNKNOWN";
+}
+
 void notifyVoicePlaybackStarted()
 {
     const VoiceTaskEvent event = VoiceTaskEvent::PLAYBACK_STARTED;
@@ -84,6 +99,10 @@ void voiceTaskWorker(void*)
 {
     VoiceTaskResult result;
     result.kind = activeVoiceTask;
+    Serial.printf("Voice task started: %s\n",
+                  activeVoiceTask == VoiceTaskKind::BUFFER_WARNING
+                      ? "buffer warning"
+                      : "send audio");
 
     if (activeVoiceTask == VoiceTaskKind::BUFFER_WARNING) {
         result.speechAttempted = true;
@@ -107,6 +126,7 @@ void voiceTaskWorker(void*)
 
         if (result.uploadSucceeded && result.hasAnswer) {
             result.speechAttempted = true;
+            Serial.println("Audio answered; requesting spoken response.");
             result.speechSucceeded = speakTextWithBackend(
                 result.response,
                 result.error,
@@ -115,6 +135,10 @@ void voiceTaskWorker(void*)
         }
     }
 
+    Serial.printf("Voice task complete: upload=%s answer=%s speech=%s\n",
+                  result.uploadSucceeded ? "yes" : "no",
+                  result.hasAnswer ? "yes" : "no",
+                  result.speechSucceeded ? "yes" : "no");
     voiceTaskResult = result;
     const VoiceTaskEvent event = VoiceTaskEvent::COMPLETED;
     xQueueSend(voiceTaskEvents, &event, portMAX_DELAY);
@@ -152,8 +176,19 @@ bool startVoiceTask(VoiceTaskKind kind)
 
 void enterState(State state)
 {
+    const State previous = current;
     current = state;
     stateEnteredAt = millis();
+    if (previous != state) {
+        Serial.printf("State: %s -> %s\n", stateName(previous), stateName(state));
+    }
+
+    if (state == IDLE) {
+        handsFreeCapture = false;
+        resumeWakeWordDetection();
+    } else {
+        pauseWakeWordDetection();
+    }
 
     switch (state) {
         case IDLE:
@@ -170,6 +205,7 @@ void enterState(State state)
             break;
         case SENDING:
             setEyeAnimation(EyeAnimation::SENDING);
+            displayNotification("Sending...", 1200);
             break;
         case SPEAKING:
             setEyeAnimation(EyeAnimation::SPEAKING);
@@ -222,9 +258,15 @@ void handleVoiceTaskEvents()
                 delay(80);
                 playTone(1320, 120);
             } else if (!voiceTaskResult.hasAnswer) {
-                playTone(880, 120);
+                displayNotification(
+                    voiceTaskResult.response.isEmpty()
+                        ? "No speech heard"
+                        : voiceTaskResult.response,
+                    1800
+                );
+                playTone(220, 180);
                 delay(80);
-                playTone(1320, 120);
+                playTone(180, 180);
                 enterState(IDLE);
             } else {
                 stateEnteredAt = millis();
@@ -306,8 +348,25 @@ void stateMachineUpdate()
                 }
                 break;
             }
-            if (buttonIsDown())
-            {
+            if (microphoneReady() && consumeWakeWordDetection()) {
+                Serial.println("Wake word detected; starting hands-free capture.");
+                if (!beginAudioCapture(true)) {
+                    enterState(ERROR);
+                    displayNotification("Recording unavailable", 1000);
+                    Serial.println("Could not start hands-free audio capture.");
+                    break;
+                }
+                handsFreeCapture = true;
+                enterState(WAKE_DETECTED);
+                displayNotification("Listening...", 1400);
+            } else if (buttonIsDown()) {
+                if (!microphoneReady()) {
+                    enterState(ERROR);
+                    displayNotification("Microphone unavailable", 1000);
+                    break;
+                }
+                consumeWakeWordDetection();
+                handsFreeCapture = false;
                 enterState(WAKE_DETECTED);
             }
             break;
@@ -321,55 +380,69 @@ void stateMachineUpdate()
 
         case LISTENING:
             if (millis() - stateEnteredAt >= LISTENING_STATE_MS) {
+                if (!handsFreeCapture && !beginAudioCapture(false)) {
+                    enterState(ERROR);
+                    displayNotification("Recording unavailable", 1000);
+                    Serial.println("Could not start push-to-talk audio capture.");
+                    break;
+                }
                 enterState(RECORDING);
             }
             break;
 
         case RECORDING:
         {
-            int16_t* audio = nullptr;
-            size_t audioBytes = 0;
-            bool captureFailed = false;
-            bool bufferFull = false;
+            if (!audioCaptureComplete()) {
+                break;
+            }
 
-            while (true) {
-                size_t segmentBytes = 0;
-                bool limitReached = false;
-                int16_t* segment = recordAudioWhilePressed(segmentBytes, limitReached);
-                if (segment == nullptr || segmentBytes == 0) {
-                    if (audioBytes == 0) {
-                        captureFailed = true;
-                    }
-                    break;
-                }
-
-                if (!appendAudio(audio, audioBytes, segment, segmentBytes)) {
+            size_t segmentBytes = 0;
+            bool limitReached = false;
+            int16_t* segment = takeAudioCapture(segmentBytes, limitReached);
+            if (segment == nullptr || segmentBytes == 0) {
+                if (segment != nullptr) {
                     heap_caps_free(segment);
-                    Serial.println("Could not extend the recording buffer; sending captured audio.");
-                    bufferFull = true;
-                    break;
                 }
-                heap_caps_free(segment);
+                releaseRecordedAudio();
+                Serial.println("Audio capture failed or ended without audio.");
+                enterState(ERROR);
+                displayNotification("Recording failed", 1000);
+                break;
+            }
+            Serial.printf("Audio capture complete: %u bytes%s\n",
+                          static_cast<unsigned int>(segmentBytes),
+                          limitReached ? " (10-second limit)" : "");
+            if (limitReached && handsFreeCapture) {
+                Serial.println("Hands-free capture reached 10 seconds; sending captured audio.");
+            }
 
-                if (!limitReached) {
-                    break;
-                }
+            bool bufferFull = false;
+            if (!appendAudio(recordedAudio, recordedAudioBytes, segment, segmentBytes)) {
+                Serial.println("Could not extend the recording buffer; sending captured audio.");
+                bufferFull = true;
+            }
+            heap_caps_free(segment);
+
+            if (!bufferFull &&
+                limitReached &&
+                !handsFreeCapture &&
+                buttonIsDown()) {
                 displayNotification("10s limit reached", 900);
                 delay(300);
-                if (!buttonIsDown()) {
+                if (buttonIsDown() && !beginAudioCapture(false)) {
+                    Serial.println("Could not start another push-to-talk capture segment.");
+                    bufferFull = true;
+                } else if (buttonIsDown()) {
                     break;
                 }
             }
 
-            if (captureFailed || audio == nullptr || audioBytes == 0) {
+            if (recordedAudio == nullptr || recordedAudioBytes == 0) {
                 Serial.println("Audio capture failed");
                 enterState(ERROR);
                 displayNotification("Recording failed", 1000);
                 break;
             }
-
-            recordedAudio = audio;
-            recordedAudioBytes = audioBytes;
 
             if (bufferFull) {
                 displayNotification("Audio buffer full", 900);
@@ -406,6 +479,7 @@ void stateMachineUpdate()
                     }
                     break;
                 }
+                Serial.println("Voice task launched.");
                 pendingVoiceTask = VoiceTaskKind::NONE;
             }
             break;
