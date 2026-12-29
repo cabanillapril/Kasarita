@@ -31,6 +31,12 @@ kasarita_device_config.h
 # Generated dependencies and local development environments.
 /managed_components/
 /backend/.venv/
+/backend/data/
+/backend/models/
 /frontend/node_modules/
+/frontend/dist/
 __pycache__/
 .pytest_cache/
+
+#docker
+/deployment/.env/
