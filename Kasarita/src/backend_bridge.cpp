@@ -2,9 +2,11 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <esp_heap_caps.h>
 #include "hardware/speaker.h"
 #include "../include/pins.h"
 #include "kasarita_device_config.h"
+#include <memory>
 
 constexpr char WIFI_SSID[] = "esp32";
 constexpr char WIFI_PASSWORD[] = "12345678";
@@ -14,6 +16,7 @@ constexpr char BACKEND_TTS_URL[] = "http://192.168.137.1:8000/tts";
 constexpr char BACKEND_CHIP_URL[] = "http://192.168.137.1:8000/auth/chip/verify";
 constexpr char DEVICE_TOKEN[] = KASARITA_DEVICE_TOKEN;
 constexpr uint32_t BACKEND_CHAT_TIMEOUT_MS = 60000;
+constexpr uint16_t BACKEND_AUDIO_TIMEOUT_MS = 60000;
 constexpr uint32_t SPEAKER_DMA_DRAIN_MS = (8UL * 1024UL * 1000UL) / 16000UL + 100UL;
 String chipAuthToken;
 
@@ -169,7 +172,7 @@ bool sendAudioToBackend(const int16_t* audio, size_t bytes, String& response, bo
 
     HTTPClient http;
     http.begin(BACKEND_AUDIO_URL);
-    http.setTimeout(60000);
+    http.setTimeout(BACKEND_AUDIO_TIMEOUT_MS);
     http.addHeader("Content-Type", "audio/pcm");
     http.addHeader("X-Device-Id", "esp32-s3");
     addDeviceTokenHeader(http);
@@ -178,10 +181,14 @@ bool sendAudioToBackend(const int16_t* audio, size_t bytes, String& response, bo
     }
 
     uint8_t* payload = reinterpret_cast<uint8_t*>(const_cast<int16_t*>(audio));
-    Serial.printf("Uploading %u audio bytes to %s\n",
+    const uint32_t requestStartedAt = millis();
+    Serial.printf("Audio/STT request started: uploading %u bytes to %s\n",
                   static_cast<unsigned int>(bytes),
                   BACKEND_AUDIO_URL);
     int httpCode = http.POST(payload, bytes);
+    Serial.printf("Audio/STT response after %lu ms: HTTP %d\n",
+                  static_cast<unsigned long>(millis() - requestStartedAt),
+                  httpCode);
     Serial.print("Audio HTTP code: ");
     Serial.println(httpCode);
     if (httpCode <= 0) {
@@ -241,6 +248,7 @@ bool speakTextWithBackend(
     http.begin(BACKEND_TTS_URL);
     http.setTimeout(60000);
     http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-Device-Id", "esp32-s3");
     addDeviceTokenHeader(http);
     if (!chipAuthToken.isEmpty()) {
         http.addHeader("Authorization", String("Bearer ") + chipAuthToken);
@@ -251,7 +259,12 @@ bool speakTextWithBackend(
     String payload;
     serializeJson(requestDoc, payload);
 
+    const uint32_t requestStartedAt = millis();
+    Serial.println("TTS request started.");
     const int httpCode = http.POST(payload);
+    Serial.printf("TTS response received after %lu ms: HTTP %d\n",
+                  static_cast<unsigned long>(millis() - requestStartedAt),
+                  httpCode);
     if (httpCode != HTTP_CODE_OK) {
         Serial.printf("TTS HTTP request failed: %d\n", httpCode);
         error = httpCode > 0 ? http.getString() : "TTS request failed";
@@ -273,41 +286,68 @@ bool speakTextWithBackend(
 
     WiFiClient* stream = http.getStreamPtr();
     stream->setTimeout(10000);
-    uint8_t buffer[1024];
-    int remaining = contentLength;
+    const size_t audioLength = static_cast<size_t>(contentLength);
+    struct PcmBufferDeleter {
+        void operator()(uint8_t* buffer) const
+        {
+            heap_caps_free(buffer);
+        }
+    };
+    std::unique_ptr<uint8_t, PcmBufferDeleter> pcmBuffer(
+        static_cast<uint8_t*>(heap_caps_malloc(
+            audioLength,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+        ))
+    );
+    if (!pcmBuffer) {
+        error = "Could not allocate TTS buffer in PSRAM";
+        http.end();
+        return false;
+    }
+
+    size_t bytesReceived = 0;
+    while (bytesReceived < audioLength) {
+        if (stream->available() <= 0 && !http.connected()) {
+            break;
+        }
+        const size_t count = stream->readBytes(
+            pcmBuffer.get() + bytesReceived,
+            audioLength - bytesReceived
+        );
+        if (count == 0) {
+            break;
+        }
+        bytesReceived += count;
+    }
+    if (bytesReceived != audioLength) {
+        Serial.printf(
+            "TTS download interrupted after %u of %u bytes.\n",
+            static_cast<unsigned int>(bytesReceived),
+            static_cast<unsigned int>(audioLength)
+        );
+        error = "TTS audio download was interrupted";
+        http.end();
+        return false;
+    }
+
     bool playbackOk = true;
     bool playbackStarted = false;
     digitalWrite(I2S_SD_SPK, HIGH);
     delay(10);
-    while (remaining > 0) {
-        const size_t chunkSize = min(sizeof(buffer), static_cast<size_t>(remaining)) & ~static_cast<size_t>(1);
-        size_t bytesRead = 0;
-        while (bytesRead < chunkSize) {
-            if (stream->available() <= 0 && !http.connected()) {
-                playbackOk = false;
-                break;
-            }
-            const size_t count = stream->readBytes(buffer + bytesRead, chunkSize - bytesRead);
-            if (count == 0) {
-                playbackOk = false;
-                break;
-            }
-            bytesRead += count;
-        }
-        if (!playbackOk) {
-            break;
-        }
-        if (bytesRead % sizeof(int16_t) != 0) {
-            playbackOk = false;
-            break;
-        }
-
+    const uint32_t playbackStartedAt = millis();
+    size_t bytesPlayed = 0;
+    while (bytesPlayed < audioLength) {
+        const size_t chunkSize =
+            min(static_cast<size_t>(4096), audioLength - bytesPlayed) &
+            ~static_cast<size_t>(1);
         size_t bytesWritten = 0;
-        while (bytesWritten < bytesRead) {
+        while (bytesWritten < chunkSize) {
             size_t written = 0;
             const bool writeResult = writeSpeakerAudio(
-                reinterpret_cast<const int16_t*>(buffer + bytesWritten),
-                bytesRead - bytesWritten,
+                reinterpret_cast<const int16_t*>(
+                    pcmBuffer.get() + bytesPlayed + bytesWritten
+                ),
+                chunkSize - bytesWritten,
                 written
             );
             if (!writeResult) {
@@ -325,17 +365,23 @@ bool speakTextWithBackend(
         if (!playbackOk) {
             break;
         }
-        remaining -= bytesRead;
+        bytesPlayed += chunkSize;
     }
-    if (playbackOk && remaining == 0) {
+    if (playbackOk && bytesPlayed == audioLength) {
         delay(SPEAKER_DMA_DRAIN_MS);
     }
     digitalWrite(I2S_SD_SPK, LOW);
     http.end();
 
-    if (!playbackOk || remaining != 0) {
+    if (!playbackOk || bytesPlayed != audioLength) {
         error = "TTS audio playback was interrupted";
+        Serial.printf(
+            "TTS playback failed with %u bytes remaining.\n",
+            static_cast<unsigned int>(audioLength - bytesPlayed)
+        );
         return false;
     }
+    Serial.printf("TTS playback completed in %lu ms.\n",
+                  static_cast<unsigned long>(millis() - playbackStartedAt));
     return true;
 }

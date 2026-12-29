@@ -36,6 +36,7 @@ void setup()
     if (initNetwork()) {
         String response;
         if (sendCommandToBackend("boot", response)) {
+            setEyeAnimation(EyeAnimation::SUCCESS);
             Serial.print("Backend reply: ");
             Serial.println(response);
         } else {

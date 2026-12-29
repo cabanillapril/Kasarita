@@ -35,7 +35,17 @@ Run the updated `supabase_schema.sql` to add the task `subject` column and remin
 
 The web Settings page saves the ESP32 speaker volume and assistant voice per user. The backend applies the saved TTS voice and volume to each ESP32 request. Run the updated `supabase_schema.sql` to add these fields when using Supabase.
 
-Local Faster-Whisper remains the default for speech recognition and keeps recordings on the backend. The Assistant Voice dropdown offers local Piper voices and optional Azure neural voices. To enable Azure voices, create an Azure Speech resource on the Free (F0) tier and configure its `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION` in `backend/.env`. Azure F0 includes 0.5 million neural text-to-speech characters per month. Azure receives assistant reply text when an online voice is selected. Do not put the Azure key in frontend code or commit `.env`. See [Azure Speech pricing](https://azure.microsoft.com/en-us/pricing/details/speech/) for current quotas.
+Local Faster-Whisper remains the default for speech recognition and keeps recordings on the backend. It uses the `small.en` model on CPU with int8 computation by default, which may improve English transcription accuracy over `base.en` at the cost of more CPU use and latency. The model is downloaded and cached on first use. Set `WHISPER_MODEL=base.en` in `backend/.env` to use the smaller, faster model instead. The Assistant Voice dropdown offers local Piper voices and optional Azure neural voices. Speaking Speed applies to both Piper and Azure; faster Piper speech is shorter but may sound less natural. To enable Azure voices, create an Azure Speech resource on the Free (F0) tier and configure its `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION` in `backend/.env`. Azure F0 includes 0.5 million neural text-to-speech characters per month. Azure receives assistant reply text when an online voice is selected. Do not put the Azure key in frontend code or commit `.env`. See [Azure Speech pricing](https://azure.microsoft.com/en-us/pricing/details/speech/) for current quotas.
+
+Backend logs report ESP32 audio upload, STT, and TTS start/completion, elapsed time, and byte counts where relevant. Spoken text and audio contents are not logged.
+
+On Windows, preload the model from the `backend` directory before testing voice requests so its first download does not make the ESP32 wait for a response:
+
+```powershell
+.\.venv\Scripts\python.exe -c "from faster_whisper import WhisperModel; WhisperModel('small.en', device='cpu', compute_type='int8'); print('small.en ready')"
+```
+
+The first run downloads and caches the model; subsequent backend runs load it from the local cache.
 
 For Supabase-backed per-user volume, the ESP32 must authenticate as the same account. PlatformIO reads `KASARITA_DEVICE_TOKEN` from the build environment or `backend/.env` and includes it in firmware requests so the backend can associate the device with the RFID user. Build and upload the firmware once after configuring this token; later volume changes in Settings apply without another upload. The token is embedded in the firmware binary, so keep that binary private. Tap an enrolled RFID card before asking the ESP32 to speak; otherwise the backend rejects the TTS request instead of silently using the default local volume.
 

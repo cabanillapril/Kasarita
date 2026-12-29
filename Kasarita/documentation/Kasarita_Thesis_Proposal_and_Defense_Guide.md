@@ -302,7 +302,7 @@ No. It uploads raw PCM bytes with `Content-Type: audio/pcm`. The backend constru
 It is the format explicitly configured in the firmware and expected by the current backend path. It reduces bandwidth compared with higher-rate/stereo audio and matches the implementation's preprocessing assumption. It should not be presented as the only possible optimal format.
 
 **35. Where does speech recognition run?**  
-In the Python backend using `faster-whisper`, default `base.en` model on CPU with int8 computation and VAD filtering. It does not run on the ESP32.
+In the Python backend using `faster-whisper`, default `small.en` model on CPU with int8 computation and VAD filtering. It does not run on the ESP32. The model can be overridden with the `WHISPER_MODEL` environment variable.
 
 **36. What happens when Whisper is unavailable?**  
 The code can return an accepted-but-not-transcribed response if the module import is unavailable. The device does not then have a normal answer to speak; it may display the response and play the non-answer signal. The deployment should verify model availability before a demo.

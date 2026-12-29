@@ -81,7 +81,7 @@ Important functions:
 
 - `speakerInit()` — configures I2S output for the MAX98357A amplifier.
 - `playAudio()` — outputs PCM audio.
-- `playTone()` — generates square-wave tones for startup, success, and error notifications.
+- `playTone()` — generates softly enveloped sine-wave tones; card acceptance uses a rising two-note cue and errors use a descending three-note cue.
 
 ### OLED display
 

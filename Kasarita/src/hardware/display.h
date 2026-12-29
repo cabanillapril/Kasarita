@@ -10,7 +10,8 @@ enum class EyeAnimation : uint8_t
     RECORDING,
     SENDING,
     SPEAKING,
-    ERROR
+    ERROR,
+    SUCCESS
 };
 
 void displayInit();

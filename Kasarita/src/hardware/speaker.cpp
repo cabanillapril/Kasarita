@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <driver/i2s_std.h>
+#include <math.h>
 
 #include "../../include/pins.h"
 
@@ -9,6 +10,9 @@ namespace {
 constexpr uint32_t SPEAKER_STARTUP_MS = 10;
 constexpr uint32_t SPEAKER_DRAIN_MARGIN_MS = 10;
 constexpr uint32_t SAMPLE_RATE_HZ = 16000;
+constexpr float TONE_TWO_PI = 6.28318530718f;
+constexpr int16_t TONE_PEAK_AMPLITUDE = 7000;
+constexpr uint32_t TONE_FADE_MS = 5;
 i2s_chan_handle_t txChannel = nullptr;
 }
 
@@ -126,15 +130,19 @@ uint32_t frequency,
 uint32_t durationMs
 )
 {
-    if (frequency == 0 || durationMs == 0) {
+    if (txChannel == nullptr || frequency == 0 || durationMs == 0) {
         return;
     }
 
-    const uint32_t sampleRate = 16000;
     const size_t chunkSize = 256;
     int16_t buffer[chunkSize];
-    uint32_t totalSamples = (sampleRate * durationMs) / 1000;
-    uint32_t phase = 0;
+    const uint32_t totalSamples = (SAMPLE_RATE_HZ * durationMs) / 1000;
+    const uint32_t fadeSamples = min(
+        (SAMPLE_RATE_HZ * TONE_FADE_MS) / 1000,
+        totalSamples / 2
+    );
+    const float phaseStep = TONE_TWO_PI * frequency / SAMPLE_RATE_HZ;
+    float phase = 0.0f;
 
     digitalWrite(I2S_SD_SPK, HIGH);
 
@@ -145,22 +153,69 @@ uint32_t durationMs
         }
 
         for (size_t i = 0; i < count; ++i) {
-            phase += (frequency << 16) / sampleRate;
-            bool high = (phase & 0xFFFF) > 0x7FFF;
-            buffer[i] = high ? 12000 : -12000;
+            const uint32_t sampleIndex = sent + i;
+            float envelope = 1.0f;
+            if (fadeSamples > 0) {
+                envelope = min(
+                    1.0f,
+                    min(
+                        static_cast<float>(sampleIndex) / fadeSamples,
+                        static_cast<float>(totalSamples - 1 - sampleIndex) /
+                            fadeSamples
+                    )
+                );
+            }
+            buffer[i] = static_cast<int16_t>(
+                sinf(phase) * TONE_PEAK_AMPLITUDE * envelope
+            );
+            phase += phaseStep;
+            if (phase >= TONE_TWO_PI) {
+                phase -= TONE_TWO_PI;
+            }
         }
 
-        size_t written = 0;
-        i2s_channel_write(
-            txChannel,
-            buffer,
-            count * sizeof(int16_t),
-            &written,
-            portMAX_DELAY
-        );
+        size_t bytesWritten = 0;
+        const size_t bytesToWrite = count * sizeof(int16_t);
+        while (bytesWritten < bytesToWrite) {
+            size_t written = 0;
+            const esp_err_t result = i2s_channel_write(
+                txChannel,
+                reinterpret_cast<const uint8_t*>(buffer) + bytesWritten,
+                bytesToWrite - bytesWritten,
+                &written,
+                portMAX_DELAY
+            );
+            if (result != ESP_OK) {
+                Serial.printf("Tone I2S write failed: %s\n", esp_err_to_name(result));
+                digitalWrite(I2S_SD_SPK, LOW);
+                return;
+            }
+            if (written == 0) {
+                Serial.println("Tone I2S write returned no data.");
+                digitalWrite(I2S_SD_SPK, LOW);
+                return;
+            }
+            bytesWritten += written;
+        }
         sent += count;
     }
 
     delay(durationMs + SPEAKER_DRAIN_MARGIN_MS);
     digitalWrite(I2S_SD_SPK, LOW);
+}
+
+void playCardAcceptedTone()
+{
+    playTone(1047, 75);
+    delay(35);
+    playTone(1319, 100);
+}
+
+void playErrorTone()
+{
+    playTone(784, 90);
+    delay(35);
+    playTone(659, 90);
+    delay(35);
+    playTone(523, 140);
 }

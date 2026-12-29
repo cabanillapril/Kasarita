@@ -3,3 +3,34 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# Local environment variables and secrets; keep shareable templates.
+.env
+.env.*
+!.env.example
+!.env.*.example
+.envrc
+kasarita_device_config.h
+*.pem
+*.key
+*.p12
+*.pfx
+**/credentials.json
+**/secrets.json
+**/*service-account*.json
+
+# Local application data and generated ESP-IDF configuration.
+*.db
+*.sqlite
+*.sqlite3
+/sdkconfig
+/sdkconfig.*
+!/sdkconfig.defaults
+!/sdkconfig.defaults.*
+
+# Generated dependencies and local development environments.
+/managed_components/
+/backend/.venv/
+/frontend/node_modules/
+__pycache__/
+.pytest_cache/

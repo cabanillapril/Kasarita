@@ -1,11 +1,39 @@
 import sqlite3
+import sys
 
 from fastapi.testclient import TestClient
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 from app.main import app
 
 client = TestClient(app)
+
+
+def test_transcription_model_defaults_to_small_en(monkeypatch):
+    from app import main
+
+    model_args = {}
+    whisper_module = ModuleType("faster_whisper")
+
+    def fake_whisper_model(name, **kwargs):
+        model_args["name"] = name
+        model_args["kwargs"] = kwargs
+        return object()
+
+    whisper_module.WhisperModel = fake_whisper_model
+    monkeypatch.setitem(sys.modules, "faster_whisper", whisper_module)
+    monkeypatch.delenv("WHISPER_MODEL", raising=False)
+    main.get_transcription_model.cache_clear()
+
+    try:
+        main.get_transcription_model()
+    finally:
+        main.get_transcription_model.cache_clear()
+
+    assert model_args == {
+        "name": "small.en",
+        "kwargs": {"device": "cpu", "compute_type": "int8"},
+    }
 
 
 def test_health_endpoint():
@@ -13,10 +41,11 @@ def test_health_endpoint():
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
 
-def test_tts_endpoint_returns_16khz_pcm(monkeypatch):
+def test_tts_endpoint_returns_16khz_pcm_and_logs_device_processing(monkeypatch, caplog):
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_REQUIRE_AUTH", "true")
+    caplog.set_level("INFO", logger="uvicorn.error")
     audio = b"\x01\x00\x02\x00\x03\x00\x04\x00"
     chunk = SimpleNamespace(
         audio_int16_bytes=audio,
@@ -24,7 +53,7 @@ def test_tts_endpoint_returns_16khz_pcm(monkeypatch):
         sample_width=2,
         sample_channels=1,
     )
-    voice = SimpleNamespace(synthesize=lambda text: iter([chunk]))
+    voice = SimpleNamespace(synthesize=lambda text, syn_config=None: iter([chunk]))
     monkeypatch.setattr("app.main.get_piper_voice", lambda voice_name=None: voice)
     monkeypatch.setattr(
         "app.main.get_audio_settings",
@@ -34,12 +63,19 @@ def test_tts_endpoint_returns_16khz_pcm(monkeypatch):
         },
     )
 
-    response = client.post("/tts", json={"text": "Hello Kasarita"})
+    response = client.post(
+        "/tts",
+        json={"text": "Hello Kasarita"},
+        headers={"X-Device-Id": "esp32-s3"},
+    )
 
     assert response.status_code == 200
     assert response.headers["content-type"] == "audio/pcm"
     assert response.headers["x-audio-sample-rate"] == "16000"
     assert response.content == audio
+    assert "TTS started: device=esp32-s3" in caplog.text
+    assert "TTS completed: device=esp32-s3" in caplog.text
+    assert "Hello Kasarita" not in caplog.text
 
 
 def test_audio_settings_save_and_validate_volume(tmp_path, monkeypatch):
@@ -194,7 +230,10 @@ def test_tts_applies_saved_speaker_volume(monkeypatch):
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_REQUIRE_AUTH", "false")
     audio = array("h", [10000, -10000, 32767, -32768]).tobytes()
-    monkeypatch.setattr("app.main.synthesize_speech_pcm", lambda text, voice_name: audio)
+    monkeypatch.setattr(
+        "app.main.synthesize_speech_pcm",
+        lambda text, voice_name, speech_rate: audio,
+    )
     monkeypatch.setattr(
         "app.main.get_audio_settings",
         lambda user_id: {
@@ -235,7 +274,7 @@ def test_tts_uses_saved_piper_voice(monkeypatch):
         },
     )
 
-    def fake_synthesize(text, voice_name):
+    def fake_synthesize(text, voice_name, speech_rate):
         used_voices.append(voice_name)
         return b"\x01\x00"
 
@@ -244,6 +283,34 @@ def test_tts_uses_saved_piper_voice(monkeypatch):
 
     assert response.status_code == 200
     assert used_voices == ["en_US-amy-medium.onnx"]
+
+
+def test_piper_speech_rate_controls_length_scale(monkeypatch):
+    import app.main as main
+
+    chunk = SimpleNamespace(
+        audio_int16_bytes=b"\x01\x00\x02\x00",
+        sample_rate=16000,
+        sample_width=2,
+        sample_channels=1,
+    )
+    observed_scales = []
+
+    def synthesize(text, syn_config=None):
+        observed_scales.append(
+            None if syn_config is None else syn_config.length_scale
+        )
+        return iter([chunk])
+
+    monkeypatch.setattr(
+        main,
+        "get_piper_voice",
+        lambda voice_name=None: SimpleNamespace(synthesize=synthesize),
+    )
+    for rate in ("normal", "fast", "slow"):
+        main.synthesize_speech_pcm("Hello", "voice.onnx", rate)
+
+    assert observed_scales == [None, 0.85, 1.15]
 
 
 def test_tts_uses_rfid_user_for_matching_device_token(monkeypatch):
@@ -262,7 +329,10 @@ def test_tts_uses_rfid_user_for_matching_device_token(monkeypatch):
             "tts_voice": "en_US-hfc_female-medium.onnx",
         }
 
-    monkeypatch.setattr("app.main.synthesize_speech_pcm", lambda text, voice_name: audio)
+    monkeypatch.setattr(
+        "app.main.synthesize_speech_pcm",
+        lambda text, voice_name, speech_rate: audio,
+    )
     monkeypatch.setattr("app.main.get_audio_settings", get_settings)
     response = client.post(
         "/tts",
@@ -428,8 +498,9 @@ def test_websocket_chat_creates_reminder_visible_in_rest_endpoint(tmp_path, monk
     assert reminders[0]["remind_at"] == "2030-11-10"
 
 
-def test_audio_endpoint_accepts_16_bit_pcm(monkeypatch):
+def test_audio_endpoint_accepts_16_bit_pcm_and_logs_stt(monkeypatch, caplog):
     monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: None)
+    caplog.set_level("INFO", logger="uvicorn.error")
     response = client.post(
         "/audio",
         content=b"\x00\x00\x01\x00",
@@ -445,6 +516,9 @@ def test_audio_endpoint_accepts_16_bit_pcm(monkeypatch):
         "action": None,
         "device_id": "dev-1",
     }
+    assert "Audio upload started: device=dev-1" in caplog.text
+    assert "STT started: device=dev-1 bytes=4" in caplog.text
+    assert "STT completed: device=dev-1" in caplog.text
 
 
 def test_audio_endpoint_rejects_unknown_format():

@@ -53,8 +53,9 @@ from .mcp import (
 load_dotenv()
 if not use_supabase():
     initialize_database()
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error")
 TTS_SAMPLE_RATE = 16000
+PIPER_LENGTH_SCALES = {"slow": 1.15, "fast": 0.85}
 
 SYSTEM_PROMPT = (
     "You are Kasarita, a friendly, warm, and concise AI study companion and voice assistant for students. "
@@ -543,24 +544,49 @@ async def text_to_speech(req: TTSRequest, request: Request):
         if has_authorization or has_device_user
         else "local-user"
     )
+    device_id = request.headers.get("x-device-id") or "unknown"
+    started_at = time.perf_counter()
+    logger.info("TTS started: device=%s", device_id)
     try:
         settings = get_audio_settings(user_id)
-        synthesis_args = [text, settings["tts_voice"]]
-        if settings["tts_voice"].startswith("azure:"):
-            synthesis_args.append(settings.get("tts_rate", DEFAULT_TTS_RATE))
+        synthesis_args = [
+            text,
+            settings["tts_voice"],
+            settings.get("tts_rate", DEFAULT_TTS_RATE),
+        ]
         pcm_audio = await run_in_threadpool(
             synthesize_speech_pcm,
             *synthesis_args,
         )
         pcm_audio = apply_speaker_volume(pcm_audio, settings["speaker_volume"])
     except TTSNotConfiguredError as error:
+        logger.warning(
+            "TTS unavailable: device=%s elapsed=%.2fs",
+            device_id,
+            time.perf_counter() - started_at,
+        )
         raise HTTPException(status_code=503, detail=str(error)) from error
     except ValueError as error:
+        logger.warning(
+            "TTS failed: device=%s elapsed=%.2fs",
+            device_id,
+            time.perf_counter() - started_at,
+        )
         raise HTTPException(status_code=503, detail=str(error)) from error
     except Exception as error:
-        logger.exception("Speech synthesis failed.")
+        logger.exception(
+            "TTS failed: device=%s elapsed=%.2fs",
+            device_id,
+            time.perf_counter() - started_at,
+        )
         raise HTTPException(status_code=500, detail="Speech synthesis failed; check backend logs.") from error
 
+    logger.info(
+        "TTS completed: device=%s elapsed=%.2fs pcm_bytes=%d",
+        device_id,
+        time.perf_counter() - started_at,
+        len(pcm_audio),
+    )
     return Response(
         content=pcm_audio,
         media_type="audio/pcm",
@@ -983,39 +1009,59 @@ async def generate_voice_note_reviewer_endpoint(note_id: str, request: Request):
 @app.post("/audio", response_model=AudioResponse)
 async def audio(request: Request):
     user = current_user(request)
+    device_id = request.headers.get("x-device-id") or "unknown"
     content_type = request.headers.get("content-type", "")
     if content_type.split(";", 1)[0].lower() != "audio/pcm":
         return AudioResponse(
             status="error",
             message="Expected audio/pcm audio data.",
             bytes_received=0,
-            device_id=request.headers.get("x-device-id"),
+            device_id=device_id,
         )
 
+    logger.info("Audio upload started: device=%s", device_id)
     audio_bytes = await request.body()
     if not audio_bytes or len(audio_bytes) % 2:
         return AudioResponse(
             status="error",
             message="Audio must contain non-empty 16-bit PCM samples.",
             bytes_received=len(audio_bytes),
-            device_id=request.headers.get("x-device-id"),
+            device_id=device_id,
         )
 
+    started_at = time.perf_counter()
+    logger.info("STT started: device=%s bytes=%d", device_id, len(audio_bytes))
     try:
         transcript = await run_in_threadpool(transcribe_pcm, audio_bytes)
     except Exception as error:
+        logger.exception(
+            "STT failed: device=%s elapsed=%.2fs",
+            device_id,
+            time.perf_counter() - started_at,
+        )
         return AudioResponse(
             status="error",
             message=f"Speech recognition failed: {error}",
             bytes_received=len(audio_bytes),
-            device_id=request.headers.get("x-device-id"),
+            device_id=device_id,
         )
+    stt_result = (
+        "unavailable" if transcript is None
+        else "no speech" if not transcript
+        else "transcript ready"
+    )
+    logger.info(
+        "STT completed: device=%s elapsed=%.2fs result=%s",
+        device_id,
+        time.perf_counter() - started_at,
+        stt_result,
+    )
     if transcript is None:
         return AudioResponse(
             status="accepted",
             message="Audio received; speech recognition is not configured.",
             bytes_received=len(audio_bytes),
-            device_id=request.headers.get("x-device-id"),
+            device_id=device_id,
         )
 
     if not transcript:
@@ -1024,7 +1070,7 @@ async def audio(request: Request):
             message="No speech was detected.",
             bytes_received=len(audio_bytes),
             transcript="",
-            device_id=request.headers.get("x-device-id"),
+            device_id=device_id,
         )
 
     event_id = secrets.token_urlsafe(12)
@@ -1281,10 +1327,24 @@ def synthesize_speech_pcm(
     voice_name: Optional[str] = None,
     speech_rate: str = DEFAULT_TTS_RATE,
 ) -> bytes:
+    if speech_rate not in TTS_RATES:
+        raise ValueError("Unsupported speech rate.")
     if voice_name and voice_name.startswith("azure:"):
         return synthesize_azure_speech_pcm(text, voice_name, speech_rate)
     voice = get_piper_voice(voice_name)
-    chunks = list(voice.synthesize(text))
+    if speech_rate == DEFAULT_TTS_RATE:
+        chunks = list(voice.synthesize(text))
+    else:
+        from piper.config import SynthesisConfig
+
+        chunks = list(
+            voice.synthesize(
+                text,
+                syn_config=SynthesisConfig(
+                    length_scale=PIPER_LENGTH_SCALES[speech_rate]
+                ),
+            )
+        )
     if not chunks:
         raise RuntimeError("Piper returned no audio.")
 
@@ -1344,7 +1404,7 @@ def get_transcription_model():
     from faster_whisper import WhisperModel
 
     return WhisperModel(
-        os.getenv("WHISPER_MODEL", "base.en"),
+        os.getenv("WHISPER_MODEL", "small.en"),
         device="cpu",
         compute_type="int8",
     )

@@ -1,14 +1,13 @@
 # microWakeWord
 
-The `esp32-s3-n16r8-microwakeword` PlatformIO environment enables the
-ESP-IDF + Arduino hybrid build while leaving the existing Arduino environment
-available. It pins the standalone microWakeWord ESP-IDF component to a specific
-Git revision.
+The `esp32-s3-n16r8` PlatformIO environment builds the ESP32-S3 firmware with
+Arduino and ESP-IDF components. It pins the standalone microWakeWord ESP-IDF
+component to a specific Git revision.
 
-Build the hybrid environment with:
+Build the firmware with:
 
 ```powershell
-pio run -e esp32-s3-n16r8-microwakeword
+pio run -e esp32-s3-n16r8
 ```
 
 The dependency is GPL-3.0 licensed. Review that license before distributing
@@ -24,10 +23,9 @@ streaming TFLite model must be integrated with the ESP-IDF component; the
 ESPHome manifest instructions in the upstream training notebook do not apply
 to this firmware.
 
-The firmware embeds `wake_word/hey_kasarita.tflite` in the
-`esp32-s3-n16r8-microwakeword` build and passes it to the pinned component.
-The companion JSON is an ESPHome manifest; this firmware uses the model
-settings directly in `src/hardware/microphone.cpp`.
+The firmware embeds `wake_word/hey_kasarita.tflite`. Its companion JSON is an
+ESPHome manifest; this firmware uses the model settings directly in
+`src/hardware/microphone.cpp`.
 
 ## Detection and recording behavior
 
@@ -49,5 +47,5 @@ those states. Recording silence thresholds affect when a command recording
 ends; they do not change the wake-word model's sensitivity. Silence-detection
 settings may need tuning for the actual INMP441 microphone and room.
 
-Build with `pio run -e esp32-s3-n16r8-microwakeword`; verify detection,
+Build with `pio run -e esp32-s3-n16r8`; verify detection,
 recording, and false activations on the physical board.

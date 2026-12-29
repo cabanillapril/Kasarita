@@ -91,6 +91,7 @@ const char* stateName(State state)
 
 void notifyVoicePlaybackStarted()
 {
+    Serial.println("TTS playback started.");
     const VoiceTaskEvent event = VoiceTaskEvent::PLAYBACK_STARTED;
     xQueueSend(voiceTaskEvents, &event, portMAX_DELAY);
 }
@@ -245,18 +246,14 @@ void handleVoiceTaskEvents()
                 displayNotification("Could not send audio", 1000);
                 Serial.print("Audio request failed: ");
                 Serial.println(voiceTaskResult.response);
-                playTone(220, 180);
-                delay(80);
-                playTone(180, 180);
+                playErrorTone();
             } else if (voiceTaskResult.hasAnswer &&
                        !voiceTaskResult.speechSucceeded) {
                 enterState(ERROR);
                 displayNotification("Speech failed", 1000);
                 Serial.print("TTS playback failed: ");
                 Serial.println(voiceTaskResult.error);
-                playTone(880, 120);
-                delay(80);
-                playTone(1320, 120);
+                playErrorTone();
             } else if (!voiceTaskResult.hasAnswer) {
                 displayNotification(
                     voiceTaskResult.response.isEmpty()
@@ -264,12 +261,11 @@ void handleVoiceTaskEvents()
                         : voiceTaskResult.response,
                     1800
                 );
-                playTone(220, 180);
-                delay(80);
-                playTone(180, 180);
+                playErrorTone();
                 enterState(IDLE);
             } else {
-                stateEnteredAt = millis();
+                enterState(IDLE);
+                setEyeAnimation(EyeAnimation::SUCCESS);
             }
             pendingVoiceTask = VoiceTaskKind::NONE;
         }
@@ -325,7 +321,7 @@ void stateMachineUpdate()
             if (cardStatus == RfidReadStatus::READ_FAILED) {
                 enterState(ERROR);
                 displayNotification("Card read failed", 900);
-                playTone(220, 180);
+                playErrorTone();
                 break;
             }
             if (cardStatus == RfidReadStatus::READ) {
@@ -334,8 +330,9 @@ void stateMachineUpdate()
 
                 String response;
                 if (verifyChipWithBackend(uid, response)) {
+                    setEyeAnimation(EyeAnimation::SUCCESS);
                     displayNotification("Card accepted", 1100);
-                    playTone(880, 120);
+                    playCardAcceptedTone();
                 } else {
                     enterState(ERROR);
                     displayNotification(
@@ -344,7 +341,7 @@ void stateMachineUpdate()
                             : "Card not accepted",
                         1000
                     );
-                    playTone(220, 180);
+                    playErrorTone();
                 }
                 break;
             }

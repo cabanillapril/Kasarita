@@ -16,6 +16,10 @@ uint32_t frequency,
 uint32_t durationMs
 );
 
+void playCardAcceptedTone();
+
+void playErrorTone();
+
 bool writeSpeakerAudio(
 const int16_t* buffer,
 size_t bytes,
