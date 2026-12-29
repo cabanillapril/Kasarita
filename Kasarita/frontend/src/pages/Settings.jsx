@@ -5,7 +5,6 @@ import {
   Shield, Trash2, RefreshCw, ExternalLink, CheckCircle2,
   BookOpen, Pencil, Plus, Check, X
 } from 'lucide-react'
-import { DEFAULT_SUBJECT_NAMES } from '../subjectConfig.js'
 import Modal from '../components/Modal.jsx'
 
 
@@ -83,13 +82,16 @@ export default function Settings() {
     currentUser,
     state,
     userData,
+    subjects: subjectRecords,
     authFetch,
     logout,
     showToast,
     setProfileImage,
     theme,
     setTheme,
-    updateSubjects,
+    addSubject: createSubject,
+    renameSubject: renameSubjectApi,
+    archiveSubject: archiveSubjectApi,
     enrollChip,
     notificationPreferences,
     setNotificationPreference
@@ -115,9 +117,7 @@ export default function Settings() {
   const volumeSaveChainRef = useRef(Promise.resolve())
 
   const user = currentUser || { name: 'Student', email: 'student@email.com' }
-  const subjects = Array.isArray(userData?.gamification?.subjects) && userData.gamification.subjects.length > 0
-    ? userData.gamification.subjects
-    : DEFAULT_SUBJECT_NAMES
+  const subjects = subjectRecords.filter((subject) => !subject.archived_at)
 
   useEffect(() => {
     let active = true
@@ -224,45 +224,47 @@ export default function Settings() {
     }
   }
 
-  function addSubject(event) {
+  async function addSubject(event) {
     event.preventDefault()
     const name = newSubject.trim()
     if (!name) return
-    if (subjects.some((subject) => subject.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+    if (subjects.some((subject) => subject.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
       showToast('A subject with that name already exists.')
       return
     }
-    if (updateSubjects([...subjects, name])) {
+    if (await createSubject(name)) {
       setNewSubject('')
       showToast(`Added subject: ${name}`)
     }
   }
 
-  function saveSubjectEdit(event, oldName) {
+  async function saveSubjectEdit(event, oldName) {
     event.preventDefault()
     const name = subjectDraft.trim()
     if (!name) {
       showToast('Subject name cannot be empty.')
       return
     }
-    if (subjects.some((subject) => subject !== oldName && subject.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+    if (subjects.some((subject) => subject.name !== oldName && subject.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
       showToast('A subject with that name already exists.')
       return
     }
-    if (updateSubjects(subjects.map((subject) => subject === oldName ? name : subject), { [oldName]: name })) {
+    const record = subjects.find((subject) => subject.name === oldName)
+    if (record && await renameSubjectApi(record.id, name)) {
       setEditingSubject(null)
       setSubjectDraft('')
       showToast(`Renamed ${oldName} to ${name}. Study history was kept.`)
     }
   }
 
-  function removeSubject(name) {
+  async function removeSubject(name) {
     if (subjects.length === 1) {
       showToast('Keep at least one subject in your focus list.')
       return
     }
-    if (updateSubjects(subjects.filter((subject) => subject !== name))) {
-      showToast(`${name} removed from focus choices. Study history remains in Progress.`)
+    const record = subjects.find((subject) => subject.name === name)
+    if (record) {
+      await archiveSubjectApi(record.id)
     }
   }
 
@@ -536,15 +538,15 @@ export default function Settings() {
       <Section title="Subjects" icon={<BookOpen size={18} />} tourId="settings-subjects">
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
           {subjects.map((subject) => (
-            <div key={subject} className="setting-row" style={{ gap: '0.75rem' }}>
-              {editingSubject === subject ? (
+            <div key={subject.id} className="setting-row" style={{ gap: '0.75rem' }}>
+              {editingSubject === subject.name ? (
                 <form
-                  onSubmit={(event) => saveSubjectEdit(event, subject)}
+                  onSubmit={(event) => saveSubjectEdit(event, subject.name)}
                   style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flex: 1 }}
                 >
                   <input
                     className="chat-input"
-                    aria-label={`Rename ${subject}`}
+                    aria-label={`Rename ${subject.name}`}
                     value={subjectDraft}
                     onChange={(event) => setSubjectDraft(event.target.value)}
                     autoFocus
@@ -565,15 +567,15 @@ export default function Settings() {
                 </form>
               ) : (
                 <>
-                  <div style={{ fontWeight: '600', flex: 1 }}>{subject}</div>
+                  <div style={{ fontWeight: '600', flex: 1 }}>{subject.name}</div>
                   <button
                     className="btn btn-ghost"
                     type="button"
-                    aria-label={`Edit ${subject}`}
-                    title={`Edit ${subject}`}
+                    aria-label={`Edit ${subject.name}`}
+                    title={`Edit ${subject.name}`}
                     onClick={() => {
-                      setEditingSubject(subject)
-                      setSubjectDraft(subject)
+                      setEditingSubject(subject.name)
+                      setSubjectDraft(subject.name)
                     }}
                   >
                     <Pencil size={15} />
@@ -581,10 +583,10 @@ export default function Settings() {
                   <button
                     className="btn btn-ghost"
                     type="button"
-                    aria-label={`Remove ${subject}`}
-                    title={`Remove ${subject}`}
+                    aria-label={`Archive ${subject.name}`}
+                    title={`Archive ${subject.name}`}
                     disabled={subjects.length === 1}
-                    onClick={() => removeSubject(subject)}
+                    onClick={() => removeSubject(subject.name)}
                     style={{ color: 'var(--accent-rose)' }}
                   >
                     <Trash2 size={15} />

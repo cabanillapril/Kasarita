@@ -20,10 +20,25 @@ uint32_t stateEnteredAt = 0;
 int16_t* recordedAudio = nullptr;
 size_t recordedAudioBytes = 0;
 bool handsFreeCapture = false;
+DeviceStudyTimer studyTimer;
+uint32_t studyTimerSyncedAt = 0;
+uint32_t nextStudyTimerSyncAt = 0;
+uint32_t nextStudyTimerStopAttemptAt = 0;
+int32_t lastDrawnTimerSecond = -1;
+bool timerButtonStableDown = false;
+bool timerButtonCandidateDown = false;
+bool timerLongPressHandled = false;
+bool ignoreButtonUntilRelease = false;
+uint32_t timerButtonDownAt = 0;
+uint32_t timerButtonCandidateSince = 0;
 
 constexpr uint32_t LISTENING_STATE_MS = 600;
 constexpr uint32_t SPEAKING_STATE_MS = 350;
 constexpr uint32_t ERROR_STATE_MS = 1900;
+constexpr uint32_t STUDY_TIMER_SYNC_MS = 2000;
+constexpr uint32_t STUDY_TIMER_RETRY_MS = 5000;
+constexpr uint32_t TIMER_BUTTON_DEBOUNCE_MS = 30;
+constexpr uint32_t TIMER_STOP_LONG_PRESS_MS = 1500;
 
 enum class VoiceTaskKind : uint8_t
 {
@@ -85,6 +100,7 @@ const char* stateName(State state)
         case SENDING: return "SENDING";
         case SPEAKING: return "SPEAKING";
         case ERROR: return "ERROR";
+        case STUDY_TIMER: return "STUDY_TIMER";
     }
     return "UNKNOWN";
 }
@@ -185,6 +201,9 @@ void enterState(State state)
     }
 
     if (state == IDLE) {
+        if (previous == STUDY_TIMER && buttonIsDown()) {
+            ignoreButtonUntilRelease = true;
+        }
         handsFreeCapture = false;
         resumeWakeWordDetection();
     } else {
@@ -214,6 +233,139 @@ void enterState(State state)
         case ERROR:
             setEyeAnimation(EyeAnimation::ERROR);
             break;
+        case STUDY_TIMER:
+            timerButtonStableDown = buttonIsDown();
+            timerButtonCandidateDown = timerButtonStableDown;
+            timerButtonCandidateSince = millis();
+            timerLongPressHandled = false;
+            if (timerButtonStableDown) {
+                timerButtonDownAt = millis();
+            }
+            lastDrawnTimerSecond = -1;
+            break;
+    }
+}
+
+uint32_t currentStudyTimerSeconds()
+{
+    if (studyTimer.paused) {
+        return studyTimer.remainingSeconds;
+    }
+    const uint32_t elapsed = (millis() - studyTimerSyncedAt) / 1000;
+    return elapsed >= studyTimer.remainingSeconds
+        ? 0
+        : studyTimer.remainingSeconds - elapsed;
+}
+
+void drawCurrentStudyTimer()
+{
+    const uint32_t remaining = currentStudyTimerSeconds();
+    if (static_cast<int32_t>(remaining) == lastDrawnTimerSecond) {
+        return;
+    }
+    lastDrawnTimerSecond = static_cast<int32_t>(remaining);
+    showStudyTimer(remaining, studyTimer.subject, studyTimer.paused);
+}
+
+void notifyStudyTimerFinished();
+
+bool synchronizeStudyTimer()
+{
+    String error;
+    bool hasTimer = false;
+    DeviceStudyTimer latest;
+    if (!readOpenStudyTimer(latest, hasTimer, error)) {
+        Serial.print("Study timer sync failed: ");
+        Serial.println(error);
+        nextStudyTimerSyncAt = millis() + STUDY_TIMER_RETRY_MS;
+        return false;
+    }
+    nextStudyTimerSyncAt = millis() + STUDY_TIMER_SYNC_MS;
+    if (!hasTimer) {
+        if (current == STUDY_TIMER) {
+            const bool finished = !studyTimer.paused && currentStudyTimerSeconds() == 0;
+            enterState(IDLE);
+            if (finished) {
+                notifyStudyTimerFinished();
+            }
+        }
+        return true;
+    }
+
+    studyTimer = latest;
+    studyTimerSyncedAt = millis();
+    if (current != STUDY_TIMER) {
+        enterState(STUDY_TIMER);
+    }
+    lastDrawnTimerSecond = -1;
+    drawCurrentStudyTimer();
+    return true;
+}
+
+bool controlCurrentStudyTimer(const char* action, bool completed = false)
+{
+    const uint32_t remainingBeforeControl = currentStudyTimerSeconds();
+    String error;
+    if (!controlStudyTimer(studyTimer.id, action, error)) {
+        Serial.print("Study timer control failed: ");
+        Serial.println(error);
+        displayNotification("Timer control failed", 1200);
+        lastDrawnTimerSecond = -1;
+        return false;
+    }
+
+    if (strcmp(action, "stop") == 0) {
+        ignoreButtonUntilRelease = buttonIsDown();
+        enterState(IDLE);
+        if (completed) {
+            notifyStudyTimerFinished();
+        }
+        return true;
+    }
+
+    studyTimer.remainingSeconds = remainingBeforeControl;
+    studyTimer.paused = strcmp(action, "pause") == 0;
+    studyTimerSyncedAt = millis();
+    lastDrawnTimerSecond = -1;
+    drawCurrentStudyTimer();
+    nextStudyTimerSyncAt = 0;
+    synchronizeStudyTimer();
+    return true;
+}
+
+void notifyStudyTimerFinished()
+{
+    displayNotification("Time's up!", 3000);
+    playCardAcceptedTone();
+}
+
+void handleStudyTimerButton()
+{
+    const bool rawDown = buttonIsDown();
+    const uint32_t now = millis();
+    if (rawDown != timerButtonCandidateDown) {
+        timerButtonCandidateDown = rawDown;
+        timerButtonCandidateSince = now;
+    }
+
+    if (timerButtonCandidateDown != timerButtonStableDown &&
+        now - timerButtonCandidateSince >= TIMER_BUTTON_DEBOUNCE_MS) {
+        timerButtonStableDown = timerButtonCandidateDown;
+        if (timerButtonStableDown) {
+            timerLongPressHandled = false;
+            timerButtonDownAt = now;
+        } else {
+            if (!timerLongPressHandled) {
+                controlCurrentStudyTimer(studyTimer.paused ? "resume" : "pause");
+            }
+            timerLongPressHandled = false;
+        }
+    }
+
+    if (timerButtonStableDown && !timerLongPressHandled &&
+        now - timerButtonDownAt >= TIMER_STOP_LONG_PRESS_MS) {
+        timerLongPressHandled = true;
+        controlCurrentStudyTimer("stop");
     }
 }
 
@@ -316,6 +468,13 @@ void stateMachineUpdate()
     {
         case IDLE:
         {
+            if (static_cast<int32_t>(millis() - nextStudyTimerSyncAt) >= 0) {
+                synchronizeStudyTimer();
+                if (current != IDLE) {
+                    break;
+                }
+            }
+
             String uid;
             const RfidReadStatus cardStatus = rfidReadUid(uid);
             if (cardStatus == RfidReadStatus::READ_FAILED) {
@@ -356,6 +515,10 @@ void stateMachineUpdate()
                 handsFreeCapture = true;
                 enterState(WAKE_DETECTED);
                 displayNotification("Listening...", 1400);
+            } else if (buttonIsDown() && ignoreButtonUntilRelease) {
+                break;
+            } else if (!buttonIsDown()) {
+                ignoreButtonUntilRelease = false;
             } else if (buttonIsDown()) {
                 if (!microphoneReady()) {
                     enterState(ERROR);
@@ -365,6 +528,28 @@ void stateMachineUpdate()
                 consumeWakeWordDetection();
                 handsFreeCapture = false;
                 enterState(WAKE_DETECTED);
+            }
+            break;
+        }
+
+        case STUDY_TIMER:
+        {
+            if (static_cast<int32_t>(millis() - nextStudyTimerSyncAt) >= 0) {
+                synchronizeStudyTimer();
+                if (current != STUDY_TIMER) {
+                    break;
+                }
+            }
+            handleStudyTimerButton();
+            if (current != STUDY_TIMER) {
+                break;
+            }
+            drawCurrentStudyTimer();
+            if (!studyTimer.paused &&
+                currentStudyTimerSeconds() == 0 &&
+                static_cast<int32_t>(millis() - nextStudyTimerStopAttemptAt) >= 0) {
+                nextStudyTimerStopAttemptAt = millis() + STUDY_TIMER_RETRY_MS;
+                controlCurrentStudyTimer("stop", true);
             }
             break;
         }

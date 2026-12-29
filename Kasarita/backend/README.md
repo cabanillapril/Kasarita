@@ -31,6 +31,8 @@ At startup, the ESP32 sends `{"text":"boot","device_id":"esp32-s3"}` to `/chat` 
 
 To use Supabase as the sole application data store, set `SUPABASE_URL` and `SUPABASE_KEY` in `.env`, then run `supabase_schema.sql` in the Supabase SQL editor. When both values are present, the backend does not initialize SQLite or fall back to it if Supabase is unavailable; errors are returned so outages are visible. SQLite is used only when both Supabase variables are absent.
 
+For subjects, tasks, XP, and persistent study sessions, apply the migrations in order as listed in [migrations/migration.md](migrations/migration.md). Apply the XP-source migration only after its approval. Migration 001 uses PostgreSQL 15+ syntax.
+
 Run the updated `supabase_schema.sql` to add the task `subject` column and reminder `status` column. Reminder creation remains compatible with an older reminders table that lacks `status`; completion and deletion still require the updated schema.
 
 The web Settings page saves the ESP32 speaker volume and assistant voice per user. The backend applies the saved TTS voice and volume to each ESP32 request. Run the updated `supabase_schema.sql` to add these fields when using Supabase.
@@ -66,6 +68,6 @@ To save a transcript, hold the ESP32 button and say **“Save this as a voice no
 
 ## Task and reminder dates
 
-Task and reminder commands accept spoken dates such as "today", "tomorrow", "on Thursday", or "due on November 10". Dates are resolved using the UTC calendar and stored as `YYYY-MM-DD`; a month/day without a year uses the next occurrence, and a weekday always means the next occurrence (not today).
+Task and reminder commands accept spoken dates such as "today", "tomorrow", "on Thursday", or "due on November 10". Calendar dates are resolved using Asia/Manila and stored as `YYYY-MM-DD`; a month/day without a year uses the next occurrence, and a weekday always means the next occurrence (not today).
 
 For example, say "Add task: Finish the report due on November 10" or "Remind me to call Mom on Thursday". Task dates can also be normalized through `PATCH /tasks/{task_id}` by setting `due_date`.

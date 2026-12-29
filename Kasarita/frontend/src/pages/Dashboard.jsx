@@ -42,8 +42,8 @@ export default function Dashboard() {
     currentLevelXp,
     xpToNextLevel,
     userData,
+    subjects,
     toggleTask,
-    completeQuest,
     startStudySession,
     setRoute,
     openModal
@@ -83,7 +83,8 @@ export default function Dashboard() {
   }
 
   function startDashboardFocusSession() {
-    startStudySession('Coding', 25)
+    const subject = subjects.find((item) => item.name.toLowerCase() === 'coding') || subjects[0]
+    if (subject) startStudySession(subject.id, 25)
     setRoute('study')
   }
 
@@ -206,11 +207,11 @@ export default function Dashboard() {
           )}
         </div>
 
-        {/* Daily Quests */}
+        {/* Daily and weekly quests */}
         <div className="glass-card" data-tour="dashboard-quests">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem' }}>
             <h3 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <Sparkles size={20} color="var(--accent-amber)" /> Today's Quests
+              <Sparkles size={20} color="var(--accent-amber)" /> Quests
             </h3>
             <span style={{ fontSize: '0.8rem', color: 'var(--accent-amber)', fontWeight: '700' }}>
               Bonus XP Available
@@ -229,18 +230,19 @@ export default function Dashboard() {
                   border: quest.completed ? '1px solid rgba(16, 185, 129, 0.3)' : '1px solid var(--border-card)',
                   display: 'flex',
                   alignItems: 'center',
-                  justifyContent: 'space-between',
-                  cursor: quest.completed ? 'default' : 'pointer'
+                  justifyContent: 'space-between'
                 }}
-                onClick={() => !quest.completed && completeQuest(quest.id)}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
                   <div className={`task-checkbox ${quest.completed ? 'checked' : ''}`}>
                     {quest.completed && <Check size={16} strokeWidth={3} />}
                   </div>
-                  <span style={{ fontWeight: '600', fontSize: '0.9rem' }}>
-                    {quest.title}
-                  </span>
+                  <div>
+                    <div style={{ fontWeight: '600', fontSize: '0.9rem' }}>{quest.title}</div>
+                    <div style={{ color: 'var(--text-muted)', fontSize: '0.72rem' }}>
+                      {quest.period} · {quest.progress}/{quest.target}
+                    </div>
+                  </div>
                 </div>
                 <span style={{ fontSize: '0.8rem', fontWeight: '700', color: 'var(--accent-pink)' }}>
                   +{quest.xpReward} XP

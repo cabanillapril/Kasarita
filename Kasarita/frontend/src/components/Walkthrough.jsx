@@ -28,7 +28,7 @@ export const WALKTHROUGH_PAGES = {
     { target: 'study-stats', title: 'Review your study stats', description: 'See your total study time, streak, completed Pomodoros, and finished tasks.' },
     { target: 'study-timer', title: 'Start your focus timer', description: 'Start, pause, or reset your current study session from these controls.' },
     { target: 'study-subjects', title: 'Choose a subject', description: 'Select what you want to focus on. Your study time is tracked by subject.' },
-    { target: 'study-duration', title: 'Choose a session length', description: 'Pick a quick burst, a Pomodoro, or a longer deep-work session.' },
+    { target: 'study-duration', title: 'Choose a session length', description: 'Pick a preset or enter a custom duration in minutes or hours.' },
     { target: 'study-subject-time', title: 'Compare time by subject', description: 'Review how your total study time is distributed across subjects.' }
   ],
   progress: [

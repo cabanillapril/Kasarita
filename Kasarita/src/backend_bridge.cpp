@@ -7,6 +7,7 @@
 #include "../include/pins.h"
 #include "kasarita_device_config.h"
 #include <memory>
+#include <string.h>
 
 constexpr char WIFI_SSID[] = "esp32";
 constexpr char WIFI_PASSWORD[] = "12345678";
@@ -14,9 +15,12 @@ constexpr char BACKEND_CHAT_URL[] = "http://192.168.137.1:8000/chat";
 constexpr char BACKEND_AUDIO_URL[] = "http://192.168.137.1:8000/audio";
 constexpr char BACKEND_TTS_URL[] = "http://192.168.137.1:8000/tts";
 constexpr char BACKEND_CHIP_URL[] = "http://192.168.137.1:8000/auth/chip/verify";
+constexpr char BACKEND_OPEN_TIMER_URL[] = "http://192.168.137.1:8000/study-sessions/open";
+constexpr char BACKEND_STUDY_SESSIONS_URL[] = "http://192.168.137.1:8000/study-sessions";
 constexpr char DEVICE_TOKEN[] = KASARITA_DEVICE_TOKEN;
 constexpr uint32_t BACKEND_CHAT_TIMEOUT_MS = 60000;
 constexpr uint16_t BACKEND_AUDIO_TIMEOUT_MS = 60000;
+constexpr uint16_t BACKEND_TIMER_TIMEOUT_MS = 5000;
 constexpr uint32_t SPEAKER_DMA_DRAIN_MS = (8UL * 1024UL * 1000UL) / 16000UL + 100UL;
 String chipAuthToken;
 
@@ -114,6 +118,103 @@ bool sendCommandToBackend(const String& command, String& response)
     Serial.println(errorBody);
     Serial.print("HTTP error: ");
     Serial.println(error);
+    return false;
+}
+
+bool readOpenStudyTimer(DeviceStudyTimer& timer, bool& hasTimer, String& error)
+{
+    hasTimer = false;
+    error = "";
+    if (WiFi.status() != WL_CONNECTED) {
+        error = "WiFi not connected";
+        return false;
+    }
+
+    HTTPClient http;
+    http.begin(BACKEND_OPEN_TIMER_URL);
+    http.setTimeout(BACKEND_TIMER_TIMEOUT_MS);
+    addDeviceTokenHeader(http);
+    if (!chipAuthToken.isEmpty()) {
+        http.addHeader("Authorization", String("Bearer ") + chipAuthToken);
+    }
+
+    const int status = http.GET();
+    const String body = http.getString();
+    http.end();
+    if (status != HTTP_CODE_OK) {
+        DynamicJsonDocument errorDoc(512);
+        if (!deserializeJson(errorDoc, body)) {
+            error = errorDoc["detail"] | "Could not read the open study timer.";
+        } else {
+            error = String("Timer status request failed (HTTP ") + status + ").";
+        }
+        return false;
+    }
+
+    DynamicJsonDocument responseDoc(2048);
+    const DeserializationError parseError = deserializeJson(responseDoc, body);
+    if (parseError) {
+        error = String("Invalid timer status response: ") + parseError.c_str();
+        return false;
+    }
+
+    JsonObjectConst session = responseDoc["session"].as<JsonObjectConst>();
+    if (session.isNull()) {
+        return true;
+    }
+    if (!session["id"].is<const char*>() ||
+        !session["remaining_seconds"].is<uint32_t>()) {
+        error = "Timer status response is missing required fields.";
+        return false;
+    }
+
+    timer.id = session["id"].as<String>();
+    timer.subject = session["subject_name"] | "Study";
+    timer.remainingSeconds = session["remaining_seconds"].as<uint32_t>();
+    timer.paused = session["is_paused"] | false;
+    hasTimer = true;
+    return true;
+}
+
+bool controlStudyTimer(const String& sessionId, const char* action, String& error)
+{
+    error = "";
+    if (WiFi.status() != WL_CONNECTED) {
+        error = "WiFi not connected";
+        return false;
+    }
+    if (sessionId.isEmpty() || action == nullptr ||
+        (strcmp(action, "pause") != 0 &&
+         strcmp(action, "resume") != 0 &&
+         strcmp(action, "stop") != 0)) {
+        error = "Invalid study timer action.";
+        return false;
+    }
+
+    HTTPClient http;
+    const String url = String(BACKEND_STUDY_SESSIONS_URL) + "/" +
+                       sessionId + "/" + action;
+    http.begin(url);
+    http.setTimeout(BACKEND_TIMER_TIMEOUT_MS);
+    http.addHeader("Content-Type", "application/json");
+    addDeviceTokenHeader(http);
+    if (!chipAuthToken.isEmpty()) {
+        http.addHeader("Authorization", String("Bearer ") + chipAuthToken);
+    }
+
+    const int status = http.POST("");
+    const String body = http.getString();
+    http.end();
+    if (status == HTTP_CODE_OK) {
+        return true;
+    }
+
+    DynamicJsonDocument errorDoc(512);
+    if (!deserializeJson(errorDoc, body)) {
+        error = errorDoc["detail"] | "Could not control the study timer.";
+    } else {
+        error = String("Timer control request failed (HTTP ") + status + ").";
+    }
     return false;
 }
 

@@ -76,14 +76,15 @@ export default function VoiceNotes() {
     }
   }
 
-  function createTask(note, suggestion, index) {
-    addTask({
+  async function createTask(note, suggestion, index) {
+    const saved = await addTask({
       title: suggestion.title,
       subject: suggestion.subject,
       priority: suggestion.priority,
       due: suggestion.due_date,
       status: 'To do'
     })
+    if (!saved) return
     setTaskSuggestions((current) => ({
       ...current,
       [note.id]: current[note.id].filter((_, taskIndex) => taskIndex !== index)
@@ -117,7 +118,7 @@ export default function VoiceNotes() {
         </div>
       ) : notes.length === 0 ? (
         <div className="panel empty">
-          No voice notes yet. Use the ESP32 button and say “Save this as a voice note,” then dictate your note.
+          No voice notes yet. In chat, say or type “Save this as a voice note,” then provide what to save. You can also use the ESP32 button.
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>

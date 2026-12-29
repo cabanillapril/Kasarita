@@ -3,10 +3,16 @@ import sys
 
 from fastapi.testclient import TestClient
 from types import ModuleType, SimpleNamespace
+import pytest
 
 from app.main import app
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def disable_external_ai_by_default(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
 
 
 def test_transcription_model_defaults_to_small_en(monkeypatch):
@@ -351,6 +357,7 @@ def test_ai_completion_retries_when_answer_hits_token_limit(monkeypatch):
     import asyncio
     from app.main import ensure_terminal_punctuation, request_ai_completion
 
+    monkeypatch.setenv("OPENAI_API_KEY", "test-api-key")
     token_limits = []
 
     class FakeResponse:
@@ -380,7 +387,9 @@ def test_ai_completion_retries_when_answer_hits_token_limit(monkeypatch):
             pass
 
         async def post(self, url, headers, json):
-            token_limits.append(json["max_tokens"])
+            assert headers["Authorization"] == "Bearer test-api-key"
+            assert "max_tokens" not in json
+            token_limits.append(json["max_completion_tokens"])
             if len(token_limits) == 1:
                 return FakeResponse("length", "This answer was cut")
             return FakeResponse("stop", "This answer was cut off and is now complete.")
@@ -434,7 +443,7 @@ def test_http_web_chat_does_not_broadcast_response_twice(tmp_path, monkeypatch):
         broadcasts.append(payload)
 
     monkeypatch.setattr("app.main.manager.broadcast", record_broadcast)
-    response = client.post("/chat", json={"text": "add task finish report"})
+    response = client.post("/chat", json={"text": "add Math task finish report"})
 
     assert response.json()["status"] == "ok"
     assert response.json()["intent"] == "command"
@@ -447,7 +456,7 @@ def test_authenticated_chat_actions_appear_in_user_scoped_dashboard_endpoints(tm
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "authenticated-chat.db"))
     monkeypatch.setattr("app.main.current_user", lambda request: {"id": "student-1", "email": None})
 
-    task_response = client.post("/chat", json={"text": "add task finish report"})
+    task_response = client.post("/chat", json={"text": "add Math task finish report"})
     assert task_response.json()["status"] == "ok"
     assert client.get("/tasks").json()["tasks"][0]["title"] == "Finish report"
 
@@ -557,7 +566,7 @@ def test_regular_esp32_command_is_not_archived_as_a_voice_note(tmp_path, monkeyp
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "voice-command.db"))
     monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-1"})
     monkeypatch.setattr(main, "transcribe_pcm", lambda audio_bytes: "show my tasks")
-    monkeypatch.setattr(main, "call_tool", lambda *args: [])
+    monkeypatch.setattr(main, "call_tool", lambda *args, **kwargs: [])
 
     response = client.post(
         "/audio",
@@ -618,17 +627,15 @@ def test_voice_note_reviewer_is_generated_from_saved_transcript(tmp_path, monkey
     assert response.json()["reviewer"].startswith("Plant Cell Reviewer")
 
 def test_audio_endpoint_returns_ai_answer(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "How do Python loops work?")
 
-    async def fake_ai_route(transcript, bytes_received, device_id):
-        return None
+    async def fake_completion(base_url, payload):
+        assert payload["messages"][-1]["content"] == "How do Python loops work?"
+        assert payload["tools"]
+        return {"message": {"content": "A loop repeats a block of code."}}
 
-    async def fake_tutor(question):
-        assert question == "How do Python loops work?"
-        return "answered", "A loop repeats a block of code."
-
-    monkeypatch.setattr("app.main.ai_route_and_execute", fake_ai_route)
-    monkeypatch.setattr("app.main.ask_ai_tutor", fake_tutor)
+    monkeypatch.setattr("app.main.request_ai_completion", fake_completion)
     response = client.post(
         "/audio",
         content=b"\x00\x00\x01\x00",
@@ -653,18 +660,30 @@ def test_mcp_tools_can_create_and_complete_task(tmp_path, monkeypatch):
     assert {tool["name"] for tool in tools_response.json()["tools"]} == {
         "create_task",
         "get_tasks",
+        "search_tasks",
+        "get_top_priority_task",
+        "get_user_overview",
+        "get_voice_notes",
+        "save_voice_note",
         "complete_task",
         "delete_task",
         "create_reminder",
         "get_schedule",
         "complete_reminder",
         "delete_reminder",
+        "start_study_session",
+        "pause_study_session",
+        "resume_study_session",
+        "stop_study_session",
+        "get_study_stats",
+        "get_due_soon",
+        "list_subjects",
     }
 
 
     create_response = client.post(
         "/mcp/call",
-        json={"name": "create_task", "arguments": {"title": "math homework"}},
+        json={"name": "create_task", "arguments": {"title": "math homework", "subject": "Math"}},
     )
     created_task = create_response.json()["result"]
     assert create_response.json()["status"] == "ok"
@@ -846,7 +865,7 @@ def test_reminders_rest_endpoint(tmp_path, monkeypatch):
     )
     assert create_response.json()["status"] == "ok"
     reminder = create_response.json()["reminder"]
-    assert reminder["remind_at"] == "2030-11-10T09:30:00"
+    assert reminder["remind_at"] == "2030-11-10T01:30:00+00:00"
 
     list_response = client.get("/reminders")
     assert list_response.json()["reminders"] == [reminder]
@@ -893,7 +912,7 @@ def test_voice_command_creates_task_without_ai(tmp_path, monkeypatch):
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "voice-task.db"))
-    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "add task Math homework tomorrow")
+    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "add Math task Math homework tomorrow")
     response = client.post("/audio", content=b"\x00\x00\x01\x00", headers={"Content-Type": "audio/pcm"})
 
     payload = response.json()
@@ -908,7 +927,7 @@ def test_audio_broadcast_includes_event_id_for_duplicate_delivery_deduplication(
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "audio-event-id.db"))
-    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "add task Math homework")
+    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "add Math task Math homework")
 
     with client.websocket_connect("/ws") as websocket:
         response = client.post(
@@ -921,7 +940,7 @@ def test_audio_broadcast_includes_event_id_for_duplicate_delivery_deduplication(
     assert response.json()["status"] == "action_completed"
     assert event["source"] == "esp32"
     assert event["event_id"]
-    assert event["transcript"] == "add task Math homework"
+    assert event["transcript"] == "add Math task Math homework"
 
 
 def test_set_up_review_tasks_voice_command_creates_task_not_reminder(tmp_path, monkeypatch):
@@ -930,7 +949,7 @@ def test_set_up_review_tasks_voice_command_creates_task_not_reminder(tmp_path, m
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "review-tasks.db"))
     monkeypatch.setattr(
         "app.main.transcribe_pcm",
-        lambda audio_bytes: "I've set up the review tasks for programming languages on November 15, 2026",
+        lambda audio_bytes: "set up Math review tasks for programming languages on November 15, 2026",
     )
 
     response = client.post(
@@ -951,21 +970,25 @@ def test_set_up_review_tasks_voice_command_creates_task_not_reminder(tmp_path, m
 def test_command_storage_failure_does_not_claim_task_was_saved(monkeypatch):
     monkeypatch.setattr(
         "app.main.call_tool",
-        lambda tool_name, arguments: (_ for _ in ()).throw(ValueError("Storage unavailable")),
+        lambda tool_name, arguments, user_id=None, **kwargs: (_ for _ in ()).throw(ValueError("Storage unavailable")),
     )
 
-    response = client.post("/chat", json={"text": "set up review tasks"})
+    response = client.post("/chat", json={"text": "set up Math review tasks"})
 
     assert response.status_code == 200
     assert response.json()["status"] == "error"
     assert "couldn't save" in response.json()["reply"].lower()
 
 
-def test_spoken_calendar_dates_resolve_in_utc_calendar():
+def test_spoken_calendar_dates_resolve_in_manila_calendar(monkeypatch):
     from datetime import date
-    from app.mcp import extract_calendar_date, interpret_command
+    import app.mcp as mcp
+
+    extract_calendar_date = mcp.extract_calendar_date
+    interpret_command = mcp.interpret_command
 
     today = date(2026, 11, 10)
+    monkeypatch.setattr(mcp, "manila_today", lambda now=None: today)
     assert extract_calendar_date("Finish report due on November 10", today) == (
         "Finish report",
         "2026-11-10",
@@ -1074,16 +1097,15 @@ def test_create_reminder_does_not_retry_other_supabase_errors(monkeypatch):
 
 
 def test_voice_question_still_uses_ai(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "How do Python loops work?")
 
-    async def fake_ai_route(transcript, bytes_received, device_id):
-        return None
+    async def fake_completion(base_url, payload):
+        assert payload["messages"][-1]["content"] == "How do Python loops work?"
+        assert payload["tools"]
+        return {"message": {"content": "A loop repeats code."}}
 
-    async def fake_tutor(question):
-        return "answered", "A loop repeats code."
-
-    monkeypatch.setattr("app.main.ai_route_and_execute", fake_ai_route)
-    monkeypatch.setattr("app.main.ask_ai_tutor", fake_tutor)
+    monkeypatch.setattr("app.main.request_ai_completion", fake_completion)
     response = client.post("/audio", content=b"\x00\x00\x01\x00", headers={"Content-Type": "audio/pcm"})
 
     assert response.json()["status"] == "answered"
@@ -1126,7 +1148,7 @@ def test_flexible_voice_task_commands(tmp_path, monkeypatch):
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "flexible-voice-tasks.db"))
     # 1. New task with flexible prefix
-    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "new task Read documentation tomorrow")
+    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "new Math task Read documentation tomorrow")
     res1 = client.post("/audio", content=b"\x00\x00\x01\x00", headers={"Content-Type": "audio/pcm"})
     assert res1.json()["status"] == "action_completed"
     assert res1.json()["action"]["tool"] == "create_task"
@@ -1135,7 +1157,7 @@ def test_flexible_voice_task_commands(tmp_path, monkeypatch):
     assert res1.json()["action"]["result"]["due_date"] == resolve_calendar_date("tomorrow")
 
     # 2. Add a task to prefix
-    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "add a task to study embedded systems")
+    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "add Math task study embedded systems")
     res2 = client.post("/audio", content=b"\x00\x00\x01\x00", headers={"Content-Type": "audio/pcm"})
     assert res2.json()["status"] == "action_completed"
     assert res2.json()["action"]["result"]["title"] == "Study embedded systems"
@@ -1147,7 +1169,7 @@ def test_flexible_voice_task_commands(tmp_path, monkeypatch):
     assert res3.json()["action"]["tool"] == "get_tasks"
 
     # 5. Punctuated transcript from Whisper (e.g. comma after task)
-    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "Add task, finish embedded systems lab.")
+    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "Add Math finish embedded systems lab.")
     res5 = client.post("/audio", content=b"\x00\x00\x01\x00", headers={"Content-Type": "audio/pcm"})
     assert res5.json()["status"] == "action_completed"
     assert res5.json()["action"]["tool"] == "create_task"

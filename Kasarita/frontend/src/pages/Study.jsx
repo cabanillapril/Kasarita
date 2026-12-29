@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react'
 import { useApp } from '../context/store.jsx'
 import {
-  Timer, Play, Pause, RotateCcw, CheckCircle2, Target, TrendingUp
+  Timer, Play, Pause, RotateCcw, CheckCircle2, Target, TrendingUp, Square
 } from 'lucide-react'
-import { DEFAULT_SUBJECT_NAMES, getSubjectColors } from '../subjectConfig.js'
+import { getSubjectColors } from '../subjectConfig.js'
 
 const DURATIONS = [
   { label: '10 min', minutes: 10, desc: 'Rest & Review' },
@@ -60,40 +60,67 @@ function CircleTimer({ secondsLeft, totalSeconds, subject, subjectColor, duratio
 }
 
 export default function Study() {
-  const { studyTimer, startStudySession, pauseStudySession, resumeStudySession, userData, setRoute } = useApp()
+  const {
+    studyTimer,
+    startStudySession,
+    pauseStudySession,
+    resumeStudySession,
+    stopStudySession,
+    cancelStudySession,
+    subjects: subjectRecords,
+    userData
+  } = useApp()
 
-  const savedSubjects = userData?.gamification?.subjects
-  const configuredSubjects = Array.isArray(savedSubjects) && savedSubjects.length > 0
-    ? savedSubjects
-    : DEFAULT_SUBJECT_NAMES
-  const subjectColors = getSubjectColors(configuredSubjects)
-  const subjects = configuredSubjects.map((name) => ({ name, ...subjectColors[name] }))
+  const activeSubjectRecords = subjectRecords.filter((subject) => !subject.archived_at)
+  const subjectColors = getSubjectColors(activeSubjectRecords.map((subject) => subject.name))
+  const subjects = activeSubjectRecords.map((subject) => ({
+    ...subject,
+    ...subjectColors[subject.name]
+  }))
 
-  const [selectedSubject, setSelectedSubject] = useState(configuredSubjects[0])
+  const [selectedSubjectId, setSelectedSubjectId] = useState('')
   const [selectedDuration, setSelectedDuration] = useState(25)
+  const [customDurationAmount, setCustomDurationAmount] = useState('')
+  const [customDurationUnit, setCustomDurationUnit] = useState('minutes')
+  const [isCustomDuration, setIsCustomDuration] = useState(false)
+
+  const customAmount = Number(customDurationAmount)
+  const customDurationIsValid = Number.isInteger(customAmount)
+    && customAmount >= 1
+    && customAmount <= (customDurationUnit === 'hours' ? 4 : 240)
+  const customDurationMinutes = customAmount * (customDurationUnit === 'hours' ? 60 : 1)
+  const activeDuration = isCustomDuration && customDurationIsValid
+    ? customDurationMinutes
+    : selectedDuration
+  const canStart = Boolean(selectedSubjectId)
+    && (!isCustomDuration || customDurationIsValid)
 
   useEffect(() => {
-    if (!configuredSubjects.includes(selectedSubject)) {
-      setSelectedSubject(configuredSubjects[0])
+    if (!subjects.some((subject) => subject.id === selectedSubjectId)) {
+      setSelectedSubjectId(subjects[0]?.id || '')
     }
-  }, [configuredSubjects.join('\u0000'), selectedSubject])
+  }, [subjects.map((subject) => subject.id).join('\u0000'), selectedSubjectId])
 
-  const isIdle = !studyTimer.isRunning && studyTimer.secondsLeft === studyTimer.durationMinutes * 60
-  const isFinished = !studyTimer.isRunning && studyTimer.secondsLeft === 0
+  const isIdle = !studyTimer.sessionId && !studyTimer.isFinished
+  const isFinished = studyTimer.isFinished
+  const hasSession = Boolean(studyTimer.sessionId)
 
   const subjectTime = userData?.gamification?.subjectTime || {}
   const totalMinutes = Object.values(subjectTime).reduce((a, b) => a + b, 0)
-  const activeSubject = subjects.find((subject) => subject.name === (isIdle ? selectedSubject : studyTimer.subject)) || subjects[0]
+  const activeSubject = subjects.find((subject) =>
+    subject.id === (isIdle ? selectedSubjectId : studyTimer.subjectId)
+  ) || subjects[0]
 
   function handleStart() {
-    startStudySession(selectedSubject, selectedDuration)
+    startStudySession(selectedSubjectId, activeDuration)
   }
 
-  function handleReset() {
-    pauseStudySession()
-    // Reset by re-initializing with current settings
-    startStudySession(studyTimer.subject || selectedSubject, studyTimer.durationMinutes || selectedDuration)
-    pauseStudySession()
+  async function handleStop() {
+    await stopStudySession()
+  }
+
+  async function handleCancel() {
+    await cancelStudySession()
   }
 
   return (
@@ -144,11 +171,11 @@ export default function Study() {
         {/* Timer Panel */}
         <div className="glass-card" data-tour="study-timer" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '1.5rem', padding: '2.5rem 2rem' }}>
           <CircleTimer
-            secondsLeft={isIdle ? selectedDuration * 60 : studyTimer.secondsLeft}
-            totalSeconds={(isIdle ? selectedDuration : studyTimer.durationMinutes) * 60}
-            subject={isIdle ? selectedSubject : studyTimer.subject || selectedSubject}
-            subjectColor={activeSubject.color}
-            durationMinutes={isIdle ? selectedDuration : studyTimer.durationMinutes}
+            secondsLeft={isIdle ? activeDuration * 60 : studyTimer.secondsLeft}
+            totalSeconds={(isIdle ? activeDuration : studyTimer.durationMinutes) * 60}
+            subject={isIdle ? activeSubject?.name || 'Choose a subject' : studyTimer.subject}
+            subjectColor={activeSubject?.color || 'var(--accent-emerald)'}
+            durationMinutes={isIdle ? activeDuration : studyTimer.durationMinutes}
           />
 
           {/* Controls */}
@@ -158,6 +185,7 @@ export default function Study() {
                 id="timer-restart-btn"
                 className="btn btn-emerald"
                 onClick={handleStart}
+                disabled={!canStart}
                 style={{ padding: '0.85rem 2rem', fontSize: '1rem' }}
               >
                 <RotateCcw size={18} /> Start New Session
@@ -173,32 +201,63 @@ export default function Study() {
                   <Pause size={18} /> Pause
                 </button>
                 <button
-                  id="timer-reset-btn"
+                  id="timer-stop-btn"
                   className="btn btn-ghost"
-                  onClick={handleReset}
+                  onClick={handleStop}
                   style={{ padding: '0.85rem 1rem' }}
-                  title="Reset timer"
+                  title="Stop and save session"
+                >
+                  <Square size={16} /> Stop
+                </button>
+                <button
+                  id="timer-cancel-btn"
+                  className="btn btn-ghost"
+                  onClick={handleCancel}
+                  style={{ padding: '0.85rem 1rem' }}
+                  title="Cancel without saving"
+                >
+                  <RotateCcw size={18} />
+                </button>
+              </>
+            ) : hasSession ? (
+              <>
+                <button
+                  id="timer-resume-btn"
+                  className="btn btn-emerald"
+                  onClick={resumeStudySession}
+                  style={{ padding: '0.85rem 1.75rem', fontSize: '1rem' }}
+                >
+                  <Play size={18} /> Resume
+                </button>
+                <button
+                  id="timer-stop-btn"
+                  className="btn btn-ghost"
+                  onClick={handleStop}
+                  style={{ padding: '0.85rem 1rem' }}
+                  title="Stop and save session"
+                >
+                  <Square size={16} /> Stop
+                </button>
+                <button
+                  id="timer-cancel-btn"
+                  className="btn btn-ghost"
+                  onClick={handleCancel}
+                  style={{ padding: '0.85rem 1rem' }}
+                  title="Cancel without saving"
                 >
                   <RotateCcw size={18} />
                 </button>
               </>
             ) : (
-              <>
-                <button
-                  id="timer-start-btn"
-                  className="btn btn-emerald"
-                  onClick={studyTimer.secondsLeft > 0 && studyTimer.secondsLeft < studyTimer.durationMinutes * 60 ? resumeStudySession : handleStart}
-                  style={{ padding: '0.85rem 2rem', fontSize: '1rem' }}
-                >
-                  <Play size={18} />
-                  {studyTimer.secondsLeft > 0 && studyTimer.secondsLeft < studyTimer.durationMinutes * 60 ? 'Resume' : 'Start Session'}
-                </button>
-                {studyTimer.secondsLeft > 0 && studyTimer.secondsLeft < studyTimer.durationMinutes * 60 && (
-                  <button id="timer-reset-btn2" className="btn btn-ghost" onClick={handleStart} style={{ padding: '0.85rem 1rem' }} title="New session">
-                    <RotateCcw size={18} />
-                  </button>
-                )}
-              </>
+              <button
+                id="timer-start-btn"
+                className="btn btn-emerald"
+                onClick={handleStart}
+                disabled={!canStart}
+                style={{ padding: '0.85rem 2rem', fontSize: '1rem' }}
+              >
+                <Play size={18} /> Start Session
+              </button>
             )}
           </div>
 
@@ -219,13 +278,14 @@ export default function Study() {
             <div className="subject-grid" data-tour="study-subjects">
               {subjects.map((sub) => (
                 <button
-                  key={sub.name}
+                  key={sub.id}
                   id={`subject-${sub.name.toLowerCase()}`}
-                  className={`subject-btn ${selectedSubject === sub.name ? 'active' : ''}`}
-                  style={selectedSubject === sub.name
+                  className={`subject-btn ${selectedSubjectId === sub.id ? 'active' : ''}`}
+                  style={selectedSubjectId === sub.id
                     ? { background: sub.gradient, borderColor: 'transparent', color: 'white' }
                     : { borderColor: sub.color, color: sub.color }}
-                  onClick={() => setSelectedSubject(sub.name)}
+                  disabled={hasSession}
+                  onClick={() => setSelectedSubjectId(sub.id)}
                 >
                   <span>{sub.name}</span>
                 </button>
@@ -241,13 +301,65 @@ export default function Study() {
                 <button
                   key={d.minutes}
                   id={`duration-${d.minutes}`}
-                  className={`duration-btn ${selectedDuration === d.minutes ? 'active' : ''}`}
-                  onClick={() => setSelectedDuration(d.minutes)}
+                  className={`duration-btn ${!isCustomDuration && selectedDuration === d.minutes ? 'active' : ''}`}
+                  onClick={() => {
+                    setSelectedDuration(d.minutes)
+                    setIsCustomDuration(false)
+                  }}
                 >
                   <span className="duration-label">{d.label}</span>
                   <span className="duration-desc">{d.desc}</span>
                 </button>
               ))}
+              <button
+                id="duration-custom"
+                className={`duration-btn ${isCustomDuration ? 'active' : ''}`}
+                onClick={() => setIsCustomDuration(true)}
+              >
+                <span className="duration-label">Custom</span>
+                <span className="duration-desc">Set your own time</span>
+              </button>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', marginTop: '1rem' }}>
+              <label htmlFor="custom-duration-amount" style={{ fontSize: '0.85rem', fontWeight: '600' }}>
+                Custom session length
+              </label>
+              <div style={{ display: 'flex', gap: '0.6rem' }}>
+                <input
+                  id="custom-duration-amount"
+                  type="number"
+                  min="1"
+                  max={customDurationUnit === 'hours' ? '4' : '240'}
+                  step="1"
+                  inputMode="numeric"
+                  placeholder={customDurationUnit === 'hours' ? '1–4' : '1–240'}
+                  value={customDurationAmount}
+                  onFocus={() => setIsCustomDuration(true)}
+                  onChange={(event) => {
+                    setCustomDurationAmount(event.target.value)
+                    setIsCustomDuration(true)
+                  }}
+                  style={{ flex: 1, minWidth: 0 }}
+                />
+                <select
+                  id="custom-duration-unit"
+                  aria-label="Custom duration unit"
+                  value={customDurationUnit}
+                  onFocus={() => setIsCustomDuration(true)}
+                  onChange={(event) => {
+                    setCustomDurationUnit(event.target.value)
+                    setIsCustomDuration(true)
+                  }}
+                >
+                  <option value="minutes">Minutes</option>
+                  <option value="hours">Hours</option>
+                </select>
+              </div>
+              {isCustomDuration && !customDurationIsValid && (
+                <div role="status" style={{ color: 'var(--accent-rose)', fontSize: '0.8rem' }}>
+                  Enter a whole number from 1 to {customDurationUnit === 'hours' ? '4 hours' : '240 minutes'}.
+                </div>
+              )}
             </div>
           </div>
 

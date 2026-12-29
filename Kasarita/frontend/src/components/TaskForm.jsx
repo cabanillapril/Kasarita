@@ -1,37 +1,58 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { useApp } from '../context/store.jsx'
-import { DEFAULT_SUBJECT_NAMES } from '../subjectConfig.js'
 import { cap } from '../utils.js'
 
 export default function TaskForm({ existing, onDone }) {
-  const { addTask, updateTask, userData } = useApp()
+  const { addTask, updateTask, subjects } = useApp()
   const isEdit = !!existing
   const [title, setTitle] = useState(existing?.title || '')
-  const configuredSubjects = Array.isArray(userData?.gamification?.subjects) && userData.gamification.subjects.length > 0
-    ? userData.gamification.subjects
-    : DEFAULT_SUBJECT_NAMES
-  const existingSubject = existing?.subject || existing?.category
-  const subjects = existingSubject && !configuredSubjects.includes(existingSubject)
-    ? [...configuredSubjects, existingSubject]
-    : configuredSubjects
-  const [subject, setSubject] = useState(existingSubject || subjects[0])
+  const existingSubjectName = existing?.subject || existing?.category
+  const activeSubjects = subjects.filter((item) => !item.archived_at)
+  const selectedSubject = subjects.find((item) => item.id === existing?.subject_id)
+  const availableSubjects = selectedSubject?.archived_at
+    ? [...activeSubjects, selectedSubject]
+    : activeSubjects
+  const [subjectId, setSubjectId] = useState(existing?.subject_id || '')
   const [priority, setPriority] = useState(existing?.priority || 'Medium')
   const [status, setStatus] = useState(existing?.status || 'To do')
   const [due, setDue] = useState(existing?.due || '')
   const [notes, setNotes] = useState(existing?.notes || '')
   const [saving, setSaving] = useState(false)
 
+  useEffect(() => {
+    if (existing?.subject_id && subjects.some((item) => item.id === existing.subject_id)) {
+      setSubjectId(existing.subject_id)
+      return
+    }
+    const matching = subjects.find((item) =>
+      item.name.toLocaleLowerCase() === String(existingSubjectName || '').toLocaleLowerCase()
+    )
+    if (matching) setSubjectId(matching.id)
+    else if (!subjectId && activeSubjects.length) setSubjectId(activeSubjects[0].id)
+  }, [subjects, existing?.subject_id, existingSubjectName, subjectId, activeSubjects])
+
   async function submit(e) {
     e.preventDefault()
-    if (!title.trim() || saving) return
-    const fields = { title: cap(title.trim()), subject, priority, status, due: due || null, notes: notes.trim() }
+    if (!title.trim() || saving || !subjectId) return
+    const subject = subjects.find((item) => item.id === subjectId)
+    if (!subject) return
+    const fields = {
+      title: cap(title.trim()),
+      subject_id: subject.id,
+      subject: subject.name,
+      priority,
+      status,
+      due: due || null,
+      notes: notes.trim()
+    }
     setSaving(true)
     try {
       if (isEdit) {
         const saved = await updateTask(existing.id, fields)
         if (!saved) return
       } else {
-        addTask(fields)
+        const saved = await addTask(fields)
+        if (!saved) return
       }
       onDone()
     } finally {
@@ -48,8 +69,8 @@ export default function TaskForm({ existing, onDone }) {
       <div className="field-row">
         <div className="field">
           <label>Subject</label>
-          <select value={subject} onChange={(e) => setSubject(e.target.value)} required>
-            {subjects.map((item) => <option key={item} value={item}>{item}</option>)}
+          <select value={subjectId} onChange={(e) => setSubjectId(e.target.value)} required disabled={!availableSubjects.length}>
+            {availableSubjects.map((item) => <option key={item.id} value={item.id}>{item.name}{item.archived_at ? ' (archived)' : ''}</option>)}
           </select>
         </div>
         <div className="field">
@@ -84,7 +105,7 @@ export default function TaskForm({ existing, onDone }) {
         disabled={saving}>
           Cancel
         </button>
-        <button type="submit" className="btn btn-accent" disabled={saving}>
+        <button type="submit" className="btn btn-accent" disabled={saving || !subjectId}>
         {saving ? 'Saving...' : isEdit ? 'Save changes' : 'Add task'}
         </button>
       </div>

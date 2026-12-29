@@ -4,7 +4,7 @@ import {
   Trophy, Zap, Flame, Star, TrendingUp, Award, BarChart3, Check
 } from 'lucide-react'
 import { getLevelTitle, XP_MILESTONES } from '../levelTitles.js'
-import { DEFAULT_SUBJECT_NAMES, getSubjectColors } from '../subjectConfig.js'
+import { getSubjectColors } from '../subjectConfig.js'
 
 function AchievementCard({ ach }) {
   return (
@@ -48,16 +48,19 @@ function XpMilestone({ label, xp, current, color }) {
 }
 
 export default function Progress() {
-  const { userData, level, xp, currentLevelXp, xpToNextLevel } = useApp()
+  const { userData, subjects, studySessions, level, xp, currentLevelXp, xpToNextLevel } = useApp()
 
   const gamification = userData?.gamification || {}
   const achievements = gamification.achievements || []
   const quests = gamification.quests || []
-  const subjectTime = gamification.subjectTime || {}
+  const weeklyStudyMinutes = gamification.weeklyStudyMinutes || 0
+  const subjectTime = studySessions.reduce((totals, session) => {
+    const name = session.subject_name || 'Study'
+    totals[name] = (totals[name] || 0) + Number(session.minutes || 0)
+    return totals
+  }, {})
   const streak = gamification.streak || 0
-  const configuredSubjects = Array.isArray(gamification.subjects) && gamification.subjects.length > 0
-    ? gamification.subjects
-    : DEFAULT_SUBJECT_NAMES
+  const configuredSubjects = subjects.map((subject) => subject.name)
   const historicalSubjects = Object.keys(subjectTime)
     .filter((subject) => !configuredSubjects.includes(subject))
     .sort((a, b) => a.localeCompare(b))
@@ -113,7 +116,11 @@ export default function Progress() {
             </div>
             <div>
               <div style={{ fontWeight: '800', fontSize: '1.3rem', color: 'var(--accent-white)' }}>{totalMinutes}m</div>
-              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Time Studied</div>
+              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Total Studied</div>
+            </div>
+            <div>
+              <div style={{ fontWeight: '800', fontSize: '1.3rem', color: 'var(--accent-white)' }}>{weeklyStudyMinutes}m</div>
+              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>This Week</div>
             </div>
             <div>
               <div style={{ fontWeight: '800', fontSize: '1.3rem', color: 'var(--accent-white)' }}>{questsDone}/{quests.length}</div>
@@ -190,7 +197,7 @@ export default function Progress() {
             </div>
           </div>
 
-          {/* Daily Quests */}
+          {/* Daily and weekly quests */}
           <div className="glass-card" data-tour="progress-quests">
             <h3 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '1.25rem' }}>
               <Star size={20} color="var(--accent-amber)" />
@@ -202,9 +209,12 @@ export default function Progress() {
                   <div className={`task-checkbox ${q.completed ? 'checked' : ''}`}>
                     {q.completed && <Check size={16} strokeWidth={3} />}
                   </div>
-                  <span style={{ flex: 1, fontSize: '0.9rem', color: 'var(--text-main)' }}>
-                    {q.title}
-                  </span>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontSize: '0.9rem', color: 'var(--text-main)' }}>{q.title}</div>
+                    <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                      {q.period} · {q.progress}/{q.target}
+                    </div>
+                  </div>
                   <span style={{ fontSize: '0.8rem', fontWeight: '700', color: 'var(--accent-pink)' }}>
                     +{q.xpReward} XP
                   </span>

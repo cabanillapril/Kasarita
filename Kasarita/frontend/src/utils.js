@@ -2,21 +2,38 @@ export function uid() {
   return Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4)
 }
 
+function dateKeyInManila(value) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Manila',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(value)
+  const values = Object.fromEntries(parts.map(({ type, value: part }) => [type, part]))
+  return `${values.year}-${values.month}-${values.day}`
+}
+
 export function todayISO() {
-  return new Date().toISOString().slice(0, 10)
+  return dateKeyInManila(new Date())
 }
 
 export function fmtDate(iso) {
   if (!iso) return 'No date'
-  const d = new Date(iso + 'T00:00:00')
+  const d = new Date(`${iso}T12:00:00+08:00`)
   if (isNaN(d)) return iso
-  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'Asia/Manila' })
 }
 
 export function fmtDateTime(iso) {
   const d = new Date(iso)
   if (isNaN(d)) return ''
-  return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZone: 'Asia/Manila'
+  })
 }
 
 export function cap(s) {
@@ -51,15 +68,18 @@ export function sortTasksByPriorityAndDueDate(tasks) {
 
 export function parseLooseDate(raw) {
   const s = raw.trim().toLowerCase()
-  const d = new Date()
   if (s === 'today') return todayISO()
-  if (s === 'tomorrow') {
-    d.setDate(d.getDate() + 1)
-    return d.toISOString().slice(0, 10)
-  }
+  if (s === 'tomorrow') return addCalendarDays(todayISO(), 1)
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s
   const parsed = new Date(s)
-  if (!isNaN(parsed)) return parsed.toISOString().slice(0, 10)
+  if (!isNaN(parsed)) return dateKeyInManila(parsed)
   return null
+}
+
+function addCalendarDays(value, days) {
+  const [year, month, day] = value.split('-').map(Number)
+  const date = new Date(Date.UTC(year, month - 1, day + days))
+  return date.toISOString().slice(0, 10)
 }
 
 export function computeStats(tasks, now = new Date()) {
@@ -86,28 +106,20 @@ export function computeStats(tasks, now = new Date()) {
 
   const completed = statusCounts.Done
   const openTasks = total - completed
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
-  const dateKey = (date) => [
-    date.getFullYear(),
-    String(date.getMonth() + 1).padStart(2, '0'),
-    String(date.getDate()).padStart(2, '0')
-  ].join('-')
   const completionDay = (value) => {
     if (typeof value !== 'string') return null
     if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value
     const completedAt = new Date(value)
-    return Number.isNaN(completedAt.getTime()) ? null : dateKey(completedAt)
+    return Number.isNaN(completedAt.getTime()) ? null : dateKeyInManila(completedAt)
   }
-  const todayKey = dateKey(today)
+  const todayKey = dateKeyInManila(now)
   const overdue = tasks.filter((task) =>
     statusOf(task) !== 'Done' && task.due && task.due < todayKey
   ).length
 
   const days = []
   for (let i = 6; i >= 0; i--) {
-    const dt = new Date(today)
-    dt.setDate(dt.getDate() - i)
-    days.push(dateKey(dt))
+    days.push(addCalendarDays(todayKey, -i))
   }
   const weekly = days.map((day) => tasks.filter((task) =>
     statusOf(task) === 'Done' &&

@@ -5,8 +5,7 @@ import {
   Clock, AlertTriangle, ChevronDown, ListTodo, BookOpen,
   Code, Database, Wifi, FlaskConical, Pencil
 } from 'lucide-react'
-import { DEFAULT_SUBJECT_NAMES } from '../subjectConfig.js'
-import { sortTasksByPriorityAndDueDate } from '../utils.js'
+import { fmtDate, sortTasksByPriorityAndDueDate, todayISO } from '../utils.js'
 
 const CATEGORY_ICONS = {
   Coding: <Code size={14} />,
@@ -22,7 +21,7 @@ const PRIORITIES = ['All', 'High', 'Medium', 'Low']
 
 function TaskCard({ task, onToggle, onDelete, onEdit, tourId }) {
   const isDone = task.status === 'Done'
-  const isOverdue = task.due && !isDone && new Date(task.due) < new Date()
+  const isOverdue = task.due && !isDone && task.due < todayISO()
 
   return (
     <div className="task-card" data-tour={tourId}>
@@ -78,7 +77,7 @@ function TaskCard({ task, onToggle, onDelete, onEdit, tourId }) {
             {isOverdue && <AlertTriangle size={12} />}
             <Clock size={12} />
             {isOverdue ? 'Overdue: ' : 'Due: '}
-            {new Date(task.due).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}
+            {fmtDate(task.due)}
           </div>
         )}
       </div>
@@ -87,7 +86,7 @@ function TaskCard({ task, onToggle, onDelete, onEdit, tourId }) {
 }
 
 export default function Tasks() {
-  const { userData, toggleTask, deleteTask, openModal } = useApp()
+  const { userData, subjects, toggleTask, deleteTask, openModal } = useApp()
   const [search, setSearch] = useState('')
   const [filterSubject, setFilterSubject] = useState('All')
   const [filterStatus, setFilterStatus] = useState('All')
@@ -95,14 +94,11 @@ export default function Tasks() {
   const [view, setView] = useState('list') // 'list' | 'board'
 
   const allTasks = userData?.tasks || []
-  const configuredSubjects = userData?.gamification?.subjects
-  const subjects = [...new Set([
-    ...(Array.isArray(configuredSubjects) && configuredSubjects.length > 0
-      ? configuredSubjects
-      : DEFAULT_SUBJECT_NAMES),
+  const subjectNames = [...new Set([
+    ...subjects.map((subject) => subject.name),
     ...allTasks.map((task) => task.subject || task.category).filter(Boolean)
   ])]
-  const subjectFilters = ['All', ...subjects]
+  const subjectFilters = ['All', ...subjectNames]
 
   const filtered = useMemo(() => {
     const matchingTasks = allTasks.filter((t) => {

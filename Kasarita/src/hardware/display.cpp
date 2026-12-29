@@ -5,6 +5,7 @@
 #include "../../include/pins.h"
 #include <esp_system.h>
 #include <math.h>
+#include <string.h>
 
 namespace {
 constexpr bool HOLLOW_IDLE = true;   // true = Idle 2 (hollow arch)
@@ -17,6 +18,11 @@ EyeAnimation current = EyeAnimation::IDLE;
 uint32_t startedAt = 0, nextFrameAt = 0, notificationUntil = 0;
 bool notificationVisible = false;
 String notificationText;
+bool studyTimerVisible = false;
+uint32_t shownTimerSeconds = UINT32_MAX;
+String shownTimerSubject;
+bool shownTimerPaused = false;
+uint32_t timerDisplayStartedAt = 0;
 
 // spring values: width, height, gaze x, gaze y
 float P[4] = {28, 32, 0, 0}, V[4] = {0, 0, 0, 0};
@@ -38,6 +44,37 @@ void thickLine(float a, float b, float c, float d, int r) {
         const int y = lroundf(b + (d - b) * i / n);
         if (r == 0) display.drawPixel(x, y, SSD1306_WHITE);
         else display.fillCircle(x, y, r, SSD1306_WHITE);
+    }
+}
+
+const char* const GLYPHS[10] = {
+    "103041453616050110", "112026|1636", "01103041420646", "004022324345361605",
+    "36300444", "400002324345361605", "301001051636454433 03", "00404116",
+    "103041423313020110|130405163645 4433", "431302011030414536 16"
+};
+
+void bubbleDigit(int digit, int x, int y, int width, int height)
+{
+    int previousX = -1;
+    int previousY = -1;
+    for (const char* glyph = GLYPHS[digit]; *glyph;) {
+        if (*glyph == ' ') {
+            glyph++;
+            continue;
+        }
+        if (*glyph == '|') {
+            previousX = -1;
+            glyph++;
+            continue;
+        }
+        const int nextX = x + (glyph[0] - '0') * width / 4;
+        const int nextY = y + (glyph[1] - '0') * height / 6;
+        if (previousX >= 0) {
+            thickLine(previousX, previousY, nextX, nextY, 2);
+        }
+        previousX = nextX;
+        previousY = nextY;
+        glyph += 2;
     }
 }
 
@@ -201,6 +238,101 @@ void drawEyes(uint32_t now) {
     }
     display.display();
 }
+
+void drawStudyTimer(uint32_t remainingSeconds, const String& subject, bool paused)
+{
+    const uint32_t elapsed = millis() - timerDisplayStartedAt;
+    char lines[8][22] = {};
+    int lineCount = 0;
+    const char* text = subject.c_str();
+    while (*text && lineCount < 8) {
+        while (*text == ' ') text++;
+        if (!*text) break;
+        int length = static_cast<int>(strlen(text));
+        if (length > 21) {
+            length = 21;
+            while (length > 0 && text[length] != ' ') length--;
+            if (length == 0) length = 21;
+        }
+        memcpy(lines[lineCount++], text, static_cast<size_t>(length));
+        text += length;
+    }
+
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextWrap(false);
+    const int totalLines = lineCount > 2 ? lineCount + 1 : lineCount;
+    int scrollOffset = 0;
+    if (lineCount > 2) {
+        const uint32_t step = elapsed / 1800;
+        const uint32_t part = elapsed % 1800;
+        scrollOffset = static_cast<int>(step % totalLines) * 10 +
+            (part > 1400 ? static_cast<int>(part - 1400) / 40 : 0);
+    }
+    display.setTextSize(1);
+    const int visibleLines = lineCount > 2 ? totalLines * 2 : lineCount;
+    for (int i = 0; i < visibleLines; i++) {
+        const int lineIndex = i % totalLines;
+        if (lineIndex >= lineCount) continue;
+        const int y = 43 + i * 10 - scrollOffset;
+        if (y < 34 || y > 62) continue;
+        const char* line = lines[lineIndex];
+        display.setCursor(
+            (128 - static_cast<int>(strlen(line)) * 6) / 2,
+            y
+        );
+        display.print(line);
+    }
+    display.fillRect(0, 0, 128, 42, SSD1306_BLACK);
+    display.fillRect(0, 62, 128, 2, SSD1306_BLACK);
+
+    if (notificationVisible &&
+        static_cast<int32_t>(millis() - notificationUntil) < 0) {
+        String notice = notificationText;
+        if (notice.length() > 20) notice = notice.substring(0, 20);
+        display.setTextSize(1);
+        display.setCursor((128 - static_cast<int>(notice.length()) * 6) / 2, 2);
+        display.print(notice);
+    } else if (paused) {
+        display.setTextSize(1);
+        display.setCursor(44, 2);
+        display.print("PAUSED");
+    }
+
+    const bool hours = remainingSeconds >= 3600;
+    const uint32_t values[5] = {
+        remainingSeconds / 3600,
+        remainingSeconds / 600 % 6,
+        remainingSeconds / 60 % 10,
+        remainingSeconds % 60 / 10,
+        remainingSeconds % 10
+    };
+    const uint32_t minutes = remainingSeconds / 60;
+    const int digits[5] = {
+        static_cast<int>(hours ? values[0] : minutes / 10),
+        static_cast<int>(hours ? values[1] : minutes % 10),
+        static_cast<int>(hours ? values[2] : values[3]),
+        static_cast<int>(hours ? values[3] : values[4]),
+        static_cast<int>(values[4])
+    };
+    const int digitCount = hours ? 5 : 4;
+    const int digitWidth = hours ? 12 : 15;
+    const int pitch = hours ? 17 : 22;
+    const int colonWidth = hours ? 7 : 10;
+    int x = (128 - (digitCount * pitch + (hours ? 2 : 1) * colonWidth)) / 2 + 4;
+    const uint32_t tick = elapsed % 1000;
+    for (int i = 0; i < digitCount; i++) {
+        if ((!hours && i == 2) || (hours && (i == 1 || i == 3))) {
+            const int radius = tick < 500 ? 3 : 2;
+            display.fillCircle(x + colonWidth / 2 - 4, 16, radius, SSD1306_WHITE);
+            display.fillCircle(x + colonWidth / 2 - 4, 27, radius, SSD1306_WHITE);
+            x += colonWidth;
+        }
+        bubbleDigit(digits[i], x, 9, digitWidth, 24);
+        x += pitch;
+    }
+    display.display();
+}
 }
 
 void displayInit() {
@@ -217,10 +349,35 @@ void displayNotification(const String& text, uint32_t durationMs) {
     notificationText = text;
     notificationUntil = millis() + durationMs;
     notificationVisible = true;
-    drawEyes(millis());
+    if (studyTimerVisible) {
+        drawStudyTimer(shownTimerSeconds, shownTimerSubject, shownTimerPaused);
+    } else {
+        drawEyes(millis());
+    }
+}
+
+void showStudyTimer(uint32_t remainingSeconds, const String& subject, bool paused)
+{
+    const String subjectLabel = subject.isEmpty() ? "Study" : subject;
+    if (studyTimerVisible &&
+        shownTimerSeconds == remainingSeconds &&
+        shownTimerSubject == subjectLabel &&
+        shownTimerPaused == paused) {
+        return;
+    }
+    if (!studyTimerVisible || shownTimerSubject != subjectLabel) {
+        timerDisplayStartedAt = millis();
+    }
+    studyTimerVisible = true;
+    shownTimerSeconds = remainingSeconds;
+    shownTimerSubject = subjectLabel;
+    shownTimerPaused = paused;
+    drawStudyTimer(remainingSeconds, subjectLabel, paused);
 }
 
 void setEyeAnimation(EyeAnimation animation) {
+    studyTimerVisible = false;
+    shownTimerSeconds = UINT32_MAX;
     current = animation;
     startedAt = millis();
     nextFrameAt = startedAt + FRAME_MS;
@@ -232,6 +389,20 @@ void setEyeAnimation(EyeAnimation animation) {
 }
 
 void updateEyeAnimation() {
+    if (studyTimerVisible) {
+        if (notificationVisible &&
+            static_cast<int32_t>(millis() - notificationUntil) >= 0) {
+            notificationVisible = false;
+            drawStudyTimer(shownTimerSeconds, shownTimerSubject, shownTimerPaused);
+        }
+        static uint32_t lastTimerFrame = 0;
+        const uint32_t now = millis();
+        if (now - lastTimerFrame >= 40) {
+            lastTimerFrame = now;
+            drawStudyTimer(shownTimerSeconds, shownTimerSubject, shownTimerPaused);
+        }
+        return;
+    }
     const uint32_t now = millis();
     if (notificationVisible && static_cast<int32_t>(now - notificationUntil) >= 0) {
         notificationVisible = false;
