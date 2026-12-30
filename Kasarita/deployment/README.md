@@ -21,6 +21,64 @@ The Docker Compose files live here. The app-specific Dockerfiles and `.dockerign
 
 5. Open `http://localhost:8080`. Stop the containers with `Ctrl+C`; remove them with `docker compose --env-file deployment/.env -f deployment/compose.yml down`. The bind-mounted data and model folders are retained.
 
+## Run on another computer with Docker
+
+These steps install the web app and backend together on the computer that will host Kasarita.
+
+1. Install Docker Desktop and start it. On Linux, install Docker Engine and the Docker Compose plugin.
+2. Clone or copy the complete Kasarita repository onto that computer. The repository root must contain `backend`, `frontend`, and `deployment`.
+3. Open PowerShell in the repository root and create the environment files:
+
+   ```powershell
+   Copy-Item backend\.env.example backend\.env
+   Copy-Item deployment\.env.example deployment\.env
+   ```
+
+   On macOS or Linux, use:
+
+   ```sh
+   cp backend/.env.example backend/.env
+   cp deployment/.env.example deployment/.env
+   ```
+
+4. Edit `backend\.env` and `deployment\.env` on the host computer:
+   - In `backend\.env`, set `SUPABASE_URL` and the private server-side `SUPABASE_KEY` for the same Supabase project. Set an AI provider key if you want AI tutoring. Replace the example device token and chip hash pepper with private random values if using device authentication.
+   - In `deployment\.env`, set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` for that same project. The browser key is public; never put the private backend key here.
+   - Do not commit either `.env` file or share the backend key, AI key, device token, or chip hash pepper.
+5. From the repository root, build and start the services:
+
+   ```powershell
+   docker compose --env-file deployment\.env -f deployment\compose.yml up --build -d
+   ```
+
+   On macOS or Linux, use:
+
+   ```sh
+   docker compose --env-file deployment/.env -f deployment/compose.yml up --build -d
+   ```
+
+6. Check that the services are running, then open the app in a browser on the host computer:
+
+   ```powershell
+   docker compose --env-file deployment\.env -f deployment\compose.yml ps
+   ```
+
+   The frontend is available at `http://localhost:8080`. The image build takes longer the first time; the Whisper model is downloaded when first needed, and Piper voice files must be added separately as described below.
+
+7. To stop the services while retaining the database and model files:
+
+   ```powershell
+   docker compose --env-file deployment\.env -f deployment\compose.yml down
+   ```
+
+   On macOS or Linux:
+
+   ```sh
+   docker compose --env-file deployment/.env -f deployment/compose.yml down
+   ```
+
+By default, the frontend port is bound to `127.0.0.1`, so only browsers on the host computer can connect. To access it from another computer on the same trusted LAN, change the frontend port mapping in `deployment\compose.yml` from `127.0.0.1:8080:80` to `8080:80`, allow TCP port 8080 in the host firewall, and browse to `http://<host-LAN-IP>:8080`. For public access, use an HTTPS reverse proxy or tunnel instead; do not expose backend port 8000 directly.
+
 For ESP32 speech output, put the chosen Piper model and its matching `.onnx.json` file in `backend/models`. The default model can be downloaded from `backend` with:
 
 ```powershell
