@@ -132,13 +132,15 @@ Authentication and ownership work is now implemented as an integration slice:
 ```text
 Button press
     -> ESP32 records 16-bit PCM audio
-    -> ESP32 uploads POST /audio
+    -> ESP32 uploads the complete recording over authenticated WS /ws/voice
     -> FastAPI wraps PCM as WAV
     -> faster-whisper creates transcript
-    -> Backend sends transcript to AI tutor
-    -> JSON answer returns to ESP32
-    -> OLED and serial monitor show the answer
+    -> AI text streams to sentence-level TTS
+    -> PCM chunks stream to a PSRAM queue
+    -> separate FreeRTOS task plays chunks while they arrive
 ```
+
+If the voice WebSocket cannot be established or the upload cannot complete, firmware falls back to HTTP `/audio` and `/tts`. The full microphone recording is still uploaded before recognition; microphone audio is not streamed while speaking.
 
 ### Voice task command
 
@@ -155,7 +157,8 @@ Button press
 ## Current API
 
 - `GET /health` - verifies backend availability.
-- `POST /audio` - accepts PCM audio, transcribes it, routes commands, or asks the AI tutor.
+- `WS /ws/voice` - authenticates ESP32 voice requests, receives a complete PCM recording, and streams sentence audio back.
+- `POST /audio` and `POST /tts` - retained HTTP fallback for the ESP32.
 - `POST /ask` - asks the AI tutor with text.
 - `GET /mcp/tools` - lists approved tools.
 - `POST /mcp/call` - executes an approved task or reminder tool.

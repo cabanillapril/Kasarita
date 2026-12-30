@@ -10,14 +10,38 @@ struct DeviceStudyTimer
     bool paused = false;
 };
 
+enum class VoiceStreamResult : uint8_t
+{
+    COMPLETED,
+    UNAVAILABLE,
+    FAILED
+};
+
 bool initNetwork();
 bool sendCommandToBackend(const String& command, String& response);
 bool verifyChipWithBackend(const String& uid, String& response);
-bool sendAudioToBackend(const int16_t* audio, size_t bytes, String& response, bool& hasAnswer);
+String createVoiceRequestId();
+VoiceStreamResult streamAudioToBackend(
+    const int16_t* audio,
+    size_t bytes,
+    const String& requestId,
+    String& response,
+    bool& hasAnswer,
+    String& errorStep,
+    void (*onPlaybackStarted)()
+);
+bool sendAudioToBackend(
+    const int16_t* audio,
+    size_t bytes,
+    const String& requestId,
+    String& response,
+    bool& hasAnswer
+);
 bool readOpenStudyTimer(DeviceStudyTimer& timer, bool& hasTimer, String& error);
 bool controlStudyTimer(const String& sessionId, const char* action, String& error);
 bool speakTextWithBackend(
     const String& text,
     String& error,
-    void (*onPlaybackStarted)() = nullptr
+    void (*onPlaybackStarted)() = nullptr,
+    const String& requestId = String()
 );

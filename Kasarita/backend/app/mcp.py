@@ -2037,7 +2037,7 @@ _DAY_TOKEN = r"(?:\d{1,2}(?:st|nd|rd|th)?|" + "|".join(
 ) + r")"
 _MONTH_TOKEN = "|".join(sorted((re.escape(month) for month in _MONTHS), key=len, reverse=True))
 _DATE_TOKEN = (
-    rf"(?:\d{{4}}-\d{{2}}-\d{{2}}|today|tomorrow|tonight|ngayon|bukas|next\s+week|"
+    rf"(?:\d{{4}}-\d{{2}}-\d{{2}}|today|tomorrow|tonight|next\s+week|"
     rf"(?:(?:next|this)\s+)?(?:{'|'.join(_WEEKDAYS)})|"
     rf"(?:{_MONTH_TOKEN})\.?\s+{_DAY_TOKEN}(?:,?\s+\d{{4}})?|"
     rf"(?:the\s+)?{_DAY_TOKEN}\s+(?:of\s+)?(?:{_MONTH_TOKEN})\.?(?:,?\s+\d{{4}})?)"
@@ -2083,9 +2083,7 @@ def resolve_calendar_date(value: str, today: Optional[date] = None) -> Optional[
 
     if text in {"today", "tonight"}:
         return reference.isoformat()
-    if text in {"ngayon"}:
-        return reference.isoformat()
-    if text in {"tomorrow", "bukas"}:
+    if text == "tomorrow":
         return (reference + timedelta(days=1)).isoformat()
     if text == "next week":
         return (reference + timedelta(days=7)).isoformat()
@@ -3099,15 +3097,14 @@ def parse_task_delete_request(text: str) -> Optional[str]:
         cleaned,
         flags=re.IGNORECASE,
     )
-    patterns = (
+    match = re.fullmatch(
         r"(?:delete|remove|cancel)\s+(?:(?:my|the|a|an)\s+)?task"
         r"(?:\s+(?:called|named|titled)\s+)?(?:\s+(?P<target>.*))?",
-        r"(?:alisin|burahin)\s+(?:ang\s+)?task(?:\s+(?P<target>.*))?",
+        cleaned,
+        flags=re.IGNORECASE,
     )
-    for pattern in patterns:
-        match = re.fullmatch(pattern, cleaned, flags=re.IGNORECASE)
-        if match:
-            return (match.groupdict().get("target") or "").strip(" .,;:!? ")
+    if match:
+        return (match.groupdict().get("target") or "").strip(" .,;:!? ")
     return None
 
 
@@ -3183,9 +3180,9 @@ def parse_task_search_request(text: str) -> Optional[dict[str, Any]]:
     if re.match(
         r"^(?:(?:please|can you|could you)\s+)?"
         r"(?:add|create|new|set up|remember to|put on my task list|make a task|schedule tasks?|"
-        r"magdagdag(?: ng)?|idagdag ang|i(?:['’]ve| have)\s+set up|"
-        r"complete task|finish task|done with task|kumpletuhin ang task|tapusin ang task|"
-        r"markahan ang task|delete task|remove task|cancel task)\b",
+        r"i(?:['’]ve| have)\s+set up|"
+        r"complete task|finish task|done with task|"
+        r"mark task|delete task|remove task|cancel task)\b",
         normalized,
     ):
         return None
@@ -3252,7 +3249,7 @@ def interpret_command(text: str) -> Optional[tuple[str, dict[str, Any]]]:
     )
     timer_command = re.sub(r"\s+(?:please|now)$", "", timer_command, flags=re.IGNORECASE)
 
-    if timer_command in {"i-pause muna ang timer", "i-pause ang study session"} or re.fullmatch(
+    if re.fullmatch(
         r"(?:pause|hold)(?:\s+(?:my|the|a))?"
         r"(?:\s+(?:study|focus))?"
         r"(?:\s+(?:session|timer|study))?",
@@ -3260,9 +3257,7 @@ def interpret_command(text: str) -> Optional[tuple[str, dict[str, Any]]]:
     ):
         return "pause_study_session", {}
 
-    if timer_command in {
-        "ituloy ang timer", "ituloy ang study session", "ipagpatuloy ang timer",
-    } or re.fullmatch(
+    if re.fullmatch(
         r"(?:resume|continue)(?:\s+(?:my|the|a))?"
         r"(?:\s+(?:study|focus))?"
         r"(?:\s+(?:session|timer|study))?",
@@ -3270,10 +3265,7 @@ def interpret_command(text: str) -> Optional[tuple[str, dict[str, Any]]]:
     ):
         return "resume_study_session", {}
 
-    if timer_command in {
-        "ihinto ang study session", "ihinto ang study session ko",
-        "itigil ang study session", "itigil ang study session ko", "itigil ang timer",
-    } or re.fullmatch(
+    if re.fullmatch(
         r"(?:stop|end|finish)(?:\s+(?:my|the|a))?"
         r"(?:\s+(?:study|focus))?"
         r"(?:\s+(?:session|timer|study))?",
@@ -3283,23 +3275,19 @@ def interpret_command(text: str) -> Optional[tuple[str, dict[str, Any]]]:
 
     if clean_no_punc in {
         "list subjects", "show subjects", "what are my subjects", "what subjects do i have",
-        "anong subjects ko", "ano ang mga subject ko", "pakita ang subjects ko",
-        "ipakita ang subjects ko", "listahan ng subjects ko",
     }:
         return "list_subjects", {}
 
-    if re.fullmatch(r"(?:how long did i study|how much did i study)\s+(?:this\s+)?week", clean_no_punc) \
-            or re.fullmatch(r"(?:ilang|gaano)\s+(?:minute|minuto|oras)\w*\s+(?:ako\s+)?(?:nag[- ]aral|nagstudy)\s+(?:this\s+)?week", clean_no_punc):
+    if re.fullmatch(r"(?:how long did i study|how much did i study)\s+(?:this\s+)?week", clean_no_punc):
         return "get_study_stats", {"period": "week"}
-    if clean_no_punc in {"how long did i study today", "how much did i study today", "ilang minuto ako nag-aral ngayon"}:
+    if clean_no_punc in {"how long did i study today", "how much did i study today"}:
         return "get_study_stats", {"period": "today"}
     if clean_no_punc in {"how long have i studied", "how much have i studied", "total study time"}:
         return "get_study_stats", {"period": "all_time"}
 
     if clean_no_punc in {
         "what is due soon", "what tasks are due soon", "show tasks due soon",
-        "what do i need to do this week", "ano ang due ko this week",
-        "ano ang mga due ko ngayong linggo", "anong tasks ang due soon",
+        "what do i need to do this week",
     }:
         return "get_due_soon", {"days": 7}
 
@@ -3351,26 +3339,13 @@ def interpret_command(text: str) -> Optional[tuple[str, dict[str, Any]]]:
     if start_command:
         return start_command
 
-    taglish_start = re.fullmatch(
-        r"(?:simulan|magsimula)\s+(?:ang\s+)?study\s+session\s+(?:sa|ng)\s+(.+)",
-        cleaned,
-        flags=re.IGNORECASE,
-    )
-    if taglish_start:
-        return "start_study_session", {
-            "subject": taglish_start.group(1).strip(" .,;:!? "),
-            "duration_minutes": 25,
-        }
-
     reminder_pattern = (
         r"^(can\s+you\s+|could\s+you\s+|please\s+)?"
         r"(remind\s+me(?:\s+to)?|create\s+(a\s+)?reminder|add\s+(a\s+)?reminder|set\s+(a\s+)?reminder)"
         r"[,:\-\s]+\s*"
     )
-    taglish_reminder_pattern = r"^(?:paki(?:usap)?\s+)?paalalahanan\s+mo\s+ako(?:\s+(?:na|to))?[,:\-\s]+"
-    if re.search(reminder_pattern, normalized) or re.search(taglish_reminder_pattern, normalized):
-        pattern = reminder_pattern if re.search(reminder_pattern, normalized) else taglish_reminder_pattern
-        title = re.sub(pattern, "", cleaned, flags=re.IGNORECASE).strip(".,;:!? ")
+    if re.search(reminder_pattern, normalized):
+        title = re.sub(reminder_pattern, "", cleaned, flags=re.IGNORECASE).strip(".,;:!? ")
         title = re.sub(r"^(?:to|for)\s+", "", title, flags=re.IGNORECASE)
         title, remind_at = extract_calendar_date(title)
         title = _clean_item_title(title)
@@ -3378,7 +3353,7 @@ def interpret_command(text: str) -> Optional[tuple[str, dict[str, Any]]]:
             return "create_reminder", {"title": title, "remind_at": remind_at}
 
     subject_task_pattern = (
-        r"^(?:please\s+)?(?:add|create|set\s+up|new|magdagdag\s+ng|idagdag\s+ang)\s+"
+        r"^(?:please\s+)?(?:add|create|set\s+up|new)\s+"
         r"(?P<subject>math|maths|coding|study|database|networking|lab)\s+"
         r"(?P<title>.+)$"
     )
@@ -3396,7 +3371,6 @@ def interpret_command(text: str) -> Optional[tuple[str, dict[str, Any]]]:
         r"^(?:(?:can\s+you\s+|could\s+you\s+|please\s+)?"
         r"(add\s+(a\s+)?tasks?(\s+to)?|create\s+(a\s+)?tasks?(\s+to)?|new\s+tasks?(\s+to)?|"
         r"set\s+up|remember\s+to|put\s+on\s+my\s+task\s+list|"
-        r"magdagdag\s+ng\s+(?:task|gawain)|idagdag\s+ang\s+(?:task|gawain)|"
         r"make\s+a\s+task|schedule\s+tasks?|todo)|i(?:['’]ve| have)\s+set\s+up)"
         r"[,:\-\s]+\s*"
     )
@@ -3411,8 +3385,7 @@ def interpret_command(text: str) -> Optional[tuple[str, dict[str, Any]]]:
 
     complete_pattern = (
         r"^(can\s+you\s+|could\s+you\s+|please\s+)?"
-        r"(complete\s+task|finish\s+task|done\s+with\s+task|check\s+off\s+task|mark\s+task|"
-        r"kumpletuhin\s+(?:ang\s+)?task|tapusin\s+(?:ang\s+)?task|markahan\s+(?:ang\s+)?task)"
+        r"(complete\s+task|finish\s+task|done\s+with\s+task|check\s+off\s+task|mark\s+task)"
         r"[,:\-\s]+\s*"
     )
     if re.search(complete_pattern, normalized):
@@ -3427,14 +3400,12 @@ def interpret_command(text: str) -> Optional[tuple[str, dict[str, Any]]]:
 
     if (
         clean_no_punc in {"show my tasks", "list my tasks", "what are my tasks", "show tasks", "list tasks", "get tasks", "get my tasks", "check my tasks", "view tasks", "my tasks", "what tasks do i have", "display tasks"}
-        or clean_no_punc in {"pakita ang tasks ko", "ipakita ang tasks ko", "listahan ng tasks ko", "ano ang tasks ko", "ano ang mga gawain ko"}
         or re.match(r"^(can\s+you\s+|could\s+you\s+|please\s+)?(show|list|view|check|get|display)\s+(my\s+)?tasks$", clean_no_punc)
     ):
         return "get_tasks", {}
 
     if (
         clean_no_punc in {"show my schedule", "show my reminders", "what is my schedule", "show schedule", "list schedule", "view schedule"}
-        or clean_no_punc in {"pakita ang reminders ko", "pakita ang schedule ko", "ano ang schedule ko"}
         or re.match(r"^(can\s+you\s+|could\s+you\s+|please\s+)?(show|list|view|check|get|display)\s+(my\s+)?(schedule|reminders)$", clean_no_punc)
     ):
         return "get_schedule", {}

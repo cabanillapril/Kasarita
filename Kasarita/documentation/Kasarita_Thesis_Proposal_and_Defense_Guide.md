@@ -25,21 +25,21 @@ The prototype should be evaluated on **measured** criteria such as successful au
 ```mermaid
 flowchart LR
     U[Student] -->|button + speech| ESP[ESP32-S3 firmware]
-    ESP -->|Wi-Fi HTTP /audio: raw PCM| API[FastAPI backend]
+    ESP -->|authenticated WebSocket /ws/voice: complete raw PCM recording| API[FastAPI backend]
     API -->|PCM wrapped as WAV| STT[faster-whisper STT]
     STT --> TXT[Transcript]
     TXT --> ROUTER[Command rules / AI tutor]
     ROUTER --> TOOLS[Registered task and reminder functions]
     TOOLS --> DB[(SQLite by default; optional Supabase)]
     ROUTER -->|answer text| TTS[Piper local TTS]
-    TTS -->|mono 16-bit PCM, 16 kHz| ESP
+    TTS -->|sentence-by-sentence mono 16-bit PCM chunks, 16 kHz| ESP
     ESP -->|I2S| SPK[MAX98357A speaker]
     ESP --> OLED[SSD1306 OLED]
     WEB[React + Vite web app] <-->|HTTP / WebSocket| API
     WEB -->|browser localStorage| LS[(Browser state)]
 ```
 
-The diagram is a logical summary, not a claim that audio is streamed continuously over a WebSocket. The current hardware audio path is a complete HTTP `POST /audio` upload; the browser text chat uses a WebSocket where available and falls back to HTTP.
+The microphone recording is still captured and transcribed as a complete utterance; it is uploaded as binary frames over authenticated `/ws/voice`, not streamed while the user is speaking. The reply is streamed: AI text is synthesized one sentence at a time and PCM chunks are played while they arrive. If the voice WebSocket cannot be established or the upload cannot complete, the firmware retains the HTTP `/audio` and `/tts` fallback. The existing browser text-chat WebSocket is separate.
 
 ### Repository map
 
@@ -72,22 +72,21 @@ The diagram is a logical summary, not a claim that audio is streamed continuousl
 ### Source-level call sequence
 
 1. `src/main.cpp` initializes the peripherals and calls `initNetwork()`. The main loop repeatedly calls `stateMachineUpdate()`.
-2. In `IDLE`, `src/app/state_machine.cpp` checks for RFID cards and `buttonIsDown()`. A button press passes through `WAKE_DETECTED` and `LISTENING`, then `RECORDING` calls `recordAudioWhilePressed()`.
+2. In `IDLE`, `src/app/state_machine.cpp` checks for RFID cards, button input, and wake-word detections. Push-to-talk passes through `WAKE_DETECTED` and `LISTENING`; a wake-word detection begins the existing bounded hands-free capture.
 3. `src/hardware/microphone.cpp` reads I2S microphone samples into a heap allocation. It stops when the button is released or the buffer reaches its maximum.
-4. The state machine calls `sendAudioToBackend()`. `src/backend_bridge.cpp` posts the captured bytes to `/audio` with `Content-Type: audio/pcm` and an ESP32 device identifier header.
-5. `backend/app/main.py` validates the content type and even byte length, then calls `transcribe_pcm()` in a worker thread. Transcription makes a mono, 16-bit, 16-kHz WAV container from the uploaded sample bytes and calls the cached `faster-whisper` model.
+4. The state machine calls `streamAudioToBackend()`. `src/backend_bridge.cpp` sends the complete captured PCM recording in binary frames over authenticated `/ws/voice`; if streaming is unavailable before upload completes, it falls back to HTTP `/audio`.
+5. `backend/app/main.py` validates the voice-stream protocol and even byte length, then calls `transcribe_pcm()` in a worker thread. Transcription makes a mono, 16-bit, 16-kHz WAV container from the uploaded sample bytes and calls the cached `faster-whisper` model.
 6. If a transcript exists, the backend first tries the deterministic `interpret_command()` rules from `mcp.py`. Supported operations call only registered handlers (`create_task`, `get_tasks`, `complete_task`, `update_task`, `delete_task`, `create_reminder`, `get_schedule`). If it is not a recognized command, the AI route may answer or select a declared tool when an AI API key is configured; otherwise the tutor returns its configuration/error response.
-7. The API returns JSON, including status and when available transcript, answer, and action. The firmware moves through `SENDING` and `SPEAKING`; it calls `/tts` for an answer, or plays success tones for a command result without an answer. Important events and failures use brief centered OLED notices, while the eye animation represents device states.
-8. The backend's `/tts` route cleans the answer for speech, Piper generates audio, and the backend normalizes sample rate to 16 kHz if necessary. The device checks the response format and streams even-numbered byte chunks to the speaker's I2S output.
+7. The voice WebSocket streams AI text deltas to sentence-level TTS, then sends sentence events and PCM audio chunks. The firmware queues chunks in PSRAM and a separate FreeRTOS task writes them to I2S as they arrive; HTTP fallback calls `/tts` for the complete answer.
 
 ## 3. Voice: capture, processing, and output
 
 ### Physical device input (ASR/STT)
 
-- **Interaction:** push-to-talk, not always-listening and not a wake-word implementation. The button is active-low (`INPUT_PULLUP`); recording continues while it is held.
+- **Interaction:** supports push-to-talk and the existing wake-word-triggered hands-free capture. The active-low button (`INPUT_PULLUP`) records while held; wake-word capture remains bounded by the existing recording limit. This change does not add follow-up listening.
 - **Hardware:** INMP441 microphone through I2S input; `I2S_NUM_0`; configured for mono/left-channel, 16-bit samples at 16,000 samples/second. Pin assignments are in `include/pins.h`.
 - **Recording cap:** the microphone code reserves `10 seconds × 16,000 samples/second × 2 bytes/sample = 320,000 bytes` maximum. Actual duration is determined by how long the button is held, up to that cap.
-- **Transport:** raw PCM sample bytes, not an uploaded WAV file. The firmware sends them in one HTTP POST to `/audio`, with `audio/pcm` content type.
+- **Transport:** raw PCM sample bytes, not an uploaded WAV file. The complete recording is uploaded in WebSocket binary frames to `/ws/voice`; `/audio` remains the HTTP fallback.
 - **Backend input checks:** non-PCM content type, empty input, and odd byte counts are rejected. The endpoint assumes the device samples are mono 16-bit PCM at 16 kHz; the request does not currently negotiate or carry a sample-rate field.
 - **Recognition:** `faster-whisper` is loaded lazily and cached, default model `base.en`, CPU device, `int8` compute, beam size 5, and VAD filtering. Backend code wraps the raw sample bytes in an in-memory WAV header declaring 1 channel, 2-byte samples, and 16 kHz. The model path is not a Whisper cloud API.
 - **Unavailable/no-speech cases:** if the recognition package cannot be imported, the backend returns an `accepted` response without a transcript. If it transcribes no words, it returns `transcribed` with an empty transcript. Neither is proof that the command was understood or executed.
@@ -102,9 +101,9 @@ The diagram is a logical summary, not a claim that audio is streamed continuousl
 ### Physical device output (TTS)
 
 1. The backend removes or flattens Markdown and other non-speech formatting with `clean_for_speech()`.
-2. Piper loads the configured local `.onnx` voice model (`PIPER_MODEL`, default path under `backend/models/`) and synthesizes speech. This is local TTS in the backend process, not TTS running on the ESP32.
-3. Backend output is validated as mono, signed 16-bit PCM; sample rate is converted to 16 kHz when needed. The HTTP response uses `audio/pcm` and `X-Audio-Sample-Rate: 16000`.
-4. The firmware accepts only a successful HTTP response with the expected content type, 16-kHz header, positive even byte length. It enables the MAX98357A amplifier, streams the audio in chunks to I2S TX (`I2S_NUM_1`), waits for DMA drain, and disables the amplifier.
+2. The configured Piper or Azure voice synthesizes each completed sentence. Piper runs locally in the backend; Azure is an online TTS option.
+3. Backend output is validated as mono, signed 16-bit PCM at 16 kHz. `/ws/voice` sends sentence events and binary PCM chunks as they are generated; the HTTP `/tts` fallback returns `audio/pcm` with `X-Audio-Sample-Rate: 16000`.
+4. The firmware stores incoming WebSocket chunks in PSRAM and a separate FreeRTOS task writes them to I2S TX (`I2S_NUM_1`) while more chunks arrive. It enables the MAX98357A amplifier, waits for DMA drain, and disables the amplifier. The logged first-sound time is measured at the first I2S write, not acoustically at the speaker.
 5. If TTS is not configured or playback fails, the firmware logs an error, shows a brief OLED notice, and uses tones as a fallback. The OLED otherwise shows state-driven rectangular eye animations.
 
 ### Browser voice is a separate path
@@ -127,12 +126,14 @@ The browser chat can read a displayed assistant message with the browser's `spee
 | `GET /health` | Basic backend liveness response. |
 | `POST /audio` | Accepts raw 16-bit PCM bytes; transcribes; routes a recognized command or question; returns structured JSON. |
 | `POST /tts` | Accepts text and returns Piper-generated `audio/pcm` with a 16-kHz header. |
+| `WS /ws/voice` | Authenticates the ESP32, receives a complete PCM recording, then streams sentence events and PCM reply chunks. |
 | `POST /chat` | Accepts text, tries command routing, then text tutor/fallback behavior. |
 | `POST /ask` | Direct text question to the configured AI tutor. |
 | `GET /tasks`, `POST /tasks`, `PATCH /tasks/{id}`, `DELETE /tasks/{id}` | Task CRUD-style routes used by the dashboard. |
 | `GET /mcp/tools`, `POST /mcp/call` | Lists and invokes registered backend tools. “MCP-enabled” here describes the repository's tool-style interface; do not claim a standards-compliant external MCP server unless separately demonstrated. |
 | `GET /memory`, `DELETE /memory` | Retrieves or clears text conversation history for a session key. |
 | `WS /ws` | Text chat transport and event responses; not the current ESP32 audio upload protocol. |
+| `WS /ws/voice` | Authenticated ESP32 voice protocol; input is whole-recording, while reply audio is streamed. |
 
 ## 5. Scope and readiness disclosures (answer these before a panel does)
 
@@ -148,7 +149,7 @@ The browser chat can read a displayed assistant message with the browser's `spee
 | Natural-language limits | Deterministic parser supports defined phrases and a small set of date words; dates are free-form text. | State supported commands and test utterances. Do not promise arbitrary phrasing, robust date/time interpretation, or perfect recognition. |
 | Device capture robustness | Microphone initialization return codes are not checked in `main.cpp`; there is a fixed capture cap and no device-side acoustic/noise quality guarantee. | Report the tested hardware and conditions; add negative/fault tests if claiming reliability. |
 | AI provider/model | Provider/model depend on environment variables; repository docs may refer to a different provider or model than current defaults. | Record actual provider/model/version and configuration date in the methods/results; do not infer it from old progress notes. |
-| Real-time language | Browser text chat can use WebSocket; ESP32 sends audio through an HTTP POST after recording. | Call it “push-to-talk request/response with WebSocket text updates,” not continuous streaming audio. |
+| Real-time voice | ESP32 sends the complete recording after capture over authenticated `/ws/voice`; the backend streams sentence-level speech back. HTTP `/audio` and `/tts` remain the fallback. | Do not describe microphone capture as streaming while the user speaks; only the generated reply is streamed. |
 | Results/evaluation | Source and tests do not establish participant count, ASR accuracy, response latency, satisfaction, or learning outcome improvement. | Complete and report a defined evaluation. No fabricated numbers or causal learning claims. |
 | External MCP standard | The code exposes a registered tool list and call endpoint, but no external MCP SDK/server transport is evident in the reviewed implementation. | Explain the implemented tool layer precisely; qualify or revise “MCP-enabled” based on adviser/technical definition. |
 
@@ -264,10 +265,10 @@ It separates interaction flow from device-specific input/output. This makes the 
 `IDLE` checks for RFID cards and a pressed button. The button path passes through `WAKE_DETECTED` and `LISTENING`, then `RECORDING` captures until release or buffer cap. `SENDING` keeps animating while the firmware uploads audio and waits for TTS; `SPEAKING` starts when the first audio chunk is written to the speaker. `ERROR` shows a temporary notice and glitching eyes before returning to `IDLE`.
 
 **23. Is there a wake word?**  
-No. The actual device interaction is push-to-talk. A wake-word field or UI label is not evidence that wake-word recognition runs.
+Yes. The firmware consumes wake-word detections to start hands-free capture. Streaming changes the backend reply path; it does not add follow-up listening.
 
 **24. How does the device communicate with the backend?**  
-Wi-Fi station mode with HTTP requests to configured backend URLs. Audio is posted to `/audio`; TTS text is posted to `/tts`; there is also a text `/chat` function. The ESP32 audio flow is not currently a streaming WebSocket.
+Wi-Fi station mode with an authenticated WebSocket for voice requests and streamed replies. The firmware sends the complete recording to `/ws/voice`; `/audio` plus `/tts` remain as an HTTP fallback, and `/chat` handles text commands. Microphone audio is not streamed while the user is speaking.
 
 **25. Why use FastAPI?**  
 It provides Python HTTP/WebSocket routes, request models, and a convenient environment for Python speech packages. The thesis should frame this as a fit for implementation requirements, not as proof that it is faster or better than alternatives without a comparison.

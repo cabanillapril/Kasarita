@@ -1,9 +1,11 @@
+import json
 import sqlite3
 import sys
 
 from fastapi.testclient import TestClient
 from types import ModuleType, SimpleNamespace
 import pytest
+from starlette.websockets import WebSocketDisconnect
 
 from app.main import app
 
@@ -47,7 +49,7 @@ def test_health_endpoint():
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
 
-def test_tts_endpoint_returns_16khz_pcm_and_logs_device_processing(monkeypatch, caplog):
+def test_tts_endpoint_returns_16khz_pcm_and_logs_only_request_timings(monkeypatch, caplog):
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_REQUIRE_AUTH", "true")
@@ -72,15 +74,15 @@ def test_tts_endpoint_returns_16khz_pcm_and_logs_device_processing(monkeypatch, 
     response = client.post(
         "/tts",
         json={"text": "Hello Kasarita"},
-        headers={"X-Device-Id": "esp32-s3"},
+        headers={"X-Device-Id": "esp32-s3", "X-Request-Id": "tts-test-1"},
     )
 
     assert response.status_code == 200
     assert response.headers["content-type"] == "audio/pcm"
     assert response.headers["x-audio-sample-rate"] == "16000"
     assert response.content == audio
-    assert "TTS started: device=esp32-s3" in caplog.text
-    assert "TTS completed: device=esp32-s3" in caplog.text
+    assert "voice_request id=tts-test-1" in caplog.text
+    assert "stt_ms=0 ai_ms=0 tts_ms=" in caplog.text
     assert "Hello Kasarita" not in caplog.text
 
 
@@ -507,13 +509,117 @@ def test_websocket_chat_creates_reminder_visible_in_rest_endpoint(tmp_path, monk
     assert reminders[0]["remind_at"] == "2030-11-10"
 
 
-def test_audio_endpoint_accepts_16_bit_pcm_and_logs_stt(monkeypatch, caplog):
+def test_authenticated_voice_websocket_streams_sentence_audio_without_logging_content(
+    monkeypatch,
+    caplog,
+):
+    import app.main as main
+
+    transcript = "How do I organize a long project?"
+    answer = "Start by listing the milestones. Then break each one into small tasks."
+    audio = b"\x01\x00" * 3000
+    monkeypatch.setenv("KASARITA_DEVICE_TOKEN", "test-device-token")
+    monkeypatch.setattr(main, "active_device_user", {"id": "voice-user", "email": None})
+    monkeypatch.setattr(main, "transcribe_pcm", lambda _: transcript)
+    monkeypatch.setattr(
+        main,
+        "get_audio_settings",
+        lambda _: {
+            "speaker_volume": 100,
+            "tts_voice": "en_US-hfc_female-medium.onnx",
+            "tts_rate": "normal",
+        },
+    )
+    monkeypatch.setattr(main, "synthesize_speech_pcm", lambda *_: audio)
+
+    async def route_message(
+        text,
+        user_id,
+        session_id,
+        source,
+        on_ai_text=None,
+        timings=None,
+    ):
+        assert text == transcript
+        assert user_id == "voice-user"
+        assert source == "device"
+        await on_ai_text("Start by listing the milestones. ")
+        await on_ai_text("Then break each one into small tasks.")
+        timings["ai_ms"] = 25
+        return {"status": "answered", "answer": answer}
+
+    monkeypatch.setattr(main, "route_conversation_message", route_message)
+    caplog.set_level("INFO", logger="uvicorn.error")
+    events = []
+    audio_chunks = []
+
+    with client.websocket_connect(
+        "/ws/voice",
+        headers={"X-Device-Token": "test-device-token"},
+    ) as websocket:
+        websocket.send_json({
+            "type": "start",
+            "request_id": "voice-test-1",
+        })
+        websocket.send_bytes(b"\x00\x00\x01\x00")
+        websocket.send_json({"type": "audio_end"})
+        while True:
+            message = websocket.receive()
+            if message.get("bytes") is not None:
+                audio_chunks.append(message["bytes"])
+                continue
+            event = json.loads(message["text"])
+            events.append(event)
+            if event["type"] == "complete":
+                break
+
+    assert [event["type"] for event in events] == [
+        "request_started",
+        "tts_start",
+        "sentence_start",
+        "sentence_end",
+        "sentence_start",
+        "sentence_end",
+        "tts_end",
+        "complete",
+    ]
+    assert [event["text"] for event in events if event["type"] == "sentence_start"] == [
+        "Start by listing the milestones.",
+        "Then break each one into small tasks.",
+    ]
+    assert len(audio_chunks) == 4
+    assert all(len(chunk) <= 4096 for chunk in audio_chunks)
+    assert b"".join(audio_chunks) == audio * 2
+    assert "voice_request id=voice-test-1" in caplog.text
+    assert "stt_ms=" in caplog.text
+    assert "ai_ms=25" in caplog.text
+    assert transcript not in caplog.text
+    assert answer not in caplog.text
+
+
+def test_voice_websocket_rejects_unauthenticated_connections(monkeypatch):
+    monkeypatch.delenv("KASARITA_DEVICE_TOKEN", raising=False)
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+
+    with pytest.raises(WebSocketDisconnect) as disconnected:
+        with client.websocket_connect("/ws/voice"):
+            pass
+
+    assert disconnected.value.code == 1008
+
+
+def test_audio_endpoint_logs_request_timings_without_transcript(monkeypatch, caplog):
     monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: None)
     caplog.set_level("INFO", logger="uvicorn.error")
     response = client.post(
         "/audio",
         content=b"\x00\x00\x01\x00",
-        headers={"Content-Type": "audio/pcm", "X-Device-Id": "dev-1"},
+        headers={
+            "Content-Type": "audio/pcm",
+            "X-Device-Id": "dev-1",
+            "X-Request-Id": "audio-test-1",
+        },
     )
     assert response.status_code == 200
     assert response.json() == {
@@ -525,9 +631,54 @@ def test_audio_endpoint_accepts_16_bit_pcm_and_logs_stt(monkeypatch, caplog):
         "action": None,
         "device_id": "dev-1",
     }
-    assert "Audio upload started: device=dev-1" in caplog.text
-    assert "STT started: device=dev-1 bytes=4" in caplog.text
-    assert "STT completed: device=dev-1" in caplog.text
+    assert caplog.text.count("voice_request id=audio-test-1") == 1
+    assert "stt_ms=" in caplog.text
+    assert "ai_ms=0" in caplog.text
+    assert "transcript" not in caplog.text
+
+
+def test_http_fallback_logs_one_combined_voice_timing(monkeypatch, caplog):
+    import app.main as main
+
+    request_id = "http-fallback-test-1"
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-1"})
+    monkeypatch.setattr(main, "transcribe_pcm", lambda audio_bytes: "spoken prompt")
+
+    async def fake_route(text, user_id, session_id, source, on_ai_text=None, timings=None):
+        timings["ai_ms"] = 23
+        return {"status": "answered", "answer": "Hello there."}
+
+    monkeypatch.setattr(main, "route_conversation_message", fake_route)
+    monkeypatch.setattr(
+        main,
+        "get_audio_settings",
+        lambda user_id: {
+            "speaker_volume": 100,
+            "tts_voice": "en_US-hfc_female-medium.onnx",
+        },
+    )
+    monkeypatch.setattr(main, "synthesize_speech_pcm", lambda *args: b"\x01\x00\x02\x00")
+    caplog.set_level("INFO", logger="uvicorn.error")
+    headers = {
+        "Content-Type": "audio/pcm",
+        "X-Request-Id": request_id,
+    }
+
+    audio_response = client.post("/audio", content=b"\x00\x00", headers=headers)
+    assert audio_response.status_code == 200
+    assert request_id not in caplog.text
+
+    tts_response = client.post(
+        "/tts",
+        json={"text": "Hello there."},
+        headers={"X-Request-Id": request_id},
+    )
+
+    assert tts_response.status_code == 200
+    assert caplog.text.count(f"voice_request id={request_id}") == 1
+    assert "ai_ms=23" in caplog.text
+    assert "stt_ms=" in caplog.text
+    assert "tts_ms=" in caplog.text
 
 
 def test_audio_endpoint_rejects_unknown_format():

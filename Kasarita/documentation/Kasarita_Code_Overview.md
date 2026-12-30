@@ -44,7 +44,7 @@ The device uses these states:
 4. Show short notices for important events and failures; timed notices return to the current eye animation.
 5. Play success or error tones and return to idle.
 
-### Wi-Fi and HTTP communication
+### Wi-Fi, HTTP, and WebSocket communication
 
 Files:
 
@@ -55,10 +55,12 @@ Important functions:
 
 - `initNetwork()` — connects the ESP32 to Wi-Fi.
 - `sendCommandToBackend()` — sends text commands to `/chat`.
-- `sendAudioToBackend()` — uploads raw microphone PCM data to `/audio`.
-- `speakTextWithBackend()` — requests speech from `/tts` and streams PCM audio to the speaker.
+- `streamAudioToBackend()` — uploads the complete captured PCM recording over authenticated `/ws/voice`, then plays streamed PCM chunks.
+- `sendAudioToBackend()` and `speakTextWithBackend()` — retain the `/audio` and `/tts` HTTP fallback.
 
-Audio is sent as `audio/pcm`. TTS responses must be mono, 16-bit, 16 kHz PCM.
+The WebSocket response streams AI text sentence-by-sentence through TTS and sends mono, 16-bit, 16 kHz PCM chunks. Firmware buffers chunks in PSRAM and a separate FreeRTOS task plays them. The HTTP fallback remains available if streaming cannot start.
+
+Implementation reference: [78/xiaozhi-esp32](https://github.com/78/xiaozhi-esp32). Kasarita uses its own protocol and keeps its existing firmware behavior rather than porting that project.
 
 ### Microphone recording
 
@@ -132,6 +134,7 @@ Important endpoints:
 | `POST /ask` | Sends a study question to the AI tutor |
 | `POST /audio` | Receives ESP32 audio and transcribes it |
 | `POST /tts` | Converts text into PCM speech |
+| `WebSocket /ws/voice` | Authenticated voice request: receives a complete PCM recording and streams sentence audio back |
 | `GET /tasks` | Lists saved tasks |
 | `POST /tasks` | Creates a task |
 | `PATCH /tasks/{id}` | Updates or completes a task |
@@ -445,15 +448,13 @@ Reusable UI components include:
 Button pressed
 → stateMachineUpdate()
 → recordAudioWhilePressed()
-→ sendAudioToBackend()
-→ POST /audio
+→ streamAudioToBackend()
+→ authenticated WebSocket /ws/voice (or HTTP /audio fallback)
 → transcribe_pcm()
 → interpret_command() or AI tutor
 → task/reminder operation or AI answer
-→ WebSocket broadcast
-→ ESP32 receives response
-→ POST /tts
-→ speaker plays generated PCM audio
+→ AI text deltas are synthesized sentence-by-sentence
+→ PCM chunks are queued in PSRAM and played by a separate task
 ```
 
 For the web application:

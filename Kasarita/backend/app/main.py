@@ -1,3 +1,4 @@
+import asyncio
 import io
 import logging
 import os
@@ -19,7 +20,7 @@ import httpx
 from pydantic import BaseModel, Field
 import json
 from starlette.concurrency import run_in_threadpool
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 from dotenv import load_dotenv
 from xml.sax.saxutils import escape
 from . import mcp as mcp_module
@@ -113,6 +114,7 @@ manager = ConnectionManager()
 pending_task_deletions: dict[str, dict[str, Any]] = {}
 pending_study_sessions: dict[str, dict[str, int]] = {}
 pending_voice_notes: set[str] = set()
+pending_http_voice_metrics: dict[str, dict[str, Any]] = {}
 # ─────────────────────────────────────────────────────────────────────────────
 
 app = FastAPI(title="Kasarita Backend", version="0.1.0")
@@ -224,6 +226,82 @@ async def request_ai_completion(base_url: str, payload: dict[str, Any]) -> dict[
     raise RuntimeError("AI response could not be completed.")
 
 
+async def request_ai_completion_stream(
+    base_url: str,
+    payload: dict[str, Any],
+    on_text_delta: Callable[[str], Awaitable[None]],
+) -> dict[str, Any]:
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY is not configured.")
+
+    request_payload = {**payload, "stream": True, "max_completion_tokens": 768}
+    request_payload.pop("max_tokens", None)
+    content_parts: list[str] = []
+    tool_calls: dict[int, dict[str, Any]] = {}
+    finish_reason = None
+
+    async with httpx.AsyncClient(timeout=45) as client:
+        async with client.stream(
+            "POST",
+            f"{base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json=request_payload,
+        ) as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    event = json.loads(data)
+                except json.JSONDecodeError as error:
+                    raise RuntimeError("AI provider returned an invalid stream event.") from error
+
+                choices = event.get("choices") or []
+                if not choices:
+                    continue
+                choice = choices[0]
+                delta = choice.get("delta") or {}
+                text_delta = delta.get("content")
+                if isinstance(text_delta, str) and text_delta:
+                    content_parts.append(text_delta)
+                    await on_text_delta(text_delta)
+
+                for tool_delta in delta.get("tool_calls") or []:
+                    index = tool_delta.get("index")
+                    if not isinstance(index, int):
+                        continue
+                    tool_call = tool_calls.setdefault(
+                        index,
+                        {
+                            "id": "",
+                            "type": "function",
+                            "function": {"name": "", "arguments": ""},
+                        },
+                    )
+                    if tool_delta.get("id"):
+                        tool_call["id"] += tool_delta["id"]
+                    function_delta = tool_delta.get("function") or {}
+                    tool_call["function"]["name"] += function_delta.get("name", "")
+                    tool_call["function"]["arguments"] += function_delta.get("arguments", "")
+
+                if choice.get("finish_reason") is not None:
+                    finish_reason = choice["finish_reason"]
+
+    if finish_reason is None:
+        raise RuntimeError("AI provider closed the stream before completing the response.")
+    return {
+        "finish_reason": finish_reason,
+        "message": {
+            "content": "".join(content_parts),
+            "tool_calls": [tool_calls[index] for index in sorted(tool_calls)],
+        },
+    }
+
+
 def ensure_terminal_punctuation(text: str) -> str:
     text = text.rstrip()
     if text and text[-1] not in ".!?":
@@ -274,7 +352,10 @@ async def _generate_voice_note_content(system_prompt: str, transcript: str, max_
             detail=f"The AI provider returned HTTP {error.response.status_code}.",
         ) from error
     except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as error:
-        logger.warning("Could not generate voice-note content: %s", error)
+        logger.warning(
+            "Could not generate voice-note content (%s)",
+            type(error).__name__,
+        )
         raise HTTPException(status_code=502, detail="Could not generate content from this voice note.") from error
 
     if not isinstance(content, str) or not content.strip():
@@ -713,8 +794,17 @@ def verify_user_chip(req: ChipRequest):
 
 @app.post("/tts")
 async def text_to_speech(req: TTSRequest, request: Request):
+    request_id = _request_id(request.headers.get("x-request-id"))
+    started_at = time.perf_counter()
     text = clean_for_speech(req.text)
     if not text:
+        logger.error("voice_request id=%s step=tts failed (empty_text)", request_id)
+        _finish_http_voice_log(
+            request_id,
+            0,
+            "error",
+            started_at,
+        )
         raise HTTPException(status_code=422, detail="Text must contain speakable content.")
 
     authorization = request.headers.get("authorization", "")
@@ -733,18 +823,22 @@ async def text_to_speech(req: TTSRequest, request: Request):
         and os.getenv("SUPABASE_URL")
         and os.getenv("SUPABASE_KEY")
     ):
+        logger.error("voice_request id=%s step=authentication failed", request_id)
+        _finish_http_voice_log(request_id, 0, "error", started_at)
         raise HTTPException(
             status_code=401,
             detail="Authenticate the ESP32 with an enrolled RFID card to use that account's audio settings.",
         )
-    user_id = (
-        current_user(request)["id"]
-        if has_authorization or has_device_user
-        else "local-user"
-    )
-    device_id = request.headers.get("x-device-id") or "unknown"
-    started_at = time.perf_counter()
-    logger.info("TTS started: device=%s", device_id)
+    try:
+        user_id = (
+            current_user(request)["id"]
+            if has_authorization or has_device_user
+            else "local-user"
+        )
+    except HTTPException:
+        logger.error("voice_request id=%s step=authentication failed", request_id)
+        _finish_http_voice_log(request_id, 0, "error", started_at)
+        raise
     try:
         settings = get_audio_settings(user_id)
         synthesis_args = [
@@ -758,37 +852,42 @@ async def text_to_speech(req: TTSRequest, request: Request):
         )
         pcm_audio = apply_speaker_volume(pcm_audio, settings["speaker_volume"])
     except TTSNotConfiguredError as error:
-        logger.warning(
-            "TTS unavailable: device=%s elapsed=%.2fs",
-            device_id,
-            time.perf_counter() - started_at,
+        elapsed_ms = round((time.perf_counter() - started_at) * 1000)
+        logger.error(
+            "voice_request id=%s step=tts failed (%s)",
+            request_id,
+            type(error).__name__,
         )
+        _finish_http_voice_log(request_id, elapsed_ms, "error", started_at)
         raise HTTPException(status_code=503, detail=str(error)) from error
     except ValueError as error:
-        logger.warning(
-            "TTS failed: device=%s elapsed=%.2fs",
-            device_id,
-            time.perf_counter() - started_at,
+        elapsed_ms = round((time.perf_counter() - started_at) * 1000)
+        logger.error(
+            "voice_request id=%s step=tts failed (%s)",
+            request_id,
+            type(error).__name__,
         )
+        _finish_http_voice_log(request_id, elapsed_ms, "error", started_at)
         raise HTTPException(status_code=503, detail=str(error)) from error
     except Exception as error:
-        logger.exception(
-            "TTS failed: device=%s elapsed=%.2fs",
-            device_id,
-            time.perf_counter() - started_at,
+        elapsed_ms = round((time.perf_counter() - started_at) * 1000)
+        logger.error(
+            "voice_request id=%s step=tts failed (%s)",
+            request_id,
+            type(error).__name__,
         )
+        _finish_http_voice_log(request_id, elapsed_ms, "error", started_at)
         raise HTTPException(status_code=500, detail="Speech synthesis failed; check backend logs.") from error
 
-    logger.info(
-        "TTS completed: device=%s elapsed=%.2fs pcm_bytes=%d",
-        device_id,
-        time.perf_counter() - started_at,
-        len(pcm_audio),
-    )
+    tts_ms = round((time.perf_counter() - started_at) * 1000)
+    _finish_http_voice_log(request_id, tts_ms, "completed", started_at)
     return Response(
         content=pcm_audio,
         media_type="audio/pcm",
-        headers={"X-Audio-Sample-Rate": str(TTS_SAMPLE_RATE)},
+        headers={
+            "X-Audio-Sample-Rate": str(TTS_SAMPLE_RATE),
+            "X-Request-Id": request_id,
+        },
     )
 
 def _format_tool_result(tool_name: str, arguments: dict[str, Any], result: Any) -> str:
@@ -948,13 +1047,13 @@ def _confirmation_value(text: str) -> Optional[bool]:
     normalized = re.sub(r"[.,!?]+", " ", text.strip().casefold())
     normalized = " ".join(normalized.split()).strip()
     if re.fullmatch(
-        r"(?:yes|yeah|yep|sure|confirm(?:ed)?|go ahead|do it|delete it|okay|oo|sige)"
+        r"(?:yes|yeah|yep|sure|confirm(?:ed)?|go ahead|do it|delete it|okay)"
         r"(?:\s+(?:please|delete it|go ahead))?",
         normalized,
     ):
         return True
     if re.fullmatch(
-        r"(?:no|no thanks|cancel|never\s+mind|nevermind|hindi|wag|huwag)"
+        r"(?:no|no thanks|cancel|never\s+mind|nevermind)"
         r"(?:\s+(?:please|keep it|cancel))?",
         normalized,
     ):
@@ -968,8 +1067,11 @@ def _remember_turn(session_id: str, user_id: str, text: str, answer: str) -> Non
     try:
         add_memory_message(session_id, "user", text, user_id=user_id)
         add_memory_message(session_id, "assistant", answer, user_id=user_id)
-    except Exception:
-        logger.exception("Could not save conversation memory for user %s", user_id)
+    except Exception as error:
+        logger.error(
+            "Could not save conversation memory (%s)",
+            type(error).__name__,
+        )
 
 
 def _make_tool_response(tool_name: str, arguments: dict[str, Any], result: Any) -> dict[str, Any]:
@@ -1020,9 +1122,17 @@ def _handle_tool_call(
         return {"status": "needs_clarification", "answer": str(error), "tool": tool_name}
     except (TypeError, ValueError, sqlite3.Error) as error:
         if isinstance(error, sqlite3.Error):
-            logger.exception("Tool %s failed for authenticated user %s", tool_name, user_id)
+            logger.error(
+                "Tool %s failed (%s)",
+                tool_name,
+                type(error).__name__,
+            )
         else:
-            logger.warning("Tool %s rejected arguments for authenticated user %s: %s", tool_name, user_id, error)
+            logger.warning(
+                "Tool %s rejected arguments (%s)",
+                tool_name,
+                type(error).__name__,
+            )
         if tool_name in {"create_task", "create_reminder"} and "storage" in str(error).casefold():
             answer = f"I couldn't save that task or reminder: {error}"
         else:
@@ -1052,6 +1162,8 @@ async def route_conversation_message(
     user_id: str,
     session_id: str,
     source: str = "web",
+    on_ai_text: Optional[Callable[[str], Awaitable[None]]] = None,
+    timings: Optional[dict[str, int]] = None,
 ) -> dict[str, Any]:
     pending = pending_task_deletions.get(user_id)
     if pending and pending.get("mode") == "confirm":
@@ -1111,9 +1223,9 @@ async def route_conversation_message(
             if task["id"] in pending["task_ids"]
         ]
         normalized = text.strip().casefold()
-        if normalized in {"first", "the first one", "una", "yung una"} and pending["task_ids"]:
+        if normalized in {"first", "the first one"} and pending["task_ids"]:
             candidates = resolve_task_candidates(pending["task_ids"][0], user_id)
-        elif normalized in {"second", "the second one", "pangalawa", "yung pangalawa"} and len(pending["task_ids"]) > 1:
+        elif normalized in {"second", "the second one"} and len(pending["task_ids"]) > 1:
             candidates = resolve_task_candidates(pending["task_ids"][1], user_id)
         if len(candidates) == 1:
             pending_task_deletions[user_id] = {
@@ -1293,7 +1405,21 @@ async def route_conversation_message(
             "max_completion_tokens": 512,
         }
         try:
-            choice = await request_ai_completion(base_url, payload)
+            ai_started_at = time.perf_counter()
+            try:
+                if on_ai_text is None:
+                    choice = await request_ai_completion(base_url, payload)
+                else:
+                    choice = await request_ai_completion_stream(
+                        base_url,
+                        payload,
+                        on_ai_text,
+                    )
+            finally:
+                if timings is not None:
+                    timings["ai_ms"] = round(
+                        (time.perf_counter() - ai_started_at) * 1000
+                    )
             message = choice["message"]
             tool_calls = message.get("tool_calls") or []
             if tool_calls:
@@ -1318,27 +1444,19 @@ async def route_conversation_message(
                 return {"status": "answered", "answer": answer}
             raise ValueError("AI returned neither a reply nor a tool call.")
         except httpx.HTTPStatusError as error:
-            try:
-                body = error.response.json()
-            except ValueError:
-                body = {}
-            provider_error = body.get("error") if isinstance(body, dict) else None
-            if isinstance(provider_error, dict):
-                detail = provider_error.get("message") or provider_error.get("code")
-            elif isinstance(provider_error, str):
-                detail = provider_error
-            else:
-                detail = "No structured provider error detail."
-            if not isinstance(detail, str):
-                detail = "No structured provider error detail."
-            logger.exception(
-                "AI conversation routing failed for user %s (provider HTTP %s): %s",
-                user_id,
+            logger.error(
+                "AI conversation routing failed (provider HTTP %s)",
                 error.response.status_code,
-                detail.replace("\n", " ")[:500],
             )
-        except Exception:
-            logger.exception("AI conversation routing failed for user %s", user_id)
+            if on_ai_text is not None:
+                raise
+        except Exception as error:
+            logger.error(
+                "AI conversation routing failed (%s)",
+                type(error).__name__,
+            )
+            if on_ai_text is not None:
+                raise
 
     fallback_command = interpret_command(text)
     if fallback_command:
@@ -1352,6 +1470,323 @@ async def route_conversation_message(
             "answer": "The AI tutor is not configured. Set OPENAI_API_KEY in the backend environment.",
         }
     return {"status": "error", "answer": "The AI assistant is unavailable right now. Please try again later."}
+
+
+def _authenticated_websocket_user(websocket: WebSocket) -> dict[str, Any]:
+    if has_valid_device_token(websocket):
+        return current_user(websocket)
+
+    authorization = websocket.headers.get("authorization", "")
+    if not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Authentication is required.")
+
+    token = authorization.split(" ", 1)[1].strip()
+    session = chip_auth_sessions.get(token)
+    if session and session["expires_at"] > time.time():
+        return session["user"]
+    if session:
+        chip_auth_sessions.pop(token, None)
+
+    if not os.getenv("SUPABASE_URL") or not os.getenv("SUPABASE_KEY"):
+        raise HTTPException(status_code=401, detail="Authentication is required.")
+    return current_user(websocket)
+
+
+def _request_id(value: Any) -> str:
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,48}", value):
+        return value
+    return secrets.token_hex(12)
+
+
+def _log_voice_request(
+    request_id: str,
+    timings: dict[str, int],
+    total_ms: int,
+    status: str,
+) -> None:
+    logger.info(
+        "voice_request id=%s stt_ms=%d ai_ms=%d tts_ms=%d total_ms=%d status=%s",
+        request_id,
+        timings.get("stt_ms", 0),
+        timings.get("ai_ms", 0),
+        timings.get("tts_ms", 0),
+        total_ms,
+        status,
+    )
+
+
+def _defer_http_voice_log(
+    request_id: str,
+    timings: dict[str, int],
+    request_started_at: float,
+    status: str,
+) -> None:
+    now = time.perf_counter()
+    expired_ids = [
+        key for key, value in pending_http_voice_metrics.items()
+        if now - value["stored_at"] > 300
+    ]
+    for key in expired_ids:
+        pending_http_voice_metrics.pop(key, None)
+    while len(pending_http_voice_metrics) >= 128:
+        pending_http_voice_metrics.pop(next(iter(pending_http_voice_metrics)))
+    pending_http_voice_metrics[request_id] = {
+        "timings": dict(timings),
+        "request_started_at": request_started_at,
+        "status": status,
+        "stored_at": now,
+    }
+
+
+def _finish_http_voice_log(
+    request_id: str,
+    tts_ms: int,
+    status: str,
+    tts_started_at: float,
+) -> None:
+    metrics = pending_http_voice_metrics.pop(request_id, None)
+    timings = metrics["timings"] if metrics else {"stt_ms": 0, "ai_ms": 0}
+    timings["tts_ms"] = tts_ms
+    request_started_at = (
+        metrics["request_started_at"] if metrics else tts_started_at
+    )
+    total_ms = round((time.perf_counter() - request_started_at) * 1000)
+    _log_voice_request(request_id, timings, total_ms, status)
+
+
+def _complete_sentences(text: str) -> tuple[list[str], str]:
+    sentences = []
+    remaining = text
+    while True:
+        match = re.search(r"[.!?](?:[\"')\]]?)(?:\s+)", remaining)
+        if match is None:
+            break
+        sentence = remaining[:match.end()].strip()
+        if sentence:
+            sentences.append(sentence)
+        remaining = remaining[match.end():]
+    return sentences, remaining
+
+
+@app.websocket("/ws/voice")
+async def voice_websocket_endpoint(websocket: WebSocket):
+    request_id = secrets.token_hex(12)
+    request_started_at = time.perf_counter()
+    timings = {"stt_ms": 0, "ai_ms": 0, "tts_ms": 0}
+    outcome = "error"
+    error_step = "authentication"
+    tts_task: Optional[asyncio.Task[None]] = None
+    tts_started_at: Optional[float] = None
+
+    try:
+        user = _authenticated_websocket_user(websocket)
+    except HTTPException:
+        logger.error("voice_request id=%s step=authentication failed", request_id)
+        _log_voice_request(
+            request_id,
+            timings,
+            round((time.perf_counter() - request_started_at) * 1000),
+            "error",
+        )
+        await websocket.close(code=1008, reason="Authentication required.")
+        return
+
+    await websocket.accept()
+    try:
+        error_step = "protocol"
+        start_message = await websocket.receive_json()
+        if not isinstance(start_message, dict) or start_message.get("type") != "start":
+            raise ValueError("Expected a start message.")
+
+        request_id = _request_id(start_message.get("request_id"))
+        audio = bytearray()
+        audio_ended = False
+        while not audio_ended:
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                raise WebSocketDisconnect(message.get("code", 1000))
+            if message.get("bytes") is not None:
+                audio.extend(message["bytes"])
+                if len(audio) > 320000:
+                    raise ValueError("Audio exceeds the 10-second capture limit.")
+                continue
+            text_message = message.get("text")
+            if text_message is None:
+                continue
+            control = json.loads(text_message)
+            if isinstance(control, dict) and control.get("type") == "audio_end":
+                audio_ended = True
+            else:
+                raise ValueError("Unexpected voice-stream control message.")
+
+        if not audio or len(audio) % 2:
+            raise ValueError("Audio must contain non-empty 16-bit PCM samples.")
+
+        await websocket.send_json({"type": "request_started", "request_id": request_id})
+        error_step = "stt"
+        started_at = time.perf_counter()
+        try:
+            transcript = await run_in_threadpool(transcribe_pcm, bytes(audio))
+        finally:
+            timings["stt_ms"] = round((time.perf_counter() - started_at) * 1000)
+        if transcript is None:
+            raise RuntimeError("Speech recognition is not configured.")
+        if not transcript:
+            outcome = "no_speech"
+            await websocket.send_json({"type": "complete", "status": outcome})
+            return
+
+        error_step = "tts"
+        settings = await run_in_threadpool(get_audio_settings, user["id"])
+        sentence_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+        ai_text_received = False
+        sentence_index = 0
+
+        async def on_ai_text(delta: str) -> None:
+            nonlocal ai_text_received
+            ai_text_received = True
+            await sentence_queue.put(delta)
+
+        async def synthesize_and_send(sentence: str) -> None:
+            nonlocal tts_started_at, sentence_index
+            spoken = clean_for_speech(sentence).strip()
+            if not spoken:
+                return
+            spoken = ensure_terminal_punctuation(spoken)
+            if tts_started_at is None:
+                tts_started_at = time.perf_counter()
+                await websocket.send_json({
+                    "type": "tts_start",
+                    "sample_rate": TTS_SAMPLE_RATE,
+                    "channels": 1,
+                    "encoding": "pcm_s16le",
+                })
+            sentence_index += 1
+            await websocket.send_json({
+                "type": "sentence_start",
+                "index": sentence_index,
+                "text": spoken,
+            })
+            pcm_audio = await run_in_threadpool(
+                synthesize_speech_pcm,
+                spoken,
+                settings["tts_voice"],
+                settings.get("tts_rate", DEFAULT_TTS_RATE),
+            )
+            pcm_audio = await run_in_threadpool(
+                apply_speaker_volume,
+                pcm_audio,
+                settings["speaker_volume"],
+            )
+            if not pcm_audio or len(pcm_audio) % 2:
+                raise RuntimeError("TTS returned invalid PCM audio.")
+            for offset in range(0, len(pcm_audio), 4096):
+                chunk = pcm_audio[offset:offset + 4096]
+                if len(chunk) % 2:
+                    chunk = chunk[:-1]
+                if chunk:
+                    await websocket.send_bytes(chunk)
+            await websocket.send_json({
+                "type": "sentence_end",
+                "index": sentence_index,
+            })
+
+        async def stream_sentences() -> None:
+            pending = ""
+            while True:
+                delta = await sentence_queue.get()
+                if delta is None:
+                    break
+                pending += delta
+                sentences, pending = _complete_sentences(pending)
+                for sentence in sentences:
+                    await synthesize_and_send(sentence)
+            if pending.strip():
+                await synthesize_and_send(pending)
+            if tts_started_at is not None:
+                await websocket.send_json({"type": "tts_end"})
+
+        tts_task = asyncio.create_task(stream_sentences())
+        error_step = "ai"
+        result = await route_conversation_message(
+            transcript,
+            user["id"],
+            start_message.get("session_id") or user["id"],
+            source="device",
+            on_ai_text=on_ai_text,
+            timings=timings,
+        )
+        if not ai_text_received and result.get("answer"):
+            await sentence_queue.put(result["answer"])
+        await sentence_queue.put(None)
+        error_step = "tts"
+        await tts_task
+        timings["tts_ms"] = (
+            round((time.perf_counter() - tts_started_at) * 1000)
+            if tts_started_at is not None else 0
+        )
+        outcome = str(result.get("status", "answered"))
+        await websocket.send_json({
+            "type": "complete",
+            "status": outcome,
+            "has_audio": sentence_index > 0,
+            "request_id": request_id,
+        })
+    except WebSocketDisconnect:
+        outcome = "disconnected"
+        if tts_task is not None and not tts_task.done():
+            tts_task.cancel()
+            try:
+                await tts_task
+            except asyncio.CancelledError:
+                pass
+        raise
+    except Exception as error:
+        if tts_task is not None:
+            if not tts_task.done():
+                tts_task.cancel()
+                try:
+                    await tts_task
+                except asyncio.CancelledError:
+                    pass
+            elif not tts_task.cancelled():
+                task_error = tts_task.exception()
+                if task_error is not None and error_step != "tts":
+                    logger.error(
+                        "voice_request id=%s step=tts failed (%s)",
+                        request_id,
+                        type(task_error).__name__,
+                    )
+        logger.error(
+            "voice_request id=%s step=%s failed (%s)",
+            request_id,
+            error_step,
+            type(error).__name__,
+        )
+        try:
+            await websocket.send_json({
+                "type": "error",
+                "step": error_step,
+                "message": "The voice request could not be completed.",
+                "request_id": request_id,
+            })
+        except (RuntimeError, WebSocketDisconnect):
+            pass
+    finally:
+        total_ms = round((time.perf_counter() - request_started_at) * 1000)
+        if tts_started_at is not None and timings["tts_ms"] == 0:
+            timings["tts_ms"] = round(
+                (time.perf_counter() - tts_started_at) * 1000
+            )
+        logger.info(
+            "voice_request id=%s stt_ms=%d ai_ms=%d tts_ms=%d total_ms=%d status=%s",
+            request_id,
+            timings["stt_ms"],
+            timings["ai_ms"],
+            timings["tts_ms"],
+            total_ms,
+            outcome,
+        )
 
 
 @app.post("/chat", response_model=ChatResponse)
@@ -1562,10 +1997,30 @@ async def generate_voice_note_reviewer_endpoint(note_id: str, request: Request):
 
 @app.post("/audio", response_model=AudioResponse)
 async def audio(request: Request):
-    user = current_user(request)
+    request_id = _request_id(request.headers.get("x-request-id"))
+    request_started_at = time.perf_counter()
+    timings = {"stt_ms": 0, "ai_ms": 0, "tts_ms": 0}
+    try:
+        user = current_user(request)
+    except HTTPException:
+        logger.error("voice_request id=%s step=authentication failed", request_id)
+        _log_voice_request(
+            request_id,
+            timings,
+            round((time.perf_counter() - request_started_at) * 1000),
+            "error",
+        )
+        raise
     device_id = request.headers.get("x-device-id") or "unknown"
     content_type = request.headers.get("content-type", "")
     if content_type.split(";", 1)[0].lower() != "audio/pcm":
+        logger.error("voice_request id=%s step=protocol failed", request_id)
+        _log_voice_request(
+            request_id,
+            timings,
+            round((time.perf_counter() - request_started_at) * 1000),
+            "error",
+        )
         return AudioResponse(
             status="error",
             message="Expected audio/pcm audio data.",
@@ -1573,9 +2028,15 @@ async def audio(request: Request):
             device_id=device_id,
         )
 
-    logger.info("Audio upload started: device=%s", device_id)
     audio_bytes = await request.body()
     if not audio_bytes or len(audio_bytes) % 2:
+        logger.error("voice_request id=%s step=stt failed (invalid_audio)", request_id)
+        _log_voice_request(
+            request_id,
+            timings,
+            round((time.perf_counter() - request_started_at) * 1000),
+            "error",
+        )
         return AudioResponse(
             status="error",
             message="Audio must contain non-empty 16-bit PCM samples.",
@@ -1584,33 +2045,35 @@ async def audio(request: Request):
         )
 
     started_at = time.perf_counter()
-    logger.info("STT started: device=%s bytes=%d", device_id, len(audio_bytes))
     try:
         transcript = await run_in_threadpool(transcribe_pcm, audio_bytes)
     except Exception as error:
-        logger.exception(
-            "STT failed: device=%s elapsed=%.2fs",
-            device_id,
-            time.perf_counter() - started_at,
+        timings["stt_ms"] = round((time.perf_counter() - started_at) * 1000)
+        logger.error(
+            "voice_request id=%s step=stt failed (%s)",
+            request_id,
+            type(error).__name__,
+        )
+        _log_voice_request(
+            request_id,
+            timings,
+            round((time.perf_counter() - request_started_at) * 1000),
+            "error",
         )
         return AudioResponse(
             status="error",
-            message=f"Speech recognition failed: {error}",
+            message="Speech recognition failed.",
             bytes_received=len(audio_bytes),
             device_id=device_id,
         )
-    stt_result = (
-        "unavailable" if transcript is None
-        else "no speech" if not transcript
-        else "transcript ready"
-    )
-    logger.info(
-        "STT completed: device=%s elapsed=%.2fs result=%s",
-        device_id,
-        time.perf_counter() - started_at,
-        stt_result,
-    )
+    timings["stt_ms"] = round((time.perf_counter() - started_at) * 1000)
     if transcript is None:
+        _log_voice_request(
+            request_id,
+            timings,
+            round((time.perf_counter() - request_started_at) * 1000),
+            "unavailable",
+        )
         return AudioResponse(
             status="accepted",
             message="Audio received; speech recognition is not configured.",
@@ -1619,6 +2082,12 @@ async def audio(request: Request):
         )
 
     if not transcript:
+        _log_voice_request(
+            request_id,
+            timings,
+            round((time.perf_counter() - request_started_at) * 1000),
+            "no_speech",
+        )
         return AudioResponse(
             status="transcribed",
             message="No speech was detected.",
@@ -1631,6 +2100,12 @@ async def audio(request: Request):
     is_voice_note_request, note_text = _parse_voice_note_request(transcript)
     if is_voice_note_request:
         if not note_text:
+            _defer_http_voice_log(
+                request_id,
+                timings,
+                request_started_at,
+                "needs_clarification",
+            )
             return AudioResponse(
                 status="error",
                 message="Please say what you want to save after the voice-note phrase.",
@@ -1642,7 +2117,11 @@ async def audio(request: Request):
         try:
             note = save_voice_note(user["id"], note_text)
         except (ValueError, sqlite3.Error) as error:
-            logger.warning("Could not save an ESP32 voice note for user %s: %s", user["id"], error)
+            logger.warning(
+                "Could not save an ESP32 voice note (%s)",
+                type(error).__name__,
+            )
+            _defer_http_voice_log(request_id, timings, request_started_at, "error")
             return AudioResponse(
                 status="error",
                 message=f"Could not save the voice note: {error}",
@@ -1651,6 +2130,7 @@ async def audio(request: Request):
                 answer="I couldn't save that voice note. Please try again.",
                 device_id=request.headers.get("x-device-id"),
             )
+        _defer_http_voice_log(request_id, timings, request_started_at, "note_saved")
         return AudioResponse(
             status="note_saved",
             message="Voice note saved.",
@@ -1662,9 +2142,18 @@ async def audio(request: Request):
         )
 
     device_source = "device" if has_valid_device_token(request) else "web"
-    result = await route_conversation_message(transcript, user["id"], user["id"], device_source)
+    result = await route_conversation_message(
+        transcript,
+        user["id"],
+        user["id"],
+        device_source,
+        timings=timings,
+    )
     answer = result["answer"]
     audio_status = "answered" if result["status"] == "needs_clarification" else result["status"]
+    if result["status"] == "error":
+        logger.error("voice_request id=%s step=ai failed", request_id)
+    _defer_http_voice_log(request_id, timings, request_started_at, audio_status)
     resp = AudioResponse(
         status=audio_status,
         message=answer,

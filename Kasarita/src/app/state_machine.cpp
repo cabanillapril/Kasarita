@@ -12,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include <atomic>
 #include <string.h>
 
 namespace {
@@ -62,6 +63,7 @@ struct VoiceTaskResult
     bool speechSucceeded;
     String response;
     String error;
+    String errorStep;
 
     VoiceTaskResult()
         : kind(VoiceTaskKind::NONE),
@@ -80,6 +82,10 @@ bool voiceTaskRunning = false;
 int16_t* voiceTaskAudio = nullptr;
 size_t voiceTaskAudioBytes = 0;
 VoiceTaskResult voiceTaskResult;
+String activeVoiceRequestId;
+uint32_t activeVoiceRequestStartedAt = 0;
+std::atomic<bool> measureVoiceFirstSound{false};
+std::atomic<bool> firstVoiceSoundLogged{false};
 
 void releaseRecordedAudio()
 {
@@ -107,6 +113,14 @@ const char* stateName(State state)
 
 void notifyVoicePlaybackStarted()
 {
+    if (measureVoiceFirstSound.load(std::memory_order_acquire) &&
+        !firstVoiceSoundLogged.exchange(true, std::memory_order_acq_rel)) {
+        Serial.printf(
+            "Voice request %s time_to_first_sound_ms=%lu\n",
+            activeVoiceRequestId.c_str(),
+            static_cast<unsigned long>(millis() - activeVoiceRequestStartedAt)
+        );
+    }
     Serial.println("TTS playback started.");
     const VoiceTaskEvent event = VoiceTaskEvent::PLAYBACK_STARTED;
     xQueueSend(voiceTaskEvents, &event, portMAX_DELAY);
@@ -122,6 +136,7 @@ void voiceTaskWorker(void*)
                       : "send audio");
 
     if (activeVoiceTask == VoiceTaskKind::BUFFER_WARNING) {
+        measureVoiceFirstSound.store(false, std::memory_order_release);
         result.speechAttempted = true;
         result.speechSucceeded = speakTextWithBackend(
             "I couldn't store more audio, so I'll send what I captured.",
@@ -129,27 +144,72 @@ void voiceTaskWorker(void*)
             notifyVoicePlaybackStarted
         );
     } else if (activeVoiceTask == VoiceTaskKind::SEND_AUDIO) {
-        result.uploadSucceeded = sendAudioToBackend(
+        activeVoiceRequestId = createVoiceRequestId();
+        activeVoiceRequestStartedAt = millis();
+        firstVoiceSoundLogged.store(false, std::memory_order_release);
+        measureVoiceFirstSound.store(true, std::memory_order_release);
+
+        String errorStep;
+        const VoiceStreamResult streamResult = streamAudioToBackend(
             voiceTaskAudio,
             voiceTaskAudioBytes,
+            activeVoiceRequestId,
             result.response,
-            result.hasAnswer
+            result.hasAnswer,
+            errorStep,
+            notifyVoicePlaybackStarted
         );
+        if (streamResult == VoiceStreamResult::COMPLETED) {
+            result.uploadSucceeded = true;
+            result.speechAttempted = result.hasAnswer;
+            result.speechSucceeded = result.hasAnswer;
+        } else if (streamResult == VoiceStreamResult::UNAVAILABLE) {
+            Serial.printf(
+                "Voice request %s falling back to HTTP at step=%s\n",
+                activeVoiceRequestId.c_str(),
+                errorStep.c_str()
+            );
+            result.uploadSucceeded = sendAudioToBackend(
+                voiceTaskAudio,
+                voiceTaskAudioBytes,
+                activeVoiceRequestId,
+                result.response,
+                result.hasAnswer
+            );
+            if (!result.uploadSucceeded) {
+                result.errorStep = "http_audio";
+            }
+            if (result.uploadSucceeded && result.hasAnswer) {
+                result.speechAttempted = true;
+                result.speechSucceeded = speakTextWithBackend(
+                    result.response,
+                    result.error,
+                    notifyVoicePlaybackStarted,
+                    activeVoiceRequestId
+                );
+                if (!result.speechSucceeded) {
+                    result.errorStep = "http_tts";
+                }
+            }
+        } else {
+            result.errorStep = errorStep;
+            result.response = "Voice stream failed";
+        }
+
         if (voiceTaskAudio != nullptr) {
             heap_caps_free(voiceTaskAudio);
             voiceTaskAudio = nullptr;
             voiceTaskAudioBytes = 0;
         }
 
-        if (result.uploadSucceeded && result.hasAnswer) {
-            result.speechAttempted = true;
-            Serial.println("Audio answered; requesting spoken response.");
-            result.speechSucceeded = speakTextWithBackend(
-                result.response,
-                result.error,
-                notifyVoicePlaybackStarted
+        if (measureVoiceFirstSound.load(std::memory_order_acquire) &&
+            !firstVoiceSoundLogged.exchange(true, std::memory_order_acq_rel)) {
+            Serial.printf(
+                "Voice request %s time_to_first_sound_ms=unavailable\n",
+                activeVoiceRequestId.c_str()
             );
         }
+        measureVoiceFirstSound.store(false, std::memory_order_release);
     }
 
     Serial.printf("Voice task complete: upload=%s answer=%s speech=%s\n",
@@ -396,8 +456,12 @@ void handleVoiceTaskEvents()
             if (!voiceTaskResult.uploadSucceeded) {
                 enterState(ERROR);
                 displayNotification("Could not send audio", 1000);
-                Serial.print("Audio request failed: ");
-                Serial.println(voiceTaskResult.response);
+                Serial.printf(
+                    "Voice request failed at step=%s\n",
+                    voiceTaskResult.errorStep.isEmpty()
+                        ? "upload"
+                        : voiceTaskResult.errorStep.c_str()
+                );
                 playErrorTone();
             } else if (voiceTaskResult.hasAnswer &&
                        !voiceTaskResult.speechSucceeded) {

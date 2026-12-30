@@ -39,6 +39,22 @@ def test_fallback_phrase_set_pass_rate(monkeypatch, capsys):
     assert mcp.interpret_command("I need to understand recursion") is None
 
 
+def test_voice_command_fallbacks_are_english_only():
+    for phrase in (
+        "magdagdag ng Math task homework bukas",
+        "pakita ang tasks ko",
+        "simulan ang study session sa Math",
+        "i-pause muna ang timer",
+        "paalalahanan mo ako na magpasa ng assignment bukas",
+    ):
+        assert mcp.interpret_command(phrase) is None
+
+    assert main._confirmation_value("sige") is None
+    assert main._confirmation_value("hindi") is None
+    assert main._confirmation_value("yes") is True
+    assert main._confirmation_value("no") is False
+
+
 def test_pause_request_is_not_routed_to_stop_before_one_minute(tmp_path, monkeypatch):
     configure_local_database(tmp_path, monkeypatch)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")

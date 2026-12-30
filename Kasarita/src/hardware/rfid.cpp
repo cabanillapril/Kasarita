@@ -32,8 +32,6 @@ RfidReadStatus rfidReadUid(String& uid)
         uid += String(reader.uid.uidByte[index], HEX);
     }
     uid.toUpperCase();
-    Serial.print("RFID UID detected: ");
-    Serial.println(uid);
     reader.PICC_HaltA();
     reader.PCD_StopCrypto1();
     return RfidReadStatus::READ;
