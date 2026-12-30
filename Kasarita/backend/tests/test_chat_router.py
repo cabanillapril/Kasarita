@@ -135,31 +135,23 @@ def test_chat_requests_subject_and_keeps_custom_duration(tmp_path, monkeypatch):
     mcp.cancel_study_session("student-1", session["id"])
 
 
-def test_audio_subject_clarification_is_successful_and_keeps_custom_duration(tmp_path, monkeypatch):
+def test_audio_study_timer_commands_are_disabled_on_device(tmp_path, monkeypatch):
     configure_local_database(tmp_path, monkeypatch)
     main.pending_study_sessions.pop("student-1", None)
     monkeypatch.setenv("KASARITA_DEVICE_TOKEN", "test-device-token")
-    transcripts = iter(("start a 5 minute study session", "Database"))
-    monkeypatch.setattr(main, "transcribe_pcm", lambda audio_bytes: next(transcripts))
+    monkeypatch.setattr(main, "transcribe_pcm", lambda audio_bytes, *args: "start a 5 minute study session")
     headers = {
         "Content-Type": "audio/pcm",
         "X-Device-Id": "esp32-s3",
         "X-Device-Token": "test-device-token",
     }
 
-    clarification = client.post("/audio", content=b"\x00\x00", headers=headers)
-    started = client.post("/audio", content=b"\x00\x00", headers=headers)
+    response = client.post("/audio", content=b"\x00\x00", headers=headers)
 
-    assert clarification.status_code == 200
-    assert clarification.json()["status"] == "answered"
-    assert "5-minute session" in clarification.json()["answer"]
-    assert started.status_code == 200
-    assert started.json()["status"] == "action_completed"
-    assert started.json()["answer"] == "I started a 5-minute study session for Database."
-    session = mcp.get_open_study_session("student-1")
-    assert session["duration_minutes"] == 5
-    assert session["source"] == "device"
-    mcp.cancel_study_session("student-1", session["id"])
+    assert response.status_code == 200
+    assert response.json()["status"] == "answered"
+    assert response.json()["answer"] == "Study timer controls are available in the web app."
+    assert mcp.get_open_study_session("student-1") is None
 
 
 def test_typed_chat_and_audio_use_the_same_strict_tool_catalog(tmp_path, monkeypatch):
@@ -194,7 +186,7 @@ def test_typed_chat_and_audio_use_the_same_strict_tool_catalog(tmp_path, monkeyp
 
     monkeypatch.setattr(main, "request_ai_completion", fake_completion)
     question = "Can you summarize my recorded study time from the previous week?"
-    monkeypatch.setattr(main, "transcribe_pcm", lambda audio_bytes: question)
+    monkeypatch.setattr(main, "transcribe_pcm", lambda audio_bytes, *args: question)
 
     typed = client.post("/chat", json={"text": question})
     audio = client.post("/audio", content=b"\x00\x00\x01\x00", headers={"Content-Type": "audio/pcm"})

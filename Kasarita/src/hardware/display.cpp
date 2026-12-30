@@ -10,6 +10,7 @@
 namespace {
 constexpr bool HOLLOW_IDLE = true;   // true = Idle 2 (hollow arch)
 constexpr uint32_t FRAME_MS = 40;
+constexpr uint32_t IDLE_STATUS_MS = 1100;
 constexpr uint32_t SUCCESS_MS = 1500;
 constexpr float PI_F = 3.14159265f;
 
@@ -18,6 +19,9 @@ EyeAnimation current = EyeAnimation::IDLE;
 uint32_t startedAt = 0, nextFrameAt = 0, notificationUntil = 0;
 bool notificationVisible = false;
 String notificationText;
+String idleStatusText = "Tap your card";
+bool idleStatusVisible = false;
+uint32_t idleStatusUntil = 0;
 bool studyTimerVisible = false;
 uint32_t shownTimerSeconds = UINT32_MAX;
 String shownTimerSubject;
@@ -81,6 +85,21 @@ void bubbleDigit(int digit, int x, int y, int width, int height)
 void sparkle(int x, int y, int s) {
     display.drawFastHLine(x - s, y, 2 * s + 1, SSD1306_WHITE);
     display.drawFastVLine(x, y - s, 2 * s + 1, SSD1306_WHITE);
+}
+
+void drawTextScreen(const String& text)
+{
+    String line = text;
+    if (line.length() > 21) {
+        line = line.substring(0, 18) + "...";
+    }
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextWrap(false);
+    display.setCursor((128 - static_cast<int>(line.length()) * 6) / 2, 28);
+    display.print(line);
+    display.display();
 }
 
 // round glossy pupil with two catchlights
@@ -225,20 +244,10 @@ void drawEyes(uint32_t now) {
         }
     }
 
-    // Messages sit in a strip at the bottom so the eyes stay visible
-    if (notificationVisible) {
-        String line = notificationText;
-        if (line.length() > 20) line = line.substring(0, 17) + "...";
-        display.fillRect(0, 53, 128, 11, SSD1306_BLACK);
-        display.setTextSize(1);
-        display.setTextColor(SSD1306_WHITE);
-        display.setTextWrap(false);
-        display.setCursor((128 - static_cast<int>(line.length()) * 6) / 2, 55);
-        display.print(line);
-    }
     display.display();
 }
 
+// Retained for future display-only timer use; the ESP32 no longer syncs sessions.
 void drawStudyTimer(uint32_t remainingSeconds, const String& subject, bool paused)
 {
     const uint32_t elapsed = millis() - timerDisplayStartedAt;
@@ -352,7 +361,27 @@ void displayNotification(const String& text, uint32_t durationMs) {
     if (studyTimerVisible) {
         drawStudyTimer(shownTimerSeconds, shownTimerSubject, shownTimerPaused);
     } else {
-        drawEyes(millis());
+        idleStatusVisible = false;
+        drawTextScreen(notificationText);
+    }
+}
+
+void setIdleStatusText(const String& text)
+{
+    if (idleStatusText == text) {
+        return;
+    }
+    idleStatusText = text;
+    if (!studyTimerVisible && current == EyeAnimation::IDLE) {
+        idleStatusVisible = !idleStatusText.isEmpty() && !notificationVisible;
+        idleStatusUntil = millis() + IDLE_STATUS_MS;
+        if (idleStatusVisible) {
+            drawTextScreen(idleStatusText);
+        } else if (notificationVisible) {
+            drawTextScreen(notificationText);
+        } else {
+            drawEyes(millis());
+        }
     }
 }
 
@@ -381,11 +410,21 @@ void setEyeAnimation(EyeAnimation animation) {
     current = animation;
     startedAt = millis();
     nextFrameAt = startedAt + FRAME_MS;
+    idleStatusVisible = animation == EyeAnimation::IDLE &&
+        !idleStatusText.isEmpty() &&
+        !notificationVisible;
+    idleStatusUntil = startedAt + IDLE_STATUS_MS;
     if (animation == EyeAnimation::WAKE_DETECTED) {
         P[0] = 40;
         P[1] = 6;
     }
-    drawEyes(startedAt);
+    if (idleStatusVisible) {
+        drawTextScreen(idleStatusText);
+    } else if (notificationVisible) {
+        drawTextScreen(notificationText);
+    } else {
+        drawEyes(startedAt);
+    }
 }
 
 void updateEyeAnimation() {
@@ -404,8 +443,23 @@ void updateEyeAnimation() {
         return;
     }
     const uint32_t now = millis();
-    if (notificationVisible && static_cast<int32_t>(now - notificationUntil) >= 0) {
+    if (notificationVisible) {
+        if (static_cast<int32_t>(now - notificationUntil) < 0) {
+            return;
+        }
         notificationVisible = false;
+        nextFrameAt = now;
+        drawEyes(now);
+        return;
+    }
+    if (idleStatusVisible) {
+        if (static_cast<int32_t>(now - idleStatusUntil) < 0) {
+            return;
+        }
+        idleStatusVisible = false;
+        nextFrameAt = now;
+        drawEyes(now);
+        return;
     }
     if (current == EyeAnimation::SUCCESS && now - startedAt >= SUCCESS_MS) {
         setEyeAnimation(EyeAnimation::IDLE);

@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react'
 import { useApp } from '../context/store.jsx'
-import { Send, Bot, Info, User, Trash2, FileText } from 'lucide-react'
+import { Send, Info, User, Trash2, FileText } from 'lucide-react'
 import Modal from '../components/Modal.jsx'
 import VoiceNotes from './VoiceNotes.jsx'
 
@@ -28,7 +28,8 @@ export default function Chat() {
       <div className="page-header" style={{ marginBottom: 0, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
         <div className="page-title-group">
           <h1 style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-            <Bot color="var(--accent-violet)" /> Kasarita AI Companion
+            <img className="chat-title-logo" src="/kasarita_icon.png" alt="" aria-hidden="true" />
+            Kasarita AI Companion
           </h1>
           <p className="page-subtitle">
             Converse with Kasarita
@@ -65,7 +66,12 @@ export default function Chat() {
         <div className="chat-messages" data-tour="chat-messages">
           {messages.length === 0 ? (
             <div style={{ textAlign: 'center', margin: 'auto', color: 'var(--text-muted)' }}>
-              <Bot size={48} color="var(--accent-violet)" style={{ marginBottom: '1rem' }} />
+              <img
+                className="chat-empty-logo"
+                src="/kasarita_icon.png"
+                alt=""
+                aria-hidden="true"
+              />
               <h3>Start a conversation with Kasarita</h3>
               <p style={{ fontSize: '0.9rem', marginTop: '0.4rem' }}>
                 Press the physical button on your ESP32 to speak, or type a question or task below!
@@ -79,7 +85,7 @@ export default function Chat() {
                     {msg.role === 'assistant' ? (
                       <span className="chat-sender-logo">
                         <span className="logo-icon chat-sender-logo-icon">
-                          <Bot size={14} aria-hidden="true" />
+                          <img className="brand-mark" src="/kasarita_icon.png" alt="" aria-hidden="true" />
                         </span>
                         <span>Kasarita</span>
                       </span>

@@ -4,21 +4,26 @@ import json
 import sqlite3
 import httpx
 import calendar
+from threading import Lock
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 DEFAULT_SPEAKER_VOLUME = 100
 DEFAULT_TTS_VOICE = "en_US-hfc_female-medium.onnx"
 DEFAULT_TTS_RATE = "normal"
+DEFAULT_STT_MODEL = "base.en"
+STT_MODELS = frozenset({"sherpa", "small.en", "base.en"})
 TTS_RATES = {"slow", "normal", "fast"}
 TASK_PRIORITIES = {"low", "medium", "high"}
 DEFAULT_SUBJECT_NAMES = ("Coding", "Study", "Database", "Networking", "Math", "Lab")
 MIN_XP_SESSION_MINUTES = 10
 TASK_XP_REWARD = 10
 DAILY_TASK_XP_CAP = 150
+_DATABASE_INIT_LOCK = Lock()
+_INITIALIZED_DATABASE_PATHS: set[str] = set()
 ACHIEVEMENT_DEFINITIONS = (
     {"id": "ach_1", "name": "First Study", "description": "Complete your first eligible study session.", "xpReward": 50, "icon": "🎓"},
     {"id": "ach_2", "name": "Task Crusher", "description": "Complete 5 tasks in total.", "xpReward": 100, "icon": "⚡"},
@@ -115,7 +120,11 @@ def enroll_chip(user_id: str, chip_uid: str) -> dict[str, Any]:
             raise ValueError("This RFID card is already linked to another account.")
         connection.execute("INSERT OR REPLACE INTO chip_credentials (user_id, chip_uid, created_at) VALUES (?, ?, ?)",
                            (user_id, normalized_uid, record["created_at"]))
-    return {"user_id": user_id, "created_at": record["created_at"]}
+    return {
+        "user_id": user_id,
+        "chip_uid": normalized_uid,
+        "created_at": record["created_at"],
+    }
 
 
 def verify_chip(chip_uid: str) -> Optional[str]:
@@ -127,6 +136,44 @@ def verify_chip(chip_uid: str) -> Optional[str]:
     with connect() as connection:
         row = connection.execute("SELECT user_id FROM chip_credentials WHERE chip_uid = ?", (normalized_uid,)).fetchone()
     return row["user_id"] if row else None
+
+
+def get_enrolled_chip(user_id: str) -> Optional[dict[str, Any]]:
+    if use_supabase():
+        records = supabase_request(
+            "GET",
+            "chip_credentials",
+            params={"user_id": f"eq.{user_id}", "select": "user_id,chip_uid,created_at"},
+        )
+        return records[0] if records else None
+    initialize_database()
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT user_id, chip_uid, created_at FROM chip_credentials WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def unlink_chip(user_id: str, chip_uid: str) -> bool:
+    if use_supabase():
+        deleted = supabase_request(
+            "DELETE",
+            "chip_credentials",
+            params={
+                "user_id": f"eq.{user_id}",
+                "chip_uid": f"eq.{chip_uid}",
+                "select": "user_id",
+            },
+        )
+        return bool(deleted)
+    initialize_database()
+    with connect() as connection:
+        cursor = connection.execute(
+            "DELETE FROM chip_credentials WHERE user_id = ? AND chip_uid = ?",
+            (user_id, chip_uid),
+        )
+    return cursor.rowcount > 0
 
 
 def supabase_request(method: str, table: str, **kwargs: Any) -> list[dict[str, Any]]:
@@ -163,6 +210,17 @@ def connect() -> sqlite3.Connection:
 
 
 def initialize_database() -> None:
+    path = str(database_path().resolve())
+    if path in _INITIALIZED_DATABASE_PATHS:
+        return
+    with _DATABASE_INIT_LOCK:
+        if path in _INITIALIZED_DATABASE_PATHS:
+            return
+        _initialize_database_schema()
+        _INITIALIZED_DATABASE_PATHS.add(path)
+
+
+def _initialize_database_schema() -> None:
     with connect() as connection:
         connection.executescript(
             """
@@ -257,6 +315,8 @@ def initialize_database() -> None:
                 tts_rate TEXT NOT NULL DEFAULT 'normal'
                     CHECK (tts_rate IN ('slow', 'normal', 'fast')),
                 stt_provider TEXT NOT NULL DEFAULT 'local',
+                stt_model TEXT NOT NULL DEFAULT 'base.en'
+                    CHECK (stt_model IN ('sherpa', 'small.en', 'base.en')),
                 updated_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS chip_credentials (
@@ -300,6 +360,11 @@ def initialize_database() -> None:
         if "stt_provider" not in preference_columns:
             connection.execute(
                 "ALTER TABLE user_preferences ADD COLUMN stt_provider TEXT NOT NULL DEFAULT 'local'"
+            )
+        if "stt_model" not in preference_columns:
+            connection.execute(
+                "ALTER TABLE user_preferences ADD COLUMN stt_model TEXT NOT NULL "
+                "DEFAULT 'base.en' CHECK (stt_model IN ('sherpa', 'small.en', 'base.en'))"
             )
         task_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(tasks)").fetchall()
@@ -515,47 +580,47 @@ def get_audio_settings(user_id: str) -> dict[str, Any]:
         "speaker_volume": DEFAULT_SPEAKER_VOLUME,
         "tts_voice": DEFAULT_TTS_VOICE,
         "tts_rate": DEFAULT_TTS_RATE,
+        "stt_model": DEFAULT_STT_MODEL,
     }
     if use_supabase() and user_id != "local-user":
-        try:
-            result = supabase_request(
-                "GET",
-                "user_preferences",
-                params={
-                    "user_id": f"eq.{user_id}",
-                    "select": "speaker_volume,tts_voice,tts_rate",
-                },
-            )
-        except ValueError as error:
-            if not is_missing_supabase_column(error, "tts_rate"):
-                raise
-            result = supabase_request(
-                "GET",
-                "user_preferences",
-                params={
-                    "user_id": f"eq.{user_id}",
-                    "select": "speaker_volume,tts_voice",
-                },
-            )
-            if not result:
-                return defaults
-            return {
-                "speaker_volume": int(result[0]["speaker_volume"]),
-                "tts_voice": result[0]["tts_voice"],
-                "tts_rate": DEFAULT_TTS_RATE,
-            }
+        columns = ["speaker_volume", "tts_voice", "tts_rate", "stt_model"]
+        while True:
+            try:
+                result = supabase_request(
+                    "GET",
+                    "user_preferences",
+                    params={
+                        "user_id": f"eq.{user_id}",
+                        "select": ",".join(columns),
+                    },
+                )
+                break
+            except ValueError as error:
+                missing_column = next(
+                    (
+                        column
+                        for column in ("stt_model", "tts_rate")
+                        if column in columns and is_missing_supabase_column(error, column)
+                    ),
+                    None,
+                )
+                if missing_column is None:
+                    raise
+                columns.remove(missing_column)
         if not result:
             return defaults
         return {
             "speaker_volume": int(result[0]["speaker_volume"]),
             "tts_voice": result[0]["tts_voice"],
-            "tts_rate": result[0]["tts_rate"],
+            "tts_rate": result[0].get("tts_rate", DEFAULT_TTS_RATE),
+            "stt_model": result[0].get("stt_model", DEFAULT_STT_MODEL),
         }
 
     initialize_database()
     with connect() as connection:
         row = connection.execute(
-            "SELECT speaker_volume, tts_voice, tts_rate FROM user_preferences WHERE user_id = ?",
+            "SELECT speaker_volume, tts_voice, tts_rate, stt_model "
+            "FROM user_preferences WHERE user_id = ?",
             (user_id,),
         ).fetchone()
     if not row:
@@ -564,11 +629,12 @@ def get_audio_settings(user_id: str) -> dict[str, Any]:
         "speaker_volume": int(row["speaker_volume"]),
         "tts_voice": row["tts_voice"],
         "tts_rate": row["tts_rate"],
+        "stt_model": row["stt_model"],
     }
 
 
 def save_audio_settings(user_id: str, updates: dict[str, Any]) -> dict[str, Any]:
-    valid_fields = {"speaker_volume", "tts_voice", "tts_rate"}
+    valid_fields = {"speaker_volume", "tts_voice", "tts_rate", "stt_model"}
     if not updates or not set(updates).issubset(valid_fields):
         raise ValueError("At least one valid audio setting is required.")
     if "speaker_volume" in updates:
@@ -584,44 +650,61 @@ def save_audio_settings(user_id: str, updates: dict[str, Any]) -> dict[str, Any]
             raise ValueError("Select an available assistant voice.")
     if "tts_rate" in updates and updates["tts_rate"] not in TTS_RATES:
         raise ValueError("Speech rate must be slow, normal, or fast.")
+    if "stt_model" in updates and (
+        not isinstance(updates["stt_model"], str)
+        or updates["stt_model"] not in STT_MODELS
+    ):
+        raise ValueError("Select an available speech recognition model.")
     if use_supabase() and user_id != "local-user":
-        legacy_schema = False
-        try:
-            existing = supabase_request(
-                "GET",
-                "user_preferences",
-                params={
-                    "user_id": f"eq.{user_id}",
-                    "select": "speaker_volume,tts_voice,tts_rate",
-                },
-            )
-        except ValueError as error:
-            if not is_missing_supabase_column(error, "tts_rate"):
-                raise
-            if "tts_rate" in updates:
-                raise ValueError(
-                    "Apply backend/supabase_schema.sql before saving Azure speech speed."
-                ) from error
-            legacy_schema = True
-            existing = supabase_request(
-                "GET",
-                "user_preferences",
-                params={
-                    "user_id": f"eq.{user_id}",
-                    "select": "speaker_volume,tts_voice",
-                },
-            )
+        columns = ["speaker_volume", "tts_voice", "tts_rate", "stt_model"]
+        missing_columns = set()
+        while True:
+            try:
+                existing = supabase_request(
+                    "GET",
+                    "user_preferences",
+                    params={
+                        "user_id": f"eq.{user_id}",
+                        "select": ",".join(columns),
+                    },
+                )
+                break
+            except ValueError as error:
+                missing_column = next(
+                    (
+                        column
+                        for column in ("stt_model", "tts_rate")
+                        if column in columns and is_missing_supabase_column(error, column)
+                    ),
+                    None,
+                )
+                if missing_column is None:
+                    raise
+                if missing_column in updates:
+                    if missing_column == "stt_model":
+                        message = (
+                            "Apply backend/supabase_schema.sql before saving the speech recognition model."
+                        )
+                    else:
+                        message = (
+                            "Apply backend/supabase_schema.sql before saving Azure speech speed."
+                        )
+                    raise ValueError(message) from error
+                columns.remove(missing_column)
+                missing_columns.add(missing_column)
         current_settings = (
             {
                 "speaker_volume": int(existing[0]["speaker_volume"]),
                 "tts_voice": existing[0]["tts_voice"],
                 "tts_rate": existing[0].get("tts_rate", DEFAULT_TTS_RATE),
+                "stt_model": existing[0].get("stt_model", DEFAULT_STT_MODEL),
             }
             if existing
             else {
                 "speaker_volume": DEFAULT_SPEAKER_VOLUME,
                 "tts_voice": DEFAULT_TTS_VOICE,
                 "tts_rate": DEFAULT_TTS_RATE,
+                "stt_model": DEFAULT_STT_MODEL,
             }
         )
         settings = {**current_settings, **updates}
@@ -635,8 +718,8 @@ def save_audio_settings(user_id: str, updates: dict[str, Any]) -> dict[str, Any]
             )
         else:
             new_settings = {"user_id": user_id, **settings, "updated_at": updated_at}
-            if legacy_schema:
-                new_settings.pop("tts_rate")
+            for column in missing_columns:
+                new_settings.pop(column)
             supabase_request(
                 "POST",
                 "user_preferences",
@@ -651,13 +734,14 @@ def save_audio_settings(user_id: str, updates: dict[str, Any]) -> dict[str, Any]
         connection.execute(
             """
             INSERT INTO user_preferences (
-                user_id, speaker_volume, tts_voice, tts_rate, updated_at
+                user_id, speaker_volume, tts_voice, tts_rate, stt_model, updated_at
             )
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 speaker_volume = excluded.speaker_volume,
                 tts_voice = excluded.tts_voice,
                 tts_rate = excluded.tts_rate,
+                stt_model = excluded.stt_model,
                 updated_at = excluded.updated_at
             """,
             (
@@ -665,6 +749,7 @@ def save_audio_settings(user_id: str, updates: dict[str, Any]) -> dict[str, Any]
                 settings["speaker_volume"],
                 settings["tts_voice"],
                 settings["tts_rate"],
+                settings["stt_model"],
                 updated_at,
             ),
         )
@@ -1406,7 +1491,7 @@ def start_study_session(
             if "HTTP 409" in str(error) or "one_open_session_per_user" in str(error):
                 raise ConflictError("You already have an open study session.") from error
             raise
-        return _with_subject_name(result[0], _list_subject_rows(user_id))
+        return _with_subject_name(result[0], [subject])
     initialize_database()
     try:
         with connect() as connection:
@@ -1426,7 +1511,7 @@ def start_study_session(
         if "one_open_session_per_user" in str(error) or "UNIQUE constraint failed" in str(error):
             raise ConflictError("You already have an open study session.") from error
         raise
-    return _with_subject_name(session, _list_subject_rows(user_id))
+    return _with_subject_name(session, [subject])
 
 
 def get_open_study_session(user_id: str) -> Optional[dict[str, Any]]:
@@ -1559,6 +1644,7 @@ def _update_session(
     fields: dict[str, Any],
     required_paused_at: Optional[str] = None,
     require_unpaused: bool = False,
+    subject_name: Optional[str] = None,
 ) -> dict[str, Any]:
     params = {"id": f"eq.{session_id}", "user_id": f"eq.{user_id}", "ended_at": "is.null"}
     if required_paused_at is not None:
@@ -1587,6 +1673,8 @@ def _update_session(
             result = [updated]
     if not result:
         raise ConflictError("Study session is no longer open or has changed.")
+    if subject_name is not None:
+        return {**result[0], "subject_name": subject_name}
     return _with_subject_name(result[0], _list_subject_rows(user_id))
 
 
@@ -1603,6 +1691,7 @@ def pause_study_session(user_id: str, session_id: str) -> dict[str, Any]:
         session_id,
         {"paused_at": utc_now().isoformat()},
         require_unpaused=True,
+        subject_name=session.get("subject_name"),
     )
 
 
@@ -1624,6 +1713,7 @@ def resume_study_session(user_id: str, session_id: str) -> dict[str, Any]:
         session_id,
         {"paused_at": None, "paused_seconds": paused_seconds},
         required_paused_at=paused_at,
+        subject_name=session.get("subject_name"),
     )
 
 
@@ -1641,8 +1731,6 @@ def stop_study_session(user_id: str, session_id: str) -> dict[str, Any]:
         paused_seconds += max(0, int((now - _parse_timestamp(paused_at)).total_seconds()))
     active_seconds = max(0, int((now - started_at).total_seconds()) - paused_seconds)
     active_seconds = min(active_seconds, int(session["duration_minutes"]) * 60)
-    if active_seconds < 60:
-        raise ValueError("Study for at least one active minute, or cancel the session.")
     minutes = (active_seconds + 59) // 60
     updated = _update_session(
         user_id,
@@ -1653,6 +1741,7 @@ def stop_study_session(user_id: str, session_id: str) -> dict[str, Any]:
             "paused_seconds": paused_seconds,
             "minutes": minutes,
         },
+        subject_name=session.get("subject_name"),
     )
     refresh_gamification(user_id)
     return updated
@@ -1950,7 +2039,7 @@ TOOL_SCHEMAS = [
     _tool_schema(
         "stop_study_session",
         "End and save the authenticated user's open study session. Use only when the user asks to stop or end it, "
-        "never when they ask to pause. Stopping requires at least one active minute; otherwise cancel the session.",
+        "never when they ask to pause. A session can be stopped at any time.",
         {},
         [],
     ),
@@ -2459,7 +2548,7 @@ def complete_task(task_id: str, user_id: Optional[str] = None) -> dict[str, Any]
 
 
 def update_task(task_id: str, fields: dict[str, Any], user_id: Optional[str] = None) -> dict[str, Any]:
-    task_id = find_task_id(task_id, user_id) if user_id else find_task_id(task_id)
+    task_id = _resolve_task_id(task_id, user_id)
     allowed = {
         key: value for key, value in fields.items()
         if key in {"title", "subject", "subject_id", "notes", "due_date", "priority", "status"}
@@ -2610,7 +2699,7 @@ def update_task(task_id: str, fields: dict[str, Any], user_id: Optional[str] = N
 
 
 def delete_task(task_id: str, user_id: Optional[str] = None) -> None:
-    task_id = find_task_id(task_id, user_id) if user_id else find_task_id(task_id)
+    task_id = _resolve_task_id(task_id, user_id)
     if use_supabase():
         params = {"id": f"eq.{task_id}"}
         if user_id: params["user_id"] = f"eq.{user_id}"
@@ -3081,6 +3170,13 @@ def find_task_id(search_term: str, user_id: Optional[str] = None) -> str:
         if term in task.get("title", "").lower() or task.get("title", "").lower() in term:
             return task["id"]
     return search_term
+
+
+def _resolve_task_id(task_id: str, user_id: Optional[str] = None) -> str:
+    try:
+        return str(UUID(task_id))
+    except (AttributeError, TypeError, ValueError):
+        return find_task_id(task_id, user_id) if user_id else find_task_id(task_id)
 
 
 def parse_task_delete_request(text: str) -> Optional[str]:

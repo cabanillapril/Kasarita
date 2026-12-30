@@ -25,18 +25,16 @@ constexpr char BACKEND_WS_HOST[] = "192.168.137.1";
 constexpr uint16_t BACKEND_WS_PORT = 8000;
 constexpr char BACKEND_WS_PATH[] = "/ws/voice";
 constexpr char BACKEND_CHIP_URL[] = "http://192.168.137.1:8000/auth/chip/verify";
-constexpr char BACKEND_OPEN_TIMER_URL[] = "http://192.168.137.1:8000/study-sessions/open";
-constexpr char BACKEND_STUDY_SESSIONS_URL[] = "http://192.168.137.1:8000/study-sessions";
+constexpr char BACKEND_CHIP_SCAN_URL[] = "http://192.168.137.1:8000/auth/chip/enroll/scan/report";
+constexpr char DEVICE_ID[] = "esp32-s3";
 constexpr char DEVICE_TOKEN[] = KASARITA_DEVICE_TOKEN;
 constexpr uint32_t BACKEND_CHAT_TIMEOUT_MS = 60000;
 constexpr uint16_t BACKEND_AUDIO_TIMEOUT_MS = 60000;
-constexpr uint16_t BACKEND_TIMER_TIMEOUT_MS = 5000;
 constexpr uint32_t SPEAKER_DMA_DRAIN_MS = (8UL * 1024UL * 1000UL) / 16000UL + 100UL;
 constexpr uint32_t WEBSOCKET_CONNECT_TIMEOUT_MS = 5000;
 constexpr uint32_t WEBSOCKET_REQUEST_TIMEOUT_MS = 120000;
 constexpr size_t WEBSOCKET_AUDIO_CHUNK_BYTES = 4096;
 constexpr UBaseType_t AUDIO_CHUNK_QUEUE_LENGTH = 16;
-String chipAuthToken;
 
 namespace {
 struct AudioChunk
@@ -65,6 +63,7 @@ VoiceStreamContext* activeVoiceStream = nullptr;
 
 void addDeviceTokenHeader(HTTPClient& http)
 {
+    http.addHeader("X-Device-Id", DEVICE_ID);
     if (DEVICE_TOKEN[0] != '\0') {
         http.addHeader("X-Device-Token", DEVICE_TOKEN);
     }
@@ -269,9 +268,6 @@ bool sendCommandToBackend(const String& command, String& response)
     http.setTimeout(BACKEND_CHAT_TIMEOUT_MS);
     http.addHeader("Content-Type", "application/json");
     addDeviceTokenHeader(http);
-    if (!chipAuthToken.isEmpty()) {
-        http.addHeader("Authorization", String("Bearer ") + chipAuthToken);
-    }
 
     DynamicJsonDocument doc(512);
     doc["text"] = command;
@@ -309,137 +305,83 @@ bool sendCommandToBackend(const String& command, String& response)
     return false;
 }
 
-bool readOpenStudyTimer(DeviceStudyTimer& timer, bool& hasTimer, String& error)
-{
-    hasTimer = false;
-    error = "";
-    if (WiFi.status() != WL_CONNECTED) {
-        error = "WiFi not connected";
-        return false;
-    }
-
-    HTTPClient http;
-    http.begin(BACKEND_OPEN_TIMER_URL);
-    http.setTimeout(BACKEND_TIMER_TIMEOUT_MS);
-    addDeviceTokenHeader(http);
-    if (!chipAuthToken.isEmpty()) {
-        http.addHeader("Authorization", String("Bearer ") + chipAuthToken);
-    }
-
-    const int status = http.GET();
-    const String body = http.getString();
-    http.end();
-    if (status != HTTP_CODE_OK) {
-        DynamicJsonDocument errorDoc(512);
-        if (!deserializeJson(errorDoc, body)) {
-            error = errorDoc["detail"] | "Could not read the open study timer.";
-        } else {
-            error = String("Timer status request failed (HTTP ") + status + ").";
-        }
-        return false;
-    }
-
-    DynamicJsonDocument responseDoc(2048);
-    const DeserializationError parseError = deserializeJson(responseDoc, body);
-    if (parseError) {
-        error = String("Invalid timer status response: ") + parseError.c_str();
-        return false;
-    }
-
-    JsonObjectConst session = responseDoc["session"].as<JsonObjectConst>();
-    if (session.isNull()) {
-        return true;
-    }
-    if (!session["id"].is<const char*>() ||
-        !session["remaining_seconds"].is<uint32_t>()) {
-        error = "Timer status response is missing required fields.";
-        return false;
-    }
-
-    timer.id = session["id"].as<String>();
-    timer.subject = session["subject_name"] | "Study";
-    timer.remainingSeconds = session["remaining_seconds"].as<uint32_t>();
-    timer.paused = session["is_paused"] | false;
-    hasTimer = true;
-    return true;
-}
-
-bool controlStudyTimer(const String& sessionId, const char* action, String& error)
-{
-    error = "";
-    if (WiFi.status() != WL_CONNECTED) {
-        error = "WiFi not connected";
-        return false;
-    }
-    if (sessionId.isEmpty() || action == nullptr ||
-        (strcmp(action, "pause") != 0 &&
-         strcmp(action, "resume") != 0 &&
-         strcmp(action, "stop") != 0)) {
-        error = "Invalid study timer action.";
-        return false;
-    }
-
-    HTTPClient http;
-    const String url = String(BACKEND_STUDY_SESSIONS_URL) + "/" +
-                       sessionId + "/" + action;
-    http.begin(url);
-    http.setTimeout(BACKEND_TIMER_TIMEOUT_MS);
-    http.addHeader("Content-Type", "application/json");
-    addDeviceTokenHeader(http);
-    if (!chipAuthToken.isEmpty()) {
-        http.addHeader("Authorization", String("Bearer ") + chipAuthToken);
-    }
-
-    const int status = http.POST("");
-    const String body = http.getString();
-    http.end();
-    if (status == HTTP_CODE_OK) {
-        return true;
-    }
-
-    DynamicJsonDocument errorDoc(512);
-    if (!deserializeJson(errorDoc, body)) {
-        error = errorDoc["detail"] | "Could not control the study timer.";
-    } else {
-        error = String("Timer control request failed (HTTP ") + status + ").";
-    }
-    return false;
-}
-
-bool verifyChipWithBackend(const String& uid, String& response)
+ChipScanResult scanChipWithBackend(const String& uid, String& userName)
 {
     if (WiFi.status() != WL_CONNECTED || uid.isEmpty()) {
-        response = "RFID verification unavailable";
-        Serial.println("RFID verification skipped: WiFi disconnected or UID empty.");
-        return false;
+        Serial.println("RFID scan skipped: WiFi disconnected or UID empty.");
+        return ChipScanResult::UNAVAILABLE;
     }
 
-    chipAuthToken = "";
+    HTTPClient scanHttp;
+    scanHttp.begin(BACKEND_CHIP_SCAN_URL);
+    scanHttp.setTimeout(5000);
+    scanHttp.addHeader("Content-Type", "application/json");
+    addDeviceTokenHeader(scanHttp);
+    DynamicJsonDocument scanRequest(256);
+    scanRequest["chip_uid"] = uid;
+    String scanPayload;
+    serializeJson(scanRequest, scanPayload);
+    const int scanStatus = scanHttp.POST(scanPayload);
+    const String scanResponse = scanHttp.getString();
+    scanHttp.end();
+    if (scanStatus != HTTP_CODE_OK) {
+        Serial.printf("RFID scan report failed (HTTP %d).\n", scanStatus);
+        return ChipScanResult::UNAVAILABLE;
+    }
+
+    DynamicJsonDocument scanResponseDoc(256);
+    if (deserializeJson(scanResponseDoc, scanResponse)) {
+        Serial.println("RFID scan report returned invalid JSON.");
+        return ChipScanResult::UNAVAILABLE;
+    }
+    if (scanResponseDoc["status"] == "scanned") {
+        userName = "";
+        return ChipScanResult::ENROLLMENT_CAPTURED;
+    }
+    if (scanResponseDoc["status"] != "ignored") {
+        Serial.println("RFID scan report returned an unexpected status.");
+        return ChipScanResult::UNAVAILABLE;
+    }
+
     HTTPClient http;
     Serial.print("Verifying RFID UID at: ");
     Serial.println(BACKEND_CHIP_URL);
     http.begin(BACKEND_CHIP_URL);
     http.setTimeout(10000);
     http.addHeader("Content-Type", "application/json");
+    addDeviceTokenHeader(http);
     DynamicJsonDocument request(256);
     request["chip_uid"] = uid;
     String payload;
     serializeJson(request, payload);
     const int status = http.POST(payload);
-    response = http.getString();
     Serial.print("RFID verification HTTP status: ");
     Serial.println(status);
+    const String response = http.getString();
     http.end();
-    if (status == HTTP_CODE_OK) {
-        DynamicJsonDocument responseDoc(512);
-        if (!deserializeJson(responseDoc, response) &&
-            responseDoc["access_token"].is<String>()) {
-            chipAuthToken = responseDoc["access_token"].as<String>();
-        } else {
-            Serial.println("RFID verification did not return a session token.");
-        }
+    if (status == HTTP_CODE_UNAUTHORIZED) {
+        return ChipScanResult::UNAUTHORIZED;
     }
-    return status == HTTP_CODE_OK;
+    if (status != HTTP_CODE_OK) {
+        return ChipScanResult::UNAVAILABLE;
+    }
+
+    DynamicJsonDocument responseDoc(512);
+    if (deserializeJson(responseDoc, response)) {
+        Serial.println("RFID verification returned invalid JSON.");
+        return ChipScanResult::UNAVAILABLE;
+    }
+    const String authStatus = responseDoc["status"] | "";
+    if (authStatus == "signed_in") {
+        userName = responseDoc["name"] | "Student";
+        return ChipScanResult::SIGNED_IN;
+    }
+    if (authStatus == "signed_out") {
+        userName = "";
+        return ChipScanResult::SIGNED_OUT;
+    }
+    Serial.println("RFID verification returned an unexpected status.");
+    return ChipScanResult::UNAVAILABLE;
 }
 
 String createVoiceRequestId()
@@ -512,12 +454,9 @@ VoiceStreamResult streamAudioToBackend(
         headers += DEVICE_TOKEN;
         headers += "\r\n";
     }
-    if (!chipAuthToken.isEmpty()) {
-        headers += "Authorization: Bearer ";
-        headers += chipAuthToken;
-        headers += "\r\n";
-    }
-    headers += "X-Device-Id: esp32-s3\r\n";
+    headers += "X-Device-Id: ";
+    headers += DEVICE_ID;
+    headers += "\r\n";
     voiceSocket.setExtraHeaders(headers.c_str());
     voiceSocket.begin(BACKEND_WS_HOST, BACKEND_WS_PORT, BACKEND_WS_PATH);
 
@@ -644,12 +583,8 @@ bool sendAudioToBackend(
     http.begin(BACKEND_AUDIO_URL);
     http.setTimeout(BACKEND_AUDIO_TIMEOUT_MS);
     http.addHeader("Content-Type", "audio/pcm");
-    http.addHeader("X-Device-Id", "esp32-s3");
     http.addHeader("X-Request-Id", requestId);
     addDeviceTokenHeader(http);
-    if (!chipAuthToken.isEmpty()) {
-        http.addHeader("Authorization", String("Bearer ") + chipAuthToken);
-    }
 
     uint8_t* payload = reinterpret_cast<uint8_t*>(const_cast<int16_t*>(audio));
     const uint32_t requestStartedAt = millis();
@@ -717,14 +652,10 @@ bool speakTextWithBackend(
     http.begin(BACKEND_TTS_URL);
     http.setTimeout(60000);
     http.addHeader("Content-Type", "application/json");
-    http.addHeader("X-Device-Id", "esp32-s3");
     if (!requestId.isEmpty()) {
         http.addHeader("X-Request-Id", requestId);
     }
     addDeviceTokenHeader(http);
-    if (!chipAuthToken.isEmpty()) {
-        http.addHeader("Authorization", String("Bearer ") + chipAuthToken);
-    }
 
     DynamicJsonDocument requestDoc(2048);
     requestDoc["text"] = text;

@@ -9,8 +9,7 @@ enum State
     RECORDING,
     SENDING,
     SPEAKING,
-    ERROR,
-    STUDY_TIMER
+    ERROR
 };
 
 

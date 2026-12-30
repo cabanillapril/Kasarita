@@ -13,7 +13,7 @@ import Chat from './pages/Chat.jsx'
 import Study from './pages/Study.jsx'
 import Progress from './pages/Progress.jsx'
 import Settings from './pages/Settings.jsx'
-import { Menu, X, Bot } from 'lucide-react'
+import { Menu, X } from 'lucide-react'
 
 const Analytics = lazy(() => import('./pages/Analytics.jsx'))
 
@@ -103,7 +103,7 @@ export default function App() {
 
         <div className="mobile-brand" onClick={() => setRoute('dashboard')}>
           <div className="logo-icon small">
-            <Bot size={16} />
+            <img className="brand-mark" src="/kasarita_icon.png" alt="" aria-hidden="true" />
           </div>
           <span className="brand-title-sm">Kasarita</span>
         </div>

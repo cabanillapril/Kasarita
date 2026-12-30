@@ -171,16 +171,14 @@ ESP32 PCM audio
    ↓
 FastAPI /audio
    ↓
-WAV wrapper
-   ↓
-Faster-Whisper transcription
+Per-user STT model: Whisper base.en (default), Whisper small.en, or Sherpa Zipformer
    ↓
 Command interpreter or AI tutor
    ↓
 JSON response
 ```
 
-`transcribe_pcm()` wraps the raw PCM data in a WAV container and uses Faster-Whisper to produce a transcript.
+`transcribe_pcm()` uses the recognizer selected in the user's audio settings. Whisper receives a WAV wrapper; Sherpa Zipformer receives normalized PCM samples. The current ESP32 flow uploads the complete recording before recognition begins.
 
 ### AI tutor integration
 

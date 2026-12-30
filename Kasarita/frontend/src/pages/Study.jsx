@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react'
-import { useApp } from '../context/store.jsx'
+import React, { useEffect, useMemo, useState } from 'react'
+import { useApp, useStudyTimer } from '../context/store.jsx'
 import {
   Timer, Play, Pause, RotateCcw, CheckCircle2, Target, TrendingUp, Square
 } from 'lucide-react'
@@ -18,9 +18,42 @@ function fmt(secs) {
   return `${m}:${s}`
 }
 
-function CircleTimer({ secondsLeft, totalSeconds, subject, subjectColor, durationMinutes }) {
+function CircleTimer({
+  secondsLeft,
+  totalSeconds,
+  subject,
+  subjectColor,
+  durationMinutes,
+  isRunning,
+  startedAt,
+  pausedSeconds = 0
+}) {
+  const [clockNow, setClockNow] = useState(Date.now())
+
+  useEffect(() => {
+    if (!isRunning) return
+
+    const updateClock = () => setClockNow(Date.now())
+    updateClock()
+    const interval = setInterval(updateClock, 1000)
+    document.addEventListener('visibilitychange', updateClock)
+    return () => {
+      clearInterval(interval)
+      document.removeEventListener('visibilitychange', updateClock)
+    }
+  }, [isRunning, startedAt])
+
+  const displayedSecondsLeft = isRunning && startedAt
+    ? Math.max(
+        0,
+        totalSeconds - Math.max(
+          0,
+          Math.floor((clockNow - Date.parse(startedAt)) / 1000) - Number(pausedSeconds)
+        )
+      )
+    : secondsLeft
   const durationInfo = DURATIONS.find((duration) => duration.minutes === durationMinutes)
-  const pct = totalSeconds > 0 ? secondsLeft / totalSeconds : 1
+  const pct = totalSeconds > 0 ? displayedSecondsLeft / totalSeconds : 1
   const radius = 100
   const circumference = 2 * Math.PI * radius
   const offset = circumference * (1 - pct)
@@ -40,14 +73,14 @@ function CircleTimer({ secondsLeft, totalSeconds, subject, subjectColor, duratio
           strokeDasharray={circumference}
           strokeDashoffset={offset}
           transform="rotate(-90 120 120)"
-          style={{ transition: 'stroke-dashoffset 0.8s ease-out' }}
+          style={{ transition: 'stroke-dashoffset 0.18s linear' }}
         />
       </svg>
       <div className="timer-ring-center">
         <div style={{ fontSize: '0.8rem', color: subjectColor, marginBottom: '0.25rem', fontWeight: '600' }}>
           {subject}
         </div>
-        <div className="timer-digits">{fmt(secondsLeft)}</div>
+        <div className="timer-digits">{fmt(displayedSecondsLeft)}</div>
         <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
           {pct === 0 ? '🎉 Done!' : 'remaining'}
         </div>
@@ -60,8 +93,8 @@ function CircleTimer({ secondsLeft, totalSeconds, subject, subjectColor, duratio
 }
 
 export default function Study() {
+  const { studyTimer, studySessionStarting } = useStudyTimer()
   const {
-    studyTimer,
     startStudySession,
     pauseStudySession,
     resumeStudySession,
@@ -71,12 +104,18 @@ export default function Study() {
     userData
   } = useApp()
 
-  const activeSubjectRecords = subjectRecords.filter((subject) => !subject.archived_at)
-  const subjectColors = getSubjectColors(activeSubjectRecords.map((subject) => subject.name))
-  const subjects = activeSubjectRecords.map((subject) => ({
-    ...subject,
-    ...subjectColors[subject.name]
-  }))
+  const subjects = useMemo(() => {
+    const activeSubjects = subjectRecords.filter((subject) => !subject.archived_at)
+    const colors = getSubjectColors(activeSubjects.map((subject) => subject.name))
+    return activeSubjects.map((subject) => ({
+      ...subject,
+      ...colors[subject.name]
+    }))
+  }, [subjectRecords])
+  const completedTaskCount = useMemo(
+    () => userData?.tasks?.filter((task) => task.status === 'Done').length || 0,
+    [userData?.tasks]
+  )
 
   const [selectedSubjectId, setSelectedSubjectId] = useState('')
   const [selectedDuration, setSelectedDuration] = useState(25)
@@ -99,7 +138,7 @@ export default function Study() {
     if (!subjects.some((subject) => subject.id === selectedSubjectId)) {
       setSelectedSubjectId(subjects[0]?.id || '')
     }
-  }, [subjects.map((subject) => subject.id).join('\u0000'), selectedSubjectId])
+  }, [subjects, selectedSubjectId])
 
   const isIdle = !studyTimer.sessionId && !studyTimer.isFinished
   const isFinished = studyTimer.isFinished
@@ -161,7 +200,7 @@ export default function Study() {
         <div className="glass-card stat-mini" style={{ borderColor: 'rgba(6,182,212,0.3)' }}>
           <CheckCircle2 size={20} color="var(--accent-cyan)" />
           <div>
-            <div className="stat-val">{userData?.tasks?.filter((t) => t.status === 'Done').length || 0}</div>
+            <div className="stat-val">{completedTaskCount}</div>
             <div className="stat-lbl">Tasks Completed</div>
           </div>
         </div>
@@ -176,6 +215,9 @@ export default function Study() {
             subject={isIdle ? activeSubject?.name || 'Choose a subject' : studyTimer.subject}
             subjectColor={activeSubject?.color || 'var(--accent-emerald)'}
             durationMinutes={isIdle ? activeDuration : studyTimer.durationMinutes}
+            isRunning={Boolean(!isIdle && studyTimer.isRunning)}
+            startedAt={studyTimer.started_at}
+            pausedSeconds={studyTimer.paused_seconds}
           />
 
           {/* Controls */}
@@ -261,11 +303,17 @@ export default function Study() {
             )}
           </div>
 
+          {studySessionStarting && (
+            <div role="status" aria-live="polite" style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+              Starting session…
+            </div>
+          )}
+
           {isFinished && (
             <div style={{ textAlign: 'center', padding: '1rem', background: 'rgba(16,185,129,0.1)', borderRadius: 'var(--radius-md)', border: '1px solid rgba(16,185,129,0.3)', width: '100%' }}>
               <div style={{ fontSize: '1.5rem', marginBottom: '0.25rem' }}>🎉</div>
               <div style={{ fontWeight: '700', color: 'var(--accent-emerald)' }}>Session Complete!</div>
-              <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>XP has been awarded to your profile.</div>
+              <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>Your session has been saved to your progress.</div>
             </div>
           )}
         </div>
@@ -284,7 +332,6 @@ export default function Study() {
                   style={selectedSubjectId === sub.id
                     ? { background: sub.gradient, borderColor: 'transparent', color: 'white' }
                     : { borderColor: sub.color, color: sub.color }}
-                  disabled={hasSession}
                   onClick={() => setSelectedSubjectId(sub.id)}
                 >
                   <span>{sub.name}</span>

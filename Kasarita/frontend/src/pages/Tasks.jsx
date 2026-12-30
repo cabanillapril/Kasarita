@@ -30,8 +30,9 @@ function TaskCard({ task, onToggle, onDelete, onEdit, tourId }) {
           type="button"
           className={`task-checkbox ${isDone ? 'checked' : ''}`}
           onClick={() => onToggle(task.id)}
-          title={isDone ? 'Mark incomplete' : 'Mark complete'}
+          title={task.isSaving ? 'Saving task...' : isDone ? 'Mark incomplete' : 'Mark complete'}
           aria-label={isDone ? `Mark ${task.title} incomplete` : `Mark ${task.title} complete`}
+          disabled={task.isSaving}
         >
           {isDone && <Check size={16} strokeWidth={3} />}
         </button>
@@ -49,10 +50,10 @@ function TaskCard({ task, onToggle, onDelete, onEdit, tourId }) {
         </div>
 
         <div className="task-card-actions">
-          <button className="icon-btn" onClick={() => onEdit(task)} title="Edit">
+          <button className="icon-btn" onClick={() => onEdit(task)} title="Edit" disabled={task.isSaving}>
             <Pencil size={14} />
           </button>
-          <button className="icon-btn danger" onClick={() => onDelete(task.id)} title="Delete">
+          <button className="icon-btn danger" onClick={() => onDelete(task.id)} title="Delete" disabled={task.isSaving}>
             <Trash2 size={14} />
           </button>
         </div>
@@ -70,6 +71,7 @@ function TaskCard({ task, onToggle, onDelete, onEdit, tourId }) {
           {task.status === 'In progress' && (
             <span className="status-tag in-progress">In Progress</span>
           )}
+          {task.isSaving && <span className="status-tag">Saving...</span>}
         </div>
 
         {task.due && (

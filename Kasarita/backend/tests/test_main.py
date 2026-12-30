@@ -15,9 +15,11 @@ client = TestClient(app)
 @pytest.fixture(autouse=True)
 def disable_external_ai_by_default(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DEVICE_IDLE_TIMEOUT_SECONDS", "300")
 
 
-def test_transcription_model_defaults_to_small_en(monkeypatch):
+@pytest.mark.parametrize("model_name", ["small.en", "base.en"])
+def test_transcribe_pcm_uses_selected_whisper_model(monkeypatch, model_name):
     from app import main
 
     model_args = {}
@@ -26,28 +28,376 @@ def test_transcription_model_defaults_to_small_en(monkeypatch):
     def fake_whisper_model(name, **kwargs):
         model_args["name"] = name
         model_args["kwargs"] = kwargs
-        return object()
+        return SimpleNamespace(
+            transcribe=lambda wav, **options: (
+                [SimpleNamespace(text=" whisper alternative ")],
+                None,
+            )
+        )
 
     whisper_module.WhisperModel = fake_whisper_model
     monkeypatch.setitem(sys.modules, "faster_whisper", whisper_module)
-    monkeypatch.delenv("WHISPER_MODEL", raising=False)
+    monkeypatch.delenv("KASARITA_STT_ENGINE", raising=False)
     main.get_transcription_model.cache_clear()
 
     try:
-        main.get_transcription_model()
+        assert main.transcribe_pcm(b"\x00\x00", model_name) == "whisper alternative"
     finally:
         main.get_transcription_model.cache_clear()
 
     assert model_args == {
-        "name": "small.en",
+        "name": model_name,
         "kwargs": {"device": "cpu", "compute_type": "int8"},
     }
+
+
+def test_transcribe_pcm_uses_selected_sherpa_zipformer(monkeypatch, tmp_path):
+    from app import main
+
+    model_dir = tmp_path / "zipformer"
+    model_dir.mkdir()
+    for name in (
+        "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+        "decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+        "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+        "tokens.txt",
+    ):
+        (model_dir / name).touch()
+
+    class FakeStream:
+        def __init__(self):
+            self.ready = False
+            self.accepted_samples = []
+
+        def accept_waveform(self, sample_rate, samples):
+            assert sample_rate == 16000
+            self.accepted_samples.extend(samples)
+            self.ready = True
+
+        def input_finished(self):
+            pass
+
+    class FakeRecognizer:
+        def __init__(self):
+            self.stream = FakeStream()
+
+        def create_stream(self):
+            return self.stream
+
+        def is_ready(self, stream):
+            return stream.ready
+
+        def decode_stream(self, stream):
+            stream.ready = False
+
+        def get_result(self, stream):
+            return "hello Kasarita"
+
+    recognizer = FakeRecognizer()
+    sherpa_module = ModuleType("sherpa_onnx")
+
+    def from_transducer(**kwargs):
+        assert kwargs["feature_dim"] == 80
+        assert kwargs["sample_rate"] == 16000
+        assert kwargs["provider"] == "cpu"
+        assert kwargs["encoder"].endswith(
+            "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx"
+        )
+        return recognizer
+
+    sherpa_module.OnlineRecognizer = SimpleNamespace(from_transducer=from_transducer)
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", sherpa_module)
+    monkeypatch.delenv("KASARITA_STT_ENGINE", raising=False)
+    monkeypatch.setenv("SHERPA_ZIPFORMER_MODEL_DIR", str(model_dir))
+    main.get_sherpa_recognizer.cache_clear()
+
+    try:
+        assert main.get_transcription_engine() == "base.en"
+        assert main.transcribe_pcm(b"\x00\x40\x00\xc0", "sherpa") == "hello Kasarita"
+    finally:
+        main.get_sherpa_recognizer.cache_clear()
+
+    assert recognizer.stream.accepted_samples == [0.5, -0.5]
 
 
 def test_health_endpoint():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+def test_chip_enrollment_scan_returns_scanned_uid_to_owner(monkeypatch):
+    from app import main
+
+    monkeypatch.setattr(main, "active_chip_enrollment_scan", None)
+    monkeypatch.setattr(main, "device_sessions", {})
+    monkeypatch.setattr(
+        main,
+        "current_user",
+        lambda request: {"id": "scan-owner", "email": "owner@example.test"},
+    )
+    monkeypatch.setenv("KASARITA_DEVICE_TOKEN", "test-device-token")
+
+    started = client.post("/auth/chip/enroll/scan/start")
+    challenge_id = started.json()["challenge_id"]
+    pending = client.get(f"/auth/chip/enroll/scan/{challenge_id}")
+    reported = client.post(
+        "/auth/chip/enroll/scan/report",
+        json={"chip_uid": "a1b2c3d4"},
+        headers={
+            "X-Device-Token": "test-device-token",
+            "X-Device-Id": "esp32-s3",
+        },
+    )
+    scanned = client.get(f"/auth/chip/enroll/scan/{challenge_id}")
+
+    assert started.status_code == 200
+    assert pending.json() == {"status": "pending"}
+    assert reported.json() == {"status": "scanned"}
+    assert scanned.json() == {"status": "scanned", "chip_uid": "A1B2C3D4"}
+    assert client.get(f"/auth/chip/enroll/scan/{challenge_id}").status_code == 404
+    assert main.device_sessions == {}
+
+
+def test_chip_verification_requires_configured_matching_device_token(monkeypatch):
+    from app import main
+
+    monkeypatch.delenv("KASARITA_DEVICE_TOKEN", raising=False)
+    response = client.post(
+        "/auth/chip/verify",
+        json={"chip_uid": "A1B2C3D4"},
+        headers={"X-Device-Id": "esp32-s3"},
+    )
+    assert response.status_code == 503
+    report = client.post(
+        "/auth/chip/enroll/scan/report",
+        json={"chip_uid": "A1B2C3D4"},
+        headers={"X-Device-Id": "esp32-s3"},
+    )
+    assert report.status_code == 503
+
+    monkeypatch.setenv("KASARITA_DEVICE_TOKEN", "configured-secret")
+    response = client.post(
+        "/auth/chip/verify",
+        json={"chip_uid": "A1B2C3D4"},
+        headers={
+            "X-Device-Token": "wrong-secret",
+            "X-Device-Id": "esp32-s3",
+        },
+    )
+    assert response.status_code == 401
+
+
+def test_device_subjects_are_scoped_to_the_active_user(tmp_path, monkeypatch):
+    from app import main, mcp
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "device-scope.db"))
+    monkeypatch.setenv("KASARITA_DEVICE_TOKEN", "test-device-token")
+    monkeypatch.setattr(
+        main,
+        "device_sessions",
+        {
+            "esp32-a": {
+                "user": {"id": "student-a", "name": "Student A"},
+                "chip_uid": "A1A1",
+                "last_activity_at": main.time.time(),
+            },
+            "esp32-b": {
+                "user": {"id": "student-b", "name": "Student B"},
+                "chip_uid": "B2B2",
+                "last_activity_at": main.time.time(),
+            },
+        },
+    )
+    mcp.initialize_database()
+    headers_a = {
+        "X-Device-Token": "test-device-token",
+        "X-Device-Id": "esp32-a",
+    }
+    headers_b = {
+        "X-Device-Token": "test-device-token",
+        "X-Device-Id": "esp32-b",
+    }
+
+    created = client.post("/subjects", headers=headers_a, json={"name": "A private subject"})
+    subjects_b = client.get("/subjects", headers=headers_b)
+
+    assert created.status_code == 201
+    assert subjects_b.status_code == 200
+    assert "A private subject" not in {
+        subject["name"] for subject in subjects_b.json()["subjects"]
+    }
+
+
+def test_signed_out_device_does_not_fall_back_to_local_user(monkeypatch):
+    from app import main
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DEVICE_TOKEN", "test-device-token")
+    monkeypatch.setattr(main, "device_sessions", {})
+
+    response = client.get(
+        "/subjects",
+        headers={
+            "X-Device-Token": "test-device-token",
+            "X-Device-Id": "esp32-s3",
+        },
+    )
+
+    assert response.status_code == 401
+    assert "Tap your RFID card" in response.json()["detail"]
+
+
+def test_card_login_web_challenge_routes_are_removed():
+    assert client.post("/auth/chip/login/start").status_code == 404
+    assert client.get("/auth/chip/login/status/not-a-challenge").status_code == 404
+
+
+def test_tapping_same_card_signs_out_and_clears_device_pending_state(tmp_path, monkeypatch):
+    from app import main, mcp
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "chip-auth.db"))
+    monkeypatch.setenv("KASARITA_DEVICE_TOKEN", "test-device-token")
+    monkeypatch.setattr(main, "device_sessions", {})
+    mcp.initialize_database()
+    mcp.enroll_chip("student-a", "A1B2C3D4")
+    headers = {
+        "X-Device-Token": "test-device-token",
+        "X-Device-Id": "esp32-s3",
+    }
+
+    signed_in = client.post(
+        "/auth/chip/verify",
+        headers=headers,
+        json={"chip_uid": "A1B2C3D4"},
+    )
+    main.pending_task_deletions["student-a"] = {"mode": "confirm"}
+    main.pending_study_sessions["student-a"] = {"duration_minutes": 25}
+    main.pending_voice_notes.add("student-a")
+    signed_out = client.post(
+        "/auth/chip/verify",
+        headers=headers,
+        json={"chip_uid": "A1B2C3D4"},
+    )
+
+    assert signed_in.json()["status"] == "signed_in"
+    assert signed_out.json() == {"status": "signed_out"}
+    assert "esp32-s3" not in main.device_sessions
+    assert "student-a" not in main.pending_task_deletions
+    assert "student-a" not in main.pending_study_sessions
+    assert "student-a" not in main.pending_voice_notes
+
+
+def test_running_web_study_session_does_not_block_card_switch(
+    tmp_path,
+    monkeypatch,
+):
+    from app import main, mcp
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "card-switch.db"))
+    monkeypatch.setenv("KASARITA_DEVICE_TOKEN", "test-device-token")
+    monkeypatch.setattr(main, "device_sessions", {})
+    mcp.initialize_database()
+    mcp.enroll_chip("student-a", "A1A1A1A1")
+    mcp.enroll_chip("student-b", "B2B2B2B2")
+    subject = mcp.create_subject("student-a", "Math")
+    session = mcp.start_study_session("student-a", subject["id"], source="web")
+    headers = {
+        "X-Device-Token": "test-device-token",
+        "X-Device-Id": "esp32-s3",
+    }
+    client.post(
+        "/auth/chip/verify",
+        headers=headers,
+        json={"chip_uid": "A1A1A1A1"},
+    )
+
+    switched = client.post(
+        "/auth/chip/verify",
+        headers=headers,
+        json={"chip_uid": "B2B2B2B2"},
+    )
+
+    assert switched.status_code == 200
+    assert switched.json()["status"] == "signed_in"
+    assert main.device_sessions["esp32-s3"]["user"]["id"] == "student-b"
+    assert mcp.get_open_study_session("student-a")["id"] == session["id"]
+    mcp.cancel_study_session("student-a", session["id"])
+
+
+def test_device_idle_timeout_expires_independent_of_study_session(
+    tmp_path,
+    monkeypatch,
+):
+    from app import main, mcp
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "device-idle.db"))
+    monkeypatch.setenv("KASARITA_DEVICE_TOKEN", "test-device-token")
+    monkeypatch.setenv("KASARITA_DEVICE_IDLE_TIMEOUT_SECONDS", "5")
+    monkeypatch.setattr(main, "device_sessions", {})
+    mcp.initialize_database()
+    subject = mcp.create_subject("student-a", "Math")
+    session = mcp.start_study_session("student-a", subject["id"], source="device")
+    headers = {
+        "X-Device-Token": "test-device-token",
+        "X-Device-Id": "esp32-s3",
+    }
+    main.device_sessions["esp32-s3"] = {
+        "user": {"id": "student-a", "name": "Student A"},
+        "chip_uid": "A1A1A1A1",
+        "last_activity_at": main.time.time() - 10,
+    }
+
+    expired_device = client.get("/study-sessions/open", headers=headers)
+
+    assert expired_device.status_code == 200
+    assert expired_device.json() == {"session": None, "device_user": None}
+    assert "esp32-s3" not in main.device_sessions
+    assert mcp.get_open_study_session("student-a")["id"] == session["id"]
+    mcp.cancel_study_session("student-a", session["id"])
+
+
+def test_unlinking_rfid_card_only_removes_current_users_card(tmp_path, monkeypatch):
+    from app import main, mcp
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "chip-unlink.db"))
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-a"})
+    mcp.initialize_database()
+    mcp.enroll_chip("student-a", "A1A1A1A1")
+    mcp.enroll_chip("student-b", "B2B2B2B2")
+
+    linked = client.get("/auth/chip/enroll")
+    removed = client.delete("/auth/chip/enroll")
+    still_linked_b = mcp.verify_chip("B2B2B2B2")
+
+    assert linked.json() == {"chip_uid": "A1A1A1A1"}
+    assert removed.json() == {"status": "ok", "unlinked": True}
+    assert mcp.verify_chip("A1A1A1A1") is None
+    assert still_linked_b == "student-b"
+
+
+def test_chip_enrollment_scan_is_limited_to_one_active_scan(monkeypatch):
+    from app import main
+
+    monkeypatch.setattr(main, "active_chip_enrollment_scan", None)
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "scan-owner"})
+
+    assert client.post("/auth/chip/enroll/scan/start").status_code == 200
+    conflict = client.post("/auth/chip/enroll/scan/start")
+
+    assert conflict.status_code == 409
+
 
 def test_tts_endpoint_returns_16khz_pcm_and_logs_only_request_timings(monkeypatch, caplog):
     monkeypatch.delenv("SUPABASE_URL", raising=False)
@@ -74,7 +424,7 @@ def test_tts_endpoint_returns_16khz_pcm_and_logs_only_request_timings(monkeypatc
     response = client.post(
         "/tts",
         json={"text": "Hello Kasarita"},
-        headers={"X-Device-Id": "esp32-s3", "X-Request-Id": "tts-test-1"},
+        headers={"X-Request-Id": "tts-test-1"},
     )
 
     assert response.status_code == 200
@@ -92,19 +442,30 @@ def test_audio_settings_save_and_validate_volume(tmp_path, monkeypatch):
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "audio-settings.db"))
 
     saved = client.put("/settings/audio", json={"speaker_volume": 35})
+    saved_model = client.put("/settings/audio", json={"stt_model": "base.en"})
     loaded = client.get("/settings/audio")
     invalid = client.put("/settings/audio", json={"speaker_volume": 101})
     invalid_rate = client.put("/settings/audio", json={"tts_rate": "extreme"})
+    invalid_model = client.put("/settings/audio", json={"stt_model": "large-v3"})
 
     assert saved.status_code == 200
     assert saved.json() == {"speaker_volume": 35}
+    assert saved_model.status_code == 200
+    assert saved_model.json() == {"stt_model": "base.en"}
     assert loaded.status_code == 200
     assert loaded.json()["speaker_volume"] == 35
+    assert loaded.json()["stt_model"] == "base.en"
+    assert {model["id"] for model in loaded.json()["stt_models"]} == {
+        "sherpa",
+        "small.en",
+        "base.en",
+    }
     assert loaded.json()["tts_voice"] == "en_US-hfc_female-medium.onnx"
     assert loaded.json()["tts_rate"] == "normal"
     assert any(voice["id"] == "en_US-hfc_female-medium.onnx" for voice in loaded.json()["tts_voices"])
     assert invalid.status_code == 422
     assert invalid_rate.status_code == 422
+    assert invalid_model.status_code == 422
 
 
 def test_existing_sqlite_audio_preferences_get_new_defaults(tmp_path, monkeypatch):
@@ -135,6 +496,7 @@ def test_existing_sqlite_audio_preferences_get_new_defaults(tmp_path, monkeypatc
         "speaker_volume": 42,
         "tts_voice": "en_US-hfc_female-medium.onnx",
         "tts_rate": "normal",
+        "stt_model": "base.en",
     }
 
 
@@ -174,7 +536,10 @@ def test_legacy_supabase_audio_settings_default_rate_until_schema_migration(monk
     monkeypatch.setenv("SUPABASE_KEY", "test-key")
 
     def fake_supabase_request(method, table, **kwargs):
-        if kwargs["params"]["select"] == "speaker_volume,tts_voice,tts_rate":
+        selected_columns = kwargs["params"]["select"]
+        if "stt_model" in selected_columns:
+            raise ValueError("column user_preferences.stt_model does not exist")
+        if "tts_rate" in selected_columns:
             raise ValueError("column user_preferences.tts_rate does not exist")
         return [{"speaker_volume": 30, "tts_voice": "azure:en-US-GuyNeural"}]
 
@@ -184,9 +549,12 @@ def test_legacy_supabase_audio_settings_default_rate_until_schema_migration(monk
         "speaker_volume": 30,
         "tts_voice": "azure:en-US-GuyNeural",
         "tts_rate": "normal",
+        "stt_model": "base.en",
     }
     with pytest.raises(ValueError, match="Apply backend/supabase_schema.sql"):
         mcp.save_audio_settings("existing-user", {"tts_rate": "slow"})
+    with pytest.raises(ValueError, match="speech recognition model"):
+        mcp.save_audio_settings("existing-user", {"stt_model": "base.en"})
 
 
 def test_tts_uses_azure_online_voice(monkeypatch):
@@ -267,7 +635,7 @@ def test_tts_requires_authenticated_user_for_supabase_audio_settings(monkeypatch
     response = client.post("/tts", json={"text": "Hello Kasarita"})
 
     assert response.status_code == 401
-    assert "enrolled RFID card" in response.json()["detail"]
+    assert "web access token" in response.json()["detail"]
 
 
 def test_tts_uses_saved_piper_voice(monkeypatch):
@@ -327,7 +695,17 @@ def test_tts_uses_rfid_user_for_matching_device_token(monkeypatch):
 
     audio = array("h", [10000, -10000]).tobytes()
     monkeypatch.setenv("KASARITA_DEVICE_TOKEN", "test-device-token")
-    monkeypatch.setattr(main, "active_device_user", {"id": "rfid-user", "email": None})
+    monkeypatch.setattr(
+        main,
+        "device_sessions",
+        {
+            "esp32-s3": {
+                "user": {"id": "rfid-user", "email": None, "name": "RFID User"},
+                "chip_uid": "A1A1A1A1",
+                "last_activity_at": main.time.time(),
+            }
+        },
+    )
     requested_users = []
 
     def get_settings(user_id):
@@ -344,7 +722,10 @@ def test_tts_uses_rfid_user_for_matching_device_token(monkeypatch):
     monkeypatch.setattr("app.main.get_audio_settings", get_settings)
     response = client.post(
         "/tts",
-        headers={"X-Device-Token": "test-device-token"},
+        headers={
+            "X-Device-Token": "test-device-token",
+            "X-Device-Id": "esp32-s3",
+        },
         json={"text": "Hello Kasarita"},
     )
 
@@ -509,18 +890,34 @@ def test_websocket_chat_creates_reminder_visible_in_rest_endpoint(tmp_path, monk
     assert reminders[0]["remind_at"] == "2030-11-10"
 
 
-def test_authenticated_voice_websocket_streams_sentence_audio_without_logging_content(
+def test_authenticated_voice_websocket_streams_audio_and_logs_escaped_transcript(
     monkeypatch,
     caplog,
 ):
     import app.main as main
 
-    transcript = "How do I organize a long project?"
+    transcript = "How do I organize a long project?\nPlease help."
     answer = "Start by listing the milestones. Then break each one into small tasks."
     audio = b"\x01\x00" * 3000
     monkeypatch.setenv("KASARITA_DEVICE_TOKEN", "test-device-token")
-    monkeypatch.setattr(main, "active_device_user", {"id": "voice-user", "email": None})
-    monkeypatch.setattr(main, "transcribe_pcm", lambda _: transcript)
+    monkeypatch.setattr(
+        main,
+        "device_sessions",
+        {
+            "esp32-s3": {
+                "user": {"id": "voice-user", "email": None, "name": "Voice User"},
+                "chip_uid": "A1A1A1A1",
+                "last_activity_at": main.time.time(),
+            }
+        },
+    )
+    transcribed_models = []
+
+    def transcribe(audio_bytes, model):
+        transcribed_models.append(model)
+        return transcript
+
+    monkeypatch.setattr(main, "transcribe_pcm", transcribe)
     monkeypatch.setattr(
         main,
         "get_audio_settings",
@@ -528,9 +925,16 @@ def test_authenticated_voice_websocket_streams_sentence_audio_without_logging_co
             "speaker_volume": 100,
             "tts_voice": "en_US-hfc_female-medium.onnx",
             "tts_rate": "normal",
+            "stt_model": "base.en",
         },
     )
     monkeypatch.setattr(main, "synthesize_speech_pcm", lambda *_: audio)
+    broadcasts = []
+
+    async def capture_broadcast(payload):
+        broadcasts.append(payload)
+
+    monkeypatch.setattr(main.manager, "broadcast", capture_broadcast)
 
     async def route_message(
         text,
@@ -555,7 +959,10 @@ def test_authenticated_voice_websocket_streams_sentence_audio_without_logging_co
 
     with client.websocket_connect(
         "/ws/voice",
-        headers={"X-Device-Token": "test-device-token"},
+        headers={
+            "X-Device-Token": "test-device-token",
+            "X-Device-Id": "esp32-s3",
+        },
     ) as websocket:
         websocket.send_json({
             "type": "start",
@@ -590,11 +997,22 @@ def test_authenticated_voice_websocket_streams_sentence_audio_without_logging_co
     assert len(audio_chunks) == 4
     assert all(len(chunk) <= 4096 for chunk in audio_chunks)
     assert b"".join(audio_chunks) == audio * 2
+    assert transcribed_models == ["base.en"]
     assert "voice_request id=voice-test-1" in caplog.text
     assert "stt_ms=" in caplog.text
     assert "ai_ms=25" in caplog.text
-    assert transcript not in caplog.text
+    assert "stt_engine=base.en" in caplog.text
+    assert f"transcript={transcript!r}" in caplog.text
     assert answer not in caplog.text
+    assert broadcasts == [{
+        "event_id": "voice-test-1",
+        "reply": answer,
+        "transcript": transcript,
+        "status": "answered",
+        "tool": None,
+        "source": "esp32",
+        "device_id": "esp32-s3",
+    }]
 
 
 def test_voice_websocket_rejects_unauthenticated_connections(monkeypatch):
@@ -610,14 +1028,13 @@ def test_voice_websocket_rejects_unauthenticated_connections(monkeypatch):
 
 
 def test_audio_endpoint_logs_request_timings_without_transcript(monkeypatch, caplog):
-    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: None)
+    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes, *args: None)
     caplog.set_level("INFO", logger="uvicorn.error")
     response = client.post(
         "/audio",
         content=b"\x00\x00\x01\x00",
         headers={
             "Content-Type": "audio/pcm",
-            "X-Device-Id": "dev-1",
             "X-Request-Id": "audio-test-1",
         },
     )
@@ -629,7 +1046,7 @@ def test_audio_endpoint_logs_request_timings_without_transcript(monkeypatch, cap
         "transcript": None,
         "answer": None,
         "action": None,
-        "device_id": "dev-1",
+        "device_id": "unknown",
     }
     assert caplog.text.count("voice_request id=audio-test-1") == 1
     assert "stt_ms=" in caplog.text
@@ -641,8 +1058,16 @@ def test_http_fallback_logs_one_combined_voice_timing(monkeypatch, caplog):
     import app.main as main
 
     request_id = "http-fallback-test-1"
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-1"})
-    monkeypatch.setattr(main, "transcribe_pcm", lambda audio_bytes: "spoken prompt")
+    transcribed_models = []
+
+    def transcribe(audio_bytes, model):
+        transcribed_models.append(model)
+        return "spoken prompt"
+
+    monkeypatch.setattr(main, "transcribe_pcm", transcribe)
 
     async def fake_route(text, user_id, session_id, source, on_ai_text=None, timings=None):
         timings["ai_ms"] = 23
@@ -655,6 +1080,7 @@ def test_http_fallback_logs_one_combined_voice_timing(monkeypatch, caplog):
         lambda user_id: {
             "speaker_volume": 100,
             "tts_voice": "en_US-hfc_female-medium.onnx",
+            "stt_model": "small.en",
         },
     )
     monkeypatch.setattr(main, "synthesize_speech_pcm", lambda *args: b"\x01\x00\x02\x00")
@@ -679,6 +1105,9 @@ def test_http_fallback_logs_one_combined_voice_timing(monkeypatch, caplog):
     assert "ai_ms=23" in caplog.text
     assert "stt_ms=" in caplog.text
     assert "tts_ms=" in caplog.text
+    assert transcribed_models == ["small.en"]
+    assert "stt_engine=small.en" in caplog.text
+    assert "transcript='spoken prompt'" in caplog.text
 
 
 def test_audio_endpoint_rejects_unknown_format():
@@ -694,12 +1123,12 @@ def test_esp32_saves_voice_note_only_for_explicit_request(tmp_path, monkeypatch)
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "voice-notes.db"))
     monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-1"})
-    monkeypatch.setattr(main, "transcribe_pcm", lambda audio_bytes: "Save this as a voice note: Review plant cells.")
+    monkeypatch.setattr(main, "transcribe_pcm", lambda audio_bytes, *args: "Save this as a voice note: Review plant cells.")
 
     response = client.post(
         "/audio",
         content=b"\x00\x00\x01\x00",
-        headers={"Content-Type": "audio/pcm", "X-Device-Id": "esp32-s3"},
+        headers={"Content-Type": "audio/pcm"},
     )
 
     payload = response.json()
@@ -716,7 +1145,7 @@ def test_regular_esp32_command_is_not_archived_as_a_voice_note(tmp_path, monkeyp
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "voice-command.db"))
     monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-1"})
-    monkeypatch.setattr(main, "transcribe_pcm", lambda audio_bytes: "show my tasks")
+    monkeypatch.setattr(main, "transcribe_pcm", lambda audio_bytes, *args: "show my tasks")
     monkeypatch.setattr(main, "call_tool", lambda *args, **kwargs: [])
 
     response = client.post(
@@ -779,7 +1208,7 @@ def test_voice_note_reviewer_is_generated_from_saved_transcript(tmp_path, monkey
 
 def test_audio_endpoint_returns_ai_answer(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "How do Python loops work?")
+    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes, *args: "How do Python loops work?")
 
     async def fake_completion(base_url, payload):
         assert payload["messages"][-1]["content"] == "How do Python loops work?"
@@ -1063,7 +1492,7 @@ def test_voice_command_creates_task_without_ai(tmp_path, monkeypatch):
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "voice-task.db"))
-    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "add Math task Math homework tomorrow")
+    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes, *args: "add Math task Math homework tomorrow")
     response = client.post("/audio", content=b"\x00\x00\x01\x00", headers={"Content-Type": "audio/pcm"})
 
     payload = response.json()
@@ -1078,7 +1507,7 @@ def test_audio_broadcast_includes_event_id_for_duplicate_delivery_deduplication(
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "audio-event-id.db"))
-    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "add Math task Math homework")
+    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes, *args: "add Math task Math homework")
 
     with client.websocket_connect("/ws") as websocket:
         response = client.post(
@@ -1100,13 +1529,13 @@ def test_set_up_review_tasks_voice_command_creates_task_not_reminder(tmp_path, m
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "review-tasks.db"))
     monkeypatch.setattr(
         "app.main.transcribe_pcm",
-        lambda audio_bytes: "set up Math review tasks for programming languages on November 15, 2026",
+        lambda audio_bytes, *args: "set up Math review tasks for programming languages on November 15, 2026",
     )
 
     response = client.post(
         "/audio",
         content=b"\x00\x00\x01\x00",
-        headers={"Content-Type": "audio/pcm", "X-Device-Id": "esp32-s3"},
+        headers={"Content-Type": "audio/pcm"},
     )
 
     payload = response.json()
@@ -1249,7 +1678,7 @@ def test_create_reminder_does_not_retry_other_supabase_errors(monkeypatch):
 
 def test_voice_question_still_uses_ai(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "How do Python loops work?")
+    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes, *args: "How do Python loops work?")
 
     async def fake_completion(base_url, payload):
         assert payload["messages"][-1]["content"] == "How do Python loops work?"
@@ -1299,7 +1728,7 @@ def test_flexible_voice_task_commands(tmp_path, monkeypatch):
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "flexible-voice-tasks.db"))
     # 1. New task with flexible prefix
-    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "new Math task Read documentation tomorrow")
+    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes, *args: "new Math task Read documentation tomorrow")
     res1 = client.post("/audio", content=b"\x00\x00\x01\x00", headers={"Content-Type": "audio/pcm"})
     assert res1.json()["status"] == "action_completed"
     assert res1.json()["action"]["tool"] == "create_task"
@@ -1308,19 +1737,19 @@ def test_flexible_voice_task_commands(tmp_path, monkeypatch):
     assert res1.json()["action"]["result"]["due_date"] == resolve_calendar_date("tomorrow")
 
     # 2. Add a task to prefix
-    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "add Math task study embedded systems")
+    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes, *args: "add Math task study embedded systems")
     res2 = client.post("/audio", content=b"\x00\x00\x01\x00", headers={"Content-Type": "audio/pcm"})
     assert res2.json()["status"] == "action_completed"
     assert res2.json()["action"]["result"]["title"] == "Study embedded systems"
 
     # 3. List tasks
-    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "show tasks")
+    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes, *args: "show tasks")
     res3 = client.post("/audio", content=b"\x00\x00\x01\x00", headers={"Content-Type": "audio/pcm"})
     assert res3.json()["status"] == "action_completed"
     assert res3.json()["action"]["tool"] == "get_tasks"
 
     # 5. Punctuated transcript from Whisper (e.g. comma after task)
-    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes: "Add Math finish embedded systems lab.")
+    monkeypatch.setattr("app.main.transcribe_pcm", lambda audio_bytes, *args: "Add Math finish embedded systems lab.")
     res5 = client.post("/audio", content=b"\x00\x00\x01\x00", headers={"Content-Type": "audio/pcm"})
     assert res5.json()["status"] == "action_completed"
     assert res5.json()["action"]["tool"] == "create_task"

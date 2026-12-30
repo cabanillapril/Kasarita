@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { LayoutDashboard, MessageSquare, CheckSquare, Timer, Award, BarChart3, Settings, LogOut, Bot, X } from 'lucide-react'
+import { LayoutDashboard, MessageSquare, CheckSquare, Timer, Award, BarChart3, Settings, LogOut, X } from 'lucide-react'
 import { useApp } from '../context/store.jsx'
 import Modal from './Modal.jsx'
 
@@ -35,7 +35,7 @@ export default function Sidebar({ open, onClose }) {
       <div className="sidebar-header">
         <div className="brand-logo" onClick={() => handleNav('dashboard')} style={{ cursor: 'pointer', margin: 0, padding: 0 }}>
           <div className="logo-icon">
-            <Bot size={22} />
+            <img className="brand-mark" src="/kasarita_icon.png" alt="" aria-hidden="true" />
           </div>
           <div>
             <div className="brand-title">Kasarita</div>

@@ -1,6 +1,5 @@
 import React, { useState } from 'react'
 import { useApp } from '../context/store.jsx'
-import { Bot } from 'lucide-react'
 
 export default function Auth() {
   const { register, login } = useApp()
@@ -29,7 +28,7 @@ export default function Auth() {
       <div className="boot-card">
         <div className="auth-brand">
           <div className="logo-icon">
-            <Bot size={24} />
+            <img className="brand-mark" src="/kasarita_icon.png" alt="" aria-hidden="true" />
           </div>
           <div>
             <div className="brand-title">Kasarita</div>

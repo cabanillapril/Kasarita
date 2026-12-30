@@ -2,12 +2,13 @@
 
 #include <Arduino.h>
 
-struct DeviceStudyTimer
+enum class ChipScanResult : uint8_t
 {
-    String id;
-    String subject;
-    uint32_t remainingSeconds = 0;
-    bool paused = false;
+    SIGNED_IN,
+    SIGNED_OUT,
+    ENROLLMENT_CAPTURED,
+    UNAUTHORIZED,
+    UNAVAILABLE
 };
 
 enum class VoiceStreamResult : uint8_t
@@ -19,7 +20,7 @@ enum class VoiceStreamResult : uint8_t
 
 bool initNetwork();
 bool sendCommandToBackend(const String& command, String& response);
-bool verifyChipWithBackend(const String& uid, String& response);
+ChipScanResult scanChipWithBackend(const String& uid, String& userName);
 String createVoiceRequestId();
 VoiceStreamResult streamAudioToBackend(
     const int16_t* audio,
@@ -37,8 +38,6 @@ bool sendAudioToBackend(
     String& response,
     bool& hasAnswer
 );
-bool readOpenStudyTimer(DeviceStudyTimer& timer, bool& hasTimer, String& error);
-bool controlStudyTimer(const String& sessionId, const char* action, String& error);
 bool speakTextWithBackend(
     const String& text,
     String& error,

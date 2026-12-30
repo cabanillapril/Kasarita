@@ -51,7 +51,7 @@ Completing or deleting a reminder by speaking its title is not dependable yet. U
 | Resume | “Resume my timer.” |
 | Stop and save | “Stop my study session.” |
 
-Preset durations are Deep Work (90 minutes), Rest & Review (10 minutes), Quick Burst (15 minutes), and Pomodoro (25 minutes). Custom durations can be from 1 to 240 minutes. If you omit the subject, Kasarita asks which active subject to use. Stopping requires at least one active minute; otherwise, cancel the session.
+Preset durations are Deep Work (90 minutes), Rest & Review (10 minutes), Quick Burst (15 minutes), and Pomodoro (25 minutes). Custom durations can be from 1 to 240 minutes. If you omit the subject, Kasarita asks which active subject to use. A session can be stopped at any time.
 
 ## Saved information and progress
 

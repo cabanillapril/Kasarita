@@ -93,6 +93,7 @@ export default function Settings() {
     renameSubject: renameSubjectApi,
     archiveSubject: archiveSubjectApi,
     enrollChip,
+    unlinkChip: unlinkChipApi,
     notificationPreferences,
     setNotificationPreference
   } = useApp()
@@ -102,8 +103,13 @@ export default function Settings() {
   const [editingSubject, setEditingSubject] = useState(null)
   const [subjectDraft, setSubjectDraft] = useState('')
   const [chipUid, setChipUid] = useState('')
+  const [linkedChipUid, setLinkedChipUid] = useState('')
+  const [linkedChipStatus, setLinkedChipStatus] = useState('Loading linked card...')
   const [enrollingChip, setEnrollingChip] = useState(false)
+  const [scanningChip, setScanningChip] = useState(false)
+  const [unlinkingChip, setUnlinkingChip] = useState(false)
   const [confirmLogout, setConfirmLogout] = useState(false)
+  const [confirmUnlinkChip, setConfirmUnlinkChip] = useState(false)
   const [processingProfileImage, setProcessingProfileImage] = useState(false)
   const [speakerVolume, setSpeakerVolume] = useState(100)
   const [speakerVolumeStatus, setSpeakerVolumeStatus] = useState('Loading...')
@@ -111,6 +117,8 @@ export default function Settings() {
   const [ttsVoice, setTtsVoice] = useState('en_US-hfc_female-medium.onnx')
   const [ttsRate, setTtsRate] = useState('normal')
   const [ttsVoices, setTtsVoices] = useState([])
+  const [sttModel, setSttModel] = useState('base.en')
+  const [sttModels, setSttModels] = useState([])
   const profileImageInputRef = useRef(null)
   const volumeSaveTimerRef = useRef(null)
   const volumeRequestRef = useRef(0)
@@ -118,6 +126,29 @@ export default function Settings() {
 
   const user = currentUser || { name: 'Student', email: 'student@email.com' }
   const subjects = subjectRecords.filter((subject) => !subject.archived_at)
+
+  useEffect(() => {
+    if (!currentUser) return undefined
+    let active = true
+    authFetch(`${API_BASE}/auth/chip/enroll`)
+      .then(async (response) => {
+        const payload = await response.json()
+        if (!response.ok) throw new Error(payload.detail || 'Could not load the linked RFID card.')
+        return payload
+      })
+      .then((payload) => {
+        if (!active) return
+        setLinkedChipUid(payload.chip_uid || '')
+        setLinkedChipStatus('')
+      })
+      .catch((error) => {
+        if (!active) return
+        setLinkedChipStatus(error.message || 'Could not load the linked RFID card.')
+      })
+    return () => {
+      active = false
+    }
+  }, [authFetch, currentUser?.id])
 
   useEffect(() => {
     let active = true
@@ -133,6 +164,8 @@ export default function Settings() {
         setTtsVoice(payload.tts_voice || 'en_US-hfc_female-medium.onnx')
         setTtsRate(payload.tts_rate || 'normal')
         setTtsVoices(payload.tts_voices || [])
+        setSttModel(payload.stt_model || 'base.en')
+        setSttModels(payload.stt_models || [])
         setSpeakerVolumeStatus('Saved')
       })
       .catch((error) => {
@@ -273,13 +306,64 @@ export default function Settings() {
     if (!chipUid.trim()) return
     setEnrollingChip(true)
     try {
-      await enrollChip(chipUid)
+      const result = await enrollChip(chipUid)
+      setLinkedChipUid(result.chip.chip_uid)
       setChipUid('')
       showToast('RFID card enrolled successfully.')
     } catch (error) {
       showToast(error.message || 'Could not enroll RFID card.')
     } finally {
       setEnrollingChip(false)
+    }
+  }
+
+  async function removeLinkedChip() {
+    setUnlinkingChip(true)
+    try {
+      await unlinkChipApi()
+      setLinkedChipUid('')
+      setChipUid('')
+      setConfirmUnlinkChip(false)
+      showToast('RFID card unlinked.')
+    } catch (error) {
+      showToast(error.message || 'Could not unlink the RFID card.')
+    } finally {
+      setUnlinkingChip(false)
+    }
+  }
+
+  async function scanChip() {
+    setScanningChip(true)
+    try {
+      const startResponse = await authFetch(`${API_BASE}/auth/chip/enroll/scan/start`, {
+        method: 'POST'
+      })
+      const startPayload = await startResponse.json()
+      if (!startResponse.ok) {
+        throw new Error(startPayload.detail || 'Could not start an RFID scan.')
+      }
+
+      const expiresAt = Date.now() + startPayload.expires_in * 1000
+      while (Date.now() < expiresAt) {
+        await new Promise((resolve) => setTimeout(resolve, 750))
+        const response = await authFetch(
+          `${API_BASE}/auth/chip/enroll/scan/${encodeURIComponent(startPayload.challenge_id)}`
+        )
+        const payload = await response.json()
+        if (!response.ok) {
+          throw new Error(payload.detail || 'Could not read the RFID scan.')
+        }
+        if (payload.status === 'scanned') {
+          setChipUid(payload.chip_uid)
+          showToast('RFID UID scanned. Enroll it to link it to your account.')
+          return
+        }
+      }
+      showToast('No card scanned. Start another scan and tap your RFID card.')
+    } catch (error) {
+      showToast(error.message || 'Could not scan an RFID card.')
+    } finally {
+      setScanningChip(false)
     }
   }
 
@@ -399,8 +483,26 @@ export default function Settings() {
 
       <Section title="RFID Card" icon={<Shield size={18} />} tourId="settings-device">
         <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem', marginBottom: '1rem' }}>
-          Scan the card with the ESP32 and copy its UID from the serial monitor.
+          Scan a card with the ESP32 to load its UID here, then enroll it to link it to your account.
         </p>
+        {linkedChipUid && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginBottom: '1rem', flexWrap: 'wrap' }}>
+            <span>Linked card: <strong>{linkedChipUid}</strong></span>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => setConfirmUnlinkChip(true)}
+              disabled={unlinkingChip}
+            >
+              Unlink card
+            </button>
+          </div>
+        )}
+        {linkedChipStatus && (
+          <p className="form-error" role="status" style={{ marginBottom: '1rem' }}>
+            {linkedChipStatus}
+          </p>
+        )}
         <form onSubmit={submitChipEnrollment} style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
           <input
             value={chipUid}
@@ -411,11 +513,25 @@ export default function Settings() {
             required
             style={{ flex: '1 1 220px' }}
           />
-          <button type="submit" className="btn btn-accent" disabled={enrollingChip}>
+          <button type="button" className="btn btn-ghost" onClick={scanChip} disabled={enrollingChip || scanningChip}>
+            {scanningChip ? 'Waiting for card...' : 'Scan card'}
+          </button>
+          <button type="submit" className="btn btn-accent" disabled={enrollingChip || scanningChip}>
             {enrollingChip ? 'Enrolling...' : 'Enroll card'}
           </button>
         </form>
       </Section>
+      {confirmUnlinkChip && (
+        <Modal title="Unlink RFID card?" onClose={() => setConfirmUnlinkChip(false)}>
+          <p className="confirm-copy">This card will no longer sign in to your Kasarita device.</p>
+          <div className="confirm-actions">
+            <button className="btn btn-ghost" onClick={() => setConfirmUnlinkChip(false)}>Cancel</button>
+            <button className="btn btn-accent" onClick={removeLinkedChip} disabled={unlinkingChip}>
+              {unlinkingChip ? 'Unlinking...' : 'Unlink card'}
+            </button>
+          </div>
+        </Modal>
+      )}
 
       <Section title="Preferences, Notifications & Audio" icon={<Bell size={18} />} tourId="settings-preferences">
         <div className="settings-controls-grid">
@@ -435,6 +551,28 @@ export default function Settings() {
 
           <div className="settings-control-group">
             <h4>Voice Controls</h4>
+            <SettingRow label="Speech Recognition" desc="Choose the backend model for voice commands">
+              <select
+                aria-label="Speech recognition model"
+                value={sttModel}
+                disabled={
+                  speakerVolumeStatus === 'Loading...' ||
+                  speakerVolumeStatus === 'Unavailable' ||
+                  sttModels.length === 0
+                }
+                onChange={(event) => {
+                  const model = event.target.value
+                  setSttModel(model)
+                  saveAudioSetting('stt_model', model)
+                }}
+              >
+                {sttModels.map((model) => (
+                  <option key={model.id} value={model.id}>
+                    {model.label}
+                  </option>
+                ))}
+              </select>
+            </SettingRow>
             <SettingRow label="Voice Volume" desc="Set the spoken reply volume on your ESP32 speaker">
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
                 <input

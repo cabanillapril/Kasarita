@@ -37,19 +37,37 @@ Run the updated `supabase_schema.sql` to add the task `subject` column and remin
 
 The web Settings page saves the ESP32 speaker volume and assistant voice per user. The backend applies the saved TTS voice and volume to each ESP32 request. Run the updated `supabase_schema.sql` to add these fields when using Supabase.
 
-Local Faster-Whisper remains the default for speech recognition and keeps recordings on the backend. It uses the `small.en` model on CPU with int8 computation by default, which may improve English transcription accuracy over `base.en` at the cost of more CPU use and latency. The model is downloaded and cached on first use. Set `WHISPER_MODEL=base.en` in `backend/.env` to use the smaller, faster model instead. The Assistant Voice dropdown offers local Piper voices and optional Azure neural voices. Speaking Speed applies to both Piper and Azure; faster Piper speech is shorter but may sound less natural. To enable Azure voices, create an Azure Speech resource on the Free (F0) tier and configure its `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION` in `backend/.env`. Azure F0 includes 0.5 million neural text-to-speech characters per month. Azure receives assistant reply text when an online voice is selected. Do not put the Azure key in frontend code or commit `.env`. See [Azure Speech pricing](https://azure.microsoft.com/en-us/pricing/details/speech/) for current quotas.
+The default English speech recognizer is Whisper `base.en`. Sherpa-ONNX streaming Zipformer is also available as a selectable backend model; it runs on the backend CPU, and the ESP32 firmware and CMake configuration are unchanged. The current ESP32 protocol still uploads the complete recording before recognition starts, so selecting Zipformer tests its recognition latency and behavior, not live microphone streaming. To use Sherpa, download its four int8 model files from the [official English streaming Zipformer model](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26) into the backend model directory:
 
-Backend logs report ESP32 audio upload, STT, and TTS start/completion, elapsed time, and byte counts where relevant. Spoken text and audio contents are not logged.
+```powershell
+$modelDir = "models\sherpa-onnx-streaming-zipformer-en-2023-06-26"
+New-Item -ItemType Directory -Force $modelDir | Out-Null
+$base = "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26/resolve/main"
+@(
+  "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+  "decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+  "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+  "tokens.txt"
+) | ForEach-Object {
+  Invoke-WebRequest -Uri "$base/$_" -OutFile (Join-Path $modelDir $_)
+}
+```
 
-On Windows, preload the model from the `backend` directory before testing voice requests so its first download does not make the ESP32 wait for a response:
+Install the backend requirements before starting the server. In Settings under Voice Controls, each user can select Sherpa-ONNX Zipformer, Whisper `small.en`, or Whisper `base.en` for ESP32 speech recognition; `base.en` is the default for new or unconfigured preferences. Existing saved model choices are preserved. Whisper downloads its selected model into the backend machine's model cache the first time it is used. Local SQLite databases are migrated automatically; when using Supabase, apply `supabase_schema.sql` to add the `stt_model` preference column. The Assistant Voice dropdown offers local Piper voices and optional Azure neural voices. Speaking Speed applies to both Piper and Azure; faster Piper speech is shorter but may sound less natural. To enable Azure voices, create an Azure Speech resource on the Free (F0) tier and configure its `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION` in `backend/.env`. Azure F0 includes 0.5 million neural text-to-speech characters per month. Azure receives assistant reply text when an online voice is selected. Do not put the Azure key in frontend code or commit `.env`. See [Azure Speech pricing](https://azure.microsoft.com/en-us/pricing/details/speech/) for current quotas.
+
+Backend request summaries include the active `stt_engine`, recognized transcript, and STT, AI, TTS, and total durations. Transcripts may contain private speech; audio contents, tokens, and keys are not logged.
+
+On Windows, confirm the Sherpa model files were extracted to `backend/models/sherpa-onnx-streaming-zipformer-en-2023-06-26` before selecting it. Whisper model files download automatically on first use.
 
 ```powershell
 .\.venv\Scripts\python.exe -c "from faster_whisper import WhisperModel; WhisperModel('small.en', device='cpu', compute_type='int8'); print('small.en ready')"
 ```
 
-The first run downloads and caches the model; subsequent backend runs load it from the local cache.
+The command above preloads `small.en`; replace it with `base.en` to preload that model instead.
 
-For Supabase-backed per-user volume, the ESP32 must authenticate as the same account. PlatformIO reads `KASARITA_DEVICE_TOKEN` from the build environment or `backend/.env` and includes it in firmware requests so the backend can associate the device with the RFID user. Build and upload the firmware once after configuring this token; later volume changes in Settings apply without another upload. The token is embedded in the firmware binary, so keep that binary private. Tap an enrolled RFID card before asking the ESP32 to speak; otherwise the backend rejects the TTS request instead of silently using the default local volume.
+PlatformIO reads `KASARITA_DEVICE_TOKEN` from the build environment or `backend/.env` and includes it with the ESP32 device ID in requests. The backend requires this token and keeps each device's active RFID user separate. Build and upload the firmware once after configuring the token; keep the firmware binary private because it contains the token. Web sign-in remains email/password. Link or unlink an RFID card in web Settings; scanning a card there only captures its UID and does not sign in or sign out the device.
+
+The ESP32 signs out after five minutes without user activity. Timer polling does not reset this timeout, and a running study session prevents timeout or card switching. Override the duration with the positive integer `KASARITA_DEVICE_IDLE_TIMEOUT_SECONDS` (default `300`). A paused session remains saved when its user signs out or switches cards.
 
 ## ESP32 voice notes
 

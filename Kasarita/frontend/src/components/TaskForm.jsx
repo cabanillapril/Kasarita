@@ -45,15 +45,16 @@ export default function TaskForm({ existing, onDone }) {
       due: due || null,
       notes: notes.trim()
     }
+    if (!isEdit) {
+      void addTask(fields)
+      onDone()
+      return
+    }
+
     setSaving(true)
     try {
-      if (isEdit) {
-        const saved = await updateTask(existing.id, fields)
-        if (!saved) return
-      } else {
-        const saved = await addTask(fields)
-        if (!saved) return
-      }
+      const saved = await updateTask(existing.id, fields)
+      if (!saved) return
       onDone()
     } finally {
       setSaving(false)

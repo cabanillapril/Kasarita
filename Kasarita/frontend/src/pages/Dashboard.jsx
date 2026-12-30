@@ -12,7 +12,7 @@ const CS_FACTS = [
   { emoji: '⚡', fact: 'A modern CPU can execute billions of instructions per second. If a human performed one operation per second, it would take 31 years to match what a CPU does in 1 second.' },
   { emoji: '🔢', fact: 'All data in a computer is ultimately stored as binary (0s and 1s). A single "bit" is the smallest unit of data — short for "binary digit".' },
   { emoji: '🎮', fact: 'The first video game ever created was "Tennis for Two" in 1958, displayed on an oscilloscope screen. Pong came 14 years later in 1972.' },
-  { emoji: '🤖', fact: 'The term "Artificial Intelligence" was coined by John McCarthy in 1956 at the Dartmouth Conference — the same year the first AI program was written.' },
+  { logo: true, fact: 'The term "Artificial Intelligence" was coined by John McCarthy in 1956 at the Dartmouth Conference — the same year the first AI program was written.' },
   { emoji: '📱', fact: 'There are more mobile phones on Earth than toothbrushes. As of 2024, over 6.9 billion people own a smartphone.' },
   { emoji: '🔐', fact: 'Modern encryption uses 256-bit keys. Breaking one would take longer than the current age of the universe, even with the fastest supercomputer.' },
   { emoji: '☁️', fact: 'The "cloud" is just someone else\'s computer — millions of physical servers in massive data centers around the world.' },
@@ -178,7 +178,8 @@ export default function Dashboard() {
                     type="button"
                     className="task-checkbox"
                     onClick={() => toggleTask(task.id)}
-                    aria-label={`Mark ${task.title} complete`}
+                    aria-label={task.isSaving ? `Saving ${task.title}` : `Mark ${task.title} complete`}
+                    disabled={task.isSaving}
                   >
                   </button>
                   <div>
@@ -186,6 +187,7 @@ export default function Dashboard() {
                     <div style={{ fontWeight: '600', fontSize: '0.95rem' }}>{task.title}</div>
                     <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
                       {task.subject || task.category || 'General'} • {task.due ? `Due ${task.due}` : 'No deadline'}
+                      {task.isSaving && ' • Saving...'}
                     </div>
                   </div>
                 </div>
@@ -328,7 +330,9 @@ export default function Dashboard() {
         </div>
 
         <div className={`funfact-body ${factFading ? 'fading' : ''}`}>
-          <span className="funfact-emoji">{CS_FACTS[factIndex].emoji}</span>
+          {CS_FACTS[factIndex].logo
+            ? <img className="funfact-logo" src="/kasarita_icon.png" alt="" aria-hidden="true" />
+            : <span className="funfact-emoji">{CS_FACTS[factIndex].emoji}</span>}
           <p className="funfact-text">{CS_FACTS[factIndex].fact}</p>
         </div>
 

@@ -127,6 +127,113 @@ def test_study_sessions_persist_pause_time_and_reject_second_open_session(tmp_pa
     assert history[0]["minutes"] == 25
 
 
+def test_device_timer_pause_avoids_duplicate_session_and_subject_reads(monkeypatch):
+    session_id = "00000000-0000-0000-0000-000000000001"
+    session = {
+        "id": session_id,
+        "user_id": "student-1",
+        "subject_id": "subject-1",
+        "started_at": "2025-01-01T00:00:00+00:00",
+        "ended_at": None,
+        "duration_minutes": 25,
+        "paused_at": None,
+        "paused_seconds": 0,
+        "minutes": None,
+    }
+    subject = {
+        "id": "subject-1",
+        "user_id": "student-1",
+        "name": "Math",
+        "archived_at": None,
+        "created_at": "2025-01-01T00:00:00+00:00",
+    }
+    calls = []
+
+    def fake_supabase_request(method, table, **kwargs):
+        calls.append((method, table))
+        if method == "GET" and table == "study_sessions":
+            return [session.copy()]
+        if method == "GET" and table == "subjects":
+            return [subject]
+        if method == "PATCH" and table == "study_sessions":
+            session.update(kwargs["json"])
+            return [session.copy()]
+        raise AssertionError(f"Unexpected Supabase request: {method} {table}")
+
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-1"})
+    monkeypatch.setattr(mcp, "use_supabase", lambda: True)
+    monkeypatch.setattr(mcp, "supabase_request", fake_supabase_request)
+
+    response = client.post(f"/study-sessions/{session_id}/pause")
+
+    assert response.status_code == 200
+    assert response.json()["session"]["subject_name"] == "Math"
+    assert response.json()["session"]["paused_at"]
+    assert calls == [
+        ("GET", "study_sessions"),
+        ("GET", "subjects"),
+        ("PATCH", "study_sessions"),
+    ]
+
+
+def test_start_study_session_reuses_subject_lookup_for_response(monkeypatch):
+    subject = {
+        "id": "subject-1",
+        "user_id": "student-1",
+        "name": "Math",
+        "archived_at": None,
+        "created_at": "2025-01-01T00:00:00+00:00",
+    }
+    calls = []
+
+    def fake_supabase_request(method, table, **kwargs):
+        calls.append((method, table))
+        if method == "GET" and table == "subjects":
+            return [subject]
+        if method == "GET" and table == "study_sessions":
+            return []
+        if method == "POST" and table == "study_sessions":
+            return [kwargs["json"]]
+        raise AssertionError(f"Unexpected Supabase request: {method} {table}")
+
+    monkeypatch.setattr(mcp, "use_supabase", lambda: True)
+    monkeypatch.setattr(mcp, "supabase_request", fake_supabase_request)
+
+    session = mcp.start_study_session("student-1", "subject-1")
+
+    assert session["subject_name"] == "Math"
+    assert calls == [
+        ("GET", "subjects"),
+        ("GET", "study_sessions"),
+        ("POST", "study_sessions"),
+    ]
+
+
+def test_update_task_uses_uuid_without_fetching_all_tasks(monkeypatch):
+    task_id = "00000000-0000-0000-0000-000000000002"
+    calls = []
+
+    def fake_supabase_request(method, table, **kwargs):
+        calls.append((method, table))
+        if method == "GET" and table == "tasks":
+            return [{"status": "pending", "completed_on": None}]
+        if method == "PATCH" and table == "tasks":
+            return [{"id": task_id, **kwargs["json"]}]
+        raise AssertionError(f"Unexpected Supabase request: {method} {table}")
+
+    def unexpected_task_search(*args, **kwargs):
+        raise AssertionError("UUID task IDs should not require a task-list lookup.")
+
+    monkeypatch.setattr(mcp, "use_supabase", lambda: True)
+    monkeypatch.setattr(mcp, "supabase_request", fake_supabase_request)
+    monkeypatch.setattr(mcp, "find_task_id", unexpected_task_search)
+
+    task = mcp.update_task(task_id, {"status": "completed"}, "student-1")
+
+    assert task["status"] == "completed"
+    assert calls == [("GET", "tasks"), ("PATCH", "tasks")]
+
+
 def test_cancel_removes_open_session_without_history(tmp_path, monkeypatch):
     configure_local_database(tmp_path, monkeypatch)
     math = next(item for item in client.get("/subjects").json()["subjects"] if item["name"] == "Math")
@@ -289,6 +396,25 @@ def test_sessions_under_ten_active_minutes_do_not_award_session_xp(tmp_path, mon
     assert mcp._get_gamification_state("student-1")["streak"] == 0
 
 
+def test_study_session_can_be_stopped_before_one_active_minute(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+    now = [datetime(2025, 1, 1, 0, 0, tzinfo=timezone.utc)]
+    monkeypatch.setattr(mcp, "utc_now", lambda: now[0])
+    subject = client.get("/subjects").json()["subjects"][0]
+    started = client.post(
+        "/study-sessions",
+        json={"subject_id": subject["id"], "duration_minutes": 25},
+    )
+    session = started.json()["session"]
+
+    now[0] += timedelta(seconds=10)
+    stopped = client.post(f"/study-sessions/{session['id']}/stop")
+
+    assert stopped.status_code == 200
+    assert stopped.json()["session"]["minutes"] == 1
+    assert client.get("/study-sessions/open").json()["session"] is None
+
+
 def test_streak_is_rebuilt_from_persisted_sessions_on_progress_refresh(tmp_path, monkeypatch):
     configure_local_database(tmp_path, monkeypatch)
     clock = [datetime(2025, 1, 1, 0, 0, tzinfo=timezone.utc)]
@@ -324,19 +450,28 @@ def test_streak_is_rebuilt_from_persisted_sessions_on_progress_refresh(tmp_path,
     assert refreshed["lastStudyDate"] == "2025-01-01"
 
 
-def test_device_timer_stays_hidden_and_stop_awards_xp_to_the_session_owner(tmp_path, monkeypatch):
-    configure_local_database(tmp_path, monkeypatch)
+def test_device_timer_is_visible_and_scoped_to_the_signed_in_user(tmp_path, monkeypatch):
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "device-timer.db"))
+    monkeypatch.setenv("KASARITA_DEVICE_IDLE_TIMEOUT_SECONDS", "300")
     token = "shared-device-secret"
     monkeypatch.setenv("KASARITA_DEVICE_TOKEN", token)
-    monkeypatch.setattr(main, "active_device_user", {"id": "student-A"})
     monkeypatch.setattr(
         main,
-        "current_user",
-        lambda request: main.active_device_user or {"id": "local-user"},
+        "device_sessions",
+        {
+            "esp32-s3": {
+                "user": {"id": "student-A", "name": "Student A"},
+                "chip_uid": "AAAA",
+                "last_activity_at": main.time.time(),
+            }
+        },
     )
+    mcp.initialize_database()
     now = [datetime(2025, 1, 1, 0, 0, tzinfo=timezone.utc)]
     monkeypatch.setattr(mcp, "utc_now", lambda: now[0])
-    headers = {"x-device-token": token}
+    headers = {"X-Device-Token": token, "X-Device-Id": "esp32-s3"}
 
     subject = client.get("/subjects", headers=headers).json()["subjects"][0]
     started = client.post(
@@ -347,23 +482,23 @@ def test_device_timer_stays_hidden_and_stop_awards_xp_to_the_session_owner(tmp_p
     session = started.json()["session"]
     assert session["source"] == "device"
 
-    monkeypatch.setattr(main, "active_device_user", {"id": "student-B"})
     open_timer = client.get("/study-sessions/open", headers=headers).json()["session"]
-    assert open_timer is None
-    now[0] += timedelta(minutes=10)
-    stopped = client.post(
+    assert open_timer["id"] == session["id"]
+    assert open_timer["remaining_seconds"] == 25 * 60
+
+    main.device_sessions["esp32-s3"] = {
+        "user": {"id": "student-B", "name": "Student B"},
+        "chip_uid": "BBBB",
+        "last_activity_at": main.time.time(),
+    }
+    open_timer_for_b = client.get("/study-sessions/open", headers=headers).json()["session"]
+    stop_a_session_as_b = client.post(
         f"/study-sessions/{session['id']}/stop",
         headers=headers,
     )
 
-    assert stopped.status_code == 200
-    with mcp.connect() as connection:
-        session_award = connection.execute(
-            "SELECT amount FROM xp_events WHERE user_id = ? AND source_type = 'session' AND source_id = ?",
-            ("student-A", session["id"]),
-        ).fetchone()
-    assert session_award["amount"] == 30
-    assert mcp._get_xp_total("student-B") == 0
+    assert open_timer_for_b is None
+    assert stop_a_session_as_b.status_code == 404
 
 
 def test_deep_focus_requires_one_session_of_thirty_active_minutes(tmp_path, monkeypatch):

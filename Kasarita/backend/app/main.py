@@ -7,6 +7,7 @@ import secrets
 import sqlite3
 import time
 import sys
+from threading import Lock
 import wave
 from datetime import date
 from array import array
@@ -43,10 +44,15 @@ from .mcp import (
     get_memory_messages,
     clear_memory,
     enroll_chip,
+    get_enrolled_chip,
+    normalize_chip_uid,
+    unlink_chip,
     verify_chip,
     use_supabase,
     get_audio_settings,
     save_audio_settings,
+    DEFAULT_STT_MODEL,
+    STT_MODELS,
     DEFAULT_TTS_RATE,
     TTS_RATES,
     get_study_progress,
@@ -57,7 +63,6 @@ from .mcp import (
     archive_subject,
     start_study_session,
     get_open_study_session,
-    get_study_session_by_id,
     list_study_sessions,
     pause_study_session,
     resume_study_session,
@@ -115,12 +120,19 @@ pending_task_deletions: dict[str, dict[str, Any]] = {}
 pending_study_sessions: dict[str, dict[str, int]] = {}
 pending_voice_notes: set[str] = set()
 pending_http_voice_metrics: dict[str, dict[str, Any]] = {}
+DEVICE_DISABLED_TIMER_TOOLS = frozenset({
+    "start_study_session",
+    "pause_study_session",
+    "resume_study_session",
+    "stop_study_session",
+})
 # ─────────────────────────────────────────────────────────────────────────────
 
 app = FastAPI(title="Kasarita Backend", version="0.1.0")
-chip_login_challenges: dict[str, dict[str, Any]] = {}
-chip_auth_sessions: dict[str, dict[str, Any]] = {}
-active_device_user: Optional[dict[str, Any]] = None
+active_chip_enrollment_scan: Optional[dict[str, Any]] = None
+chip_enrollment_scan_lock = Lock()
+device_sessions: dict[str, dict[str, Any]] = {}
+device_sessions_lock = Lock()
 
 app.add_middleware(
     CORSMiddleware,
@@ -158,6 +170,7 @@ class AudioSettingsRequest(BaseModel):
     speaker_volume: Optional[int] = Field(default=None, ge=0, le=100)
     tts_voice: Optional[str] = Field(default=None, min_length=1, max_length=100)
     tts_rate: Optional[str] = Field(default=None, min_length=1, max_length=10)
+    stt_model: Optional[str] = Field(default=None, min_length=1, max_length=40)
 
 class TTSNotConfiguredError(RuntimeError):
     pass
@@ -459,6 +472,7 @@ def read_audio_settings(request: Request):
     return {
         **settings,
         "tts_voices": available_tts_voices(),
+        "stt_models": available_stt_models(),
     }
 
 
@@ -472,6 +486,8 @@ def update_audio_settings(req: AudioSettingsRequest, request: Request):
         raise HTTPException(status_code=422, detail="Audio settings cannot be null.")
     if "tts_rate" in updates and updates["tts_rate"] not in TTS_RATES:
         raise HTTPException(status_code=422, detail="Speech rate must be slow, normal, or fast.")
+    if "stt_model" in updates and updates["stt_model"] not in STT_MODELS:
+        raise HTTPException(status_code=422, detail="Select an available speech recognition model.")
     selected_voice = next(
         (voice for voice in available_tts_voices() if voice["id"] == updates.get("tts_voice")),
         None,
@@ -490,22 +506,139 @@ def update_audio_settings(req: AudioSettingsRequest, request: Request):
     return {key: settings[key] for key in updates}
 
 
-def current_user(request: Optional[Request]) -> dict[str, Any]:
+def device_idle_timeout_seconds() -> int:
+    configured = os.getenv("KASARITA_DEVICE_IDLE_TIMEOUT_SECONDS", "300")
+    try:
+        timeout = int(configured)
+    except ValueError as error:
+        raise RuntimeError(
+            "KASARITA_DEVICE_IDLE_TIMEOUT_SECONDS must be a positive integer."
+        ) from error
+    if timeout <= 0:
+        raise RuntimeError(
+            "KASARITA_DEVICE_IDLE_TIMEOUT_SECONDS must be a positive integer."
+        )
+    return timeout
+
+
+def _has_device_identity(request: Request) -> bool:
+    return bool(
+        request.headers.get("x-device-token")
+        or request.headers.get("x-device-id")
+    )
+
+
+def has_valid_device_token(request: Request) -> bool:
+    provided = request.headers.get("x-device-token", "")
+    configured = os.getenv("KASARITA_DEVICE_TOKEN", "")
+    device_id = request.headers.get("x-device-id", "")
+    return bool(
+        provided
+        and configured
+        and device_id
+        and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", device_id)
+        and secrets.compare_digest(provided, configured)
+    )
+
+
+def require_valid_device_token(request: Request) -> str:
+    configured = os.getenv("KASARITA_DEVICE_TOKEN", "")
+    if not configured:
+        raise HTTPException(
+            status_code=503,
+            detail="Device authentication is not configured.",
+        )
+    provided = request.headers.get("x-device-token", "")
+    if not provided or not secrets.compare_digest(provided, configured):
+        raise HTTPException(status_code=401, detail="A valid device token is required.")
+    device_id = request.headers.get("x-device-id", "")
+    if not device_id:
+        raise HTTPException(status_code=401, detail="A device ID is required.")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", device_id):
+        raise HTTPException(status_code=400, detail="The device ID is invalid.")
+    return device_id
+
+
+def clear_device_session(
+    device_id: str,
+    expected_session: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    with device_sessions_lock:
+        session = device_sessions.get(device_id)
+        if session is None or (
+            expected_session is not None and session is not expected_session
+        ):
+            return None
+        device_sessions.pop(device_id, None)
+
+    user_id = session["user"]["id"]
+    pending_task_deletions.pop(user_id, None)
+    pending_study_sessions.pop(user_id, None)
+    pending_voice_notes.discard(user_id)
+    return session
+
+
+def clear_device_sessions_for_chip(user_id: str, chip_uid: str) -> None:
+    with device_sessions_lock:
+        sessions = list(device_sessions.items())
+    for device_id, session in sessions:
+        if (
+            session["user"]["id"] == user_id
+            and session["chip_uid"] == chip_uid
+        ):
+            clear_device_session(device_id, session)
+
+
+def active_device_user(
+    device_id: str,
+    record_activity: bool = True,
+) -> Optional[dict[str, Any]]:
+    with device_sessions_lock:
+        session = device_sessions.get(device_id)
+    if session is None:
+        return None
+
+    now = time.time()
+    timeout = device_idle_timeout_seconds()
+
+    expired_session = None
+    with device_sessions_lock:
+        if device_sessions.get(device_id) is not session:
+            return None
+        latest_activity = float(session.get("last_activity_at", now))
+        if now - latest_activity >= timeout:
+            expired_session = device_sessions.pop(device_id)
+        elif record_activity:
+            session["last_activity_at"] = now
+    if expired_session:
+        user_id = expired_session["user"]["id"]
+        pending_task_deletions.pop(user_id, None)
+        pending_study_sessions.pop(user_id, None)
+        pending_voice_notes.discard(user_id)
+        return None
+    return session["user"]
+
+
+def current_user(
+    request: Optional[Request],
+    record_activity: bool = True,
+) -> dict[str, Any]:
     if request is None:
         return {"id": "local-user", "email": None}
+    if _has_device_identity(request):
+        device_id = require_valid_device_token(request)
+        user = active_device_user(
+            device_id,
+            record_activity=record_activity,
+        )
+        if user is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Tap your RFID card to sign in to this device.",
+            )
+        return user
+
     authorization = request.headers.get("authorization", "")
-    device_token = request.headers.get("x-device-token", "")
-    configured_device_token = os.getenv("KASARITA_DEVICE_TOKEN", "")
-    if device_token and configured_device_token and device_token == configured_device_token:
-        if active_device_user:
-            return active_device_user
-    if authorization.lower().startswith("bearer "):
-        token = authorization.split(" ", 1)[1].strip()
-        session = chip_auth_sessions.get(token)
-        if session and session["expires_at"] > time.time():
-            return session["user"]
-        if session:
-            chip_auth_sessions.pop(token, None)
     if not os.getenv("SUPABASE_URL") or not os.getenv("SUPABASE_KEY"):
         return {"id": "local-user", "email": None}
     if not authorization.lower().startswith("bearer ") and os.getenv("KASARITA_REQUIRE_AUTH", "false").lower() != "true":
@@ -585,20 +718,6 @@ def raise_study_api_error(error: ValueError) -> None:
     raise HTTPException(status_code=status_code, detail=detail) from error
 
 
-def has_valid_device_token(request: Request) -> bool:
-    provided = request.headers.get("x-device-token", "")
-    configured = os.getenv("KASARITA_DEVICE_TOKEN", "")
-    return bool(provided and configured and secrets.compare_digest(provided, configured))
-
-
-def session_operation_user_id(request: Request, session_id: str) -> str:
-    if has_valid_device_token(request):
-        session = get_study_session_by_id(session_id)
-        if session and session.get("source") == "device":
-            return str(session["user_id"])
-    return current_user(request)["id"]
-
-
 @app.get("/subjects")
 def read_subjects(request: Request, include_archived: bool = False):
     user = current_user(request)
@@ -643,22 +762,31 @@ def read_study_sessions(request: Request, limit: int = 100):
 
 @app.get("/study-sessions/open")
 def read_open_study_session(request: Request):
-    if has_valid_device_token(request):
-        return {"session": None}
+    is_device_request = _has_device_identity(request)
+    if is_device_request:
+        device_id = require_valid_device_token(request)
+        user = active_device_user(device_id, record_activity=False)
+        if user is None:
+            return {"session": None, "device_user": None}
+    else:
+        user = current_user(request)
 
     session = None
-    user = current_user(request)
     session = get_open_study_session(user["id"])
     if session is None:
-        return {"session": None}
+        response = {"session": None}
+    else:
+        remaining_seconds = mcp_module.study_session_remaining_seconds(session)
+        session = {
+            **session,
+            "remaining_seconds": remaining_seconds,
+            "is_paused": bool(session.get("paused_at")),
+        }
+        response = {"session": session}
 
-    remaining_seconds = mcp_module.study_session_remaining_seconds(session)
-    session = {
-        **session,
-        "remaining_seconds": remaining_seconds,
-        "is_paused": bool(session.get("paused_at")),
-    }
-    return {"session": session}
+    if is_device_request:
+        response["device_user"] = {"name": user.get("name") or "Student"}
+    return response
 
 
 @app.post("/study-sessions", status_code=201)
@@ -679,90 +807,163 @@ def add_study_session(req: StudySessionStartRequest, request: Request):
 
 @app.post("/study-sessions/{session_id}/pause")
 def pause_study_session_endpoint(session_id: str, request: Request):
+    user = current_user(request)
     try:
-        owner_id = session_operation_user_id(request, session_id)
-        return {"session": pause_study_session(owner_id, session_id)}
+        return {"session": pause_study_session(user["id"], session_id)}
     except ValueError as error:
         raise_study_api_error(error)
 
 
 @app.post("/study-sessions/{session_id}/resume")
 def resume_study_session_endpoint(session_id: str, request: Request):
+    user = current_user(request)
     try:
-        owner_id = session_operation_user_id(request, session_id)
-        return {"session": resume_study_session(owner_id, session_id)}
+        return {"session": resume_study_session(user["id"], session_id)}
     except ValueError as error:
         raise_study_api_error(error)
 
 
 @app.post("/study-sessions/{session_id}/stop")
 def stop_study_session_endpoint(session_id: str, request: Request):
+    user = current_user(request)
     try:
-        owner_id = session_operation_user_id(request, session_id)
-        return {"session": stop_study_session(owner_id, session_id)}
+        return {"session": stop_study_session(user["id"], session_id)}
     except ValueError as error:
         raise_study_api_error(error)
 
 
 @app.delete("/study-sessions/{session_id}")
 def cancel_study_session_endpoint(session_id: str, request: Request):
+    user = current_user(request)
     try:
-        owner_id = session_operation_user_id(request, session_id)
-        cancel_study_session(owner_id, session_id)
+        cancel_study_session(user["id"], session_id)
         return {"status": "ok", "session_id": session_id}
     except ValueError as error:
         raise_study_api_error(error)
-
-
-@app.post("/auth/chip/login/start")
-def start_chip_login():
-    challenge_id = secrets.token_urlsafe(24)
-    chip_login_challenges[challenge_id] = {
-        "expires_at": time.time() + 60,
-        "user": None,
-    }
-    return {"challenge_id": challenge_id, "expires_in": 60}
-
-
-@app.get("/auth/chip/login/status/{challenge_id}")
-def chip_login_status(challenge_id: str):
-    challenge = chip_login_challenges.get(challenge_id)
-    if not challenge:
-        raise HTTPException(status_code=404, detail="RFID login challenge not found.")
-    if challenge["expires_at"] <= time.time():
-        chip_login_challenges.pop(challenge_id, None)
-        raise HTTPException(status_code=410, detail="RFID login challenge expired.")
-    if not challenge["user"]:
-        return {"status": "pending"}
-
-    token = secrets.token_urlsafe(32)
-    chip_auth_sessions[token] = {
-        "user": challenge["user"],
-        "expires_at": time.time() + 3600,
-    }
-    chip_login_challenges.pop(challenge_id, None)
-    return {"status": "authenticated", "access_token": token, "user": challenge["user"]}
 
 
 @app.post("/auth/chip/enroll")
 def enroll_user_chip(req: ChipRequest, request: Request):
     user = current_user(request)
     try:
-        return {"status": "ok", "chip": enroll_chip(user["id"], req.chip_uid)}
+        previous = get_enrolled_chip(user["id"])
+        chip = enroll_chip(user["id"], req.chip_uid)
+        previous_uid = previous.get("chip_uid") if previous else None
+        if previous_uid and previous_uid != chip.get("chip_uid"):
+            clear_device_sessions_for_chip(user["id"], previous_uid)
+        return {"status": "ok", "chip": chip}
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
 
-@app.post("/auth/chip/verify")
-def verify_user_chip(req: ChipRequest):
-    global active_device_user
+@app.get("/auth/chip/enroll")
+def read_user_chip(request: Request):
+    user = current_user(request)
     try:
-        user_id = verify_chip(req.chip_uid)
+        chip = get_enrolled_chip(user["id"])
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return {"chip_uid": chip["chip_uid"] if chip else None}
+
+
+@app.delete("/auth/chip/enroll")
+def unlink_user_chip(request: Request):
+    user = current_user(request)
+    try:
+        chip = get_enrolled_chip(user["id"])
+        if not chip:
+            return {"status": "ok", "unlinked": False}
+        unlinked = unlink_chip(user["id"], chip["chip_uid"])
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+    if unlinked:
+        clear_device_sessions_for_chip(user["id"], chip["chip_uid"])
+    return {"status": "ok", "unlinked": unlinked}
+
+
+@app.post("/auth/chip/enroll/scan/start")
+def start_chip_enrollment_scan(request: Request):
+    global active_chip_enrollment_scan
+    user = current_user(request)
+    with chip_enrollment_scan_lock:
+        if (
+            active_chip_enrollment_scan
+            and active_chip_enrollment_scan["expires_at"] <= time.time()
+        ):
+            active_chip_enrollment_scan = None
+        if active_chip_enrollment_scan:
+            raise HTTPException(
+                status_code=409,
+                detail="Another RFID enrollment scan is already in progress.",
+            )
+
+        challenge_id = secrets.token_urlsafe(24)
+        active_chip_enrollment_scan = {
+            "challenge_id": challenge_id,
+            "user_id": user["id"],
+            "expires_at": time.time() + 60,
+            "chip_uid": None,
+        }
+    return {"challenge_id": challenge_id, "expires_in": 60}
+
+
+@app.get("/auth/chip/enroll/scan/{challenge_id}")
+def chip_enrollment_scan_status(challenge_id: str, request: Request):
+    global active_chip_enrollment_scan
+    user_id = current_user(request)["id"]
+    with chip_enrollment_scan_lock:
+        scan = active_chip_enrollment_scan
+        if not scan or scan["challenge_id"] != challenge_id:
+            raise HTTPException(status_code=404, detail="RFID enrollment scan not found.")
+        if scan["expires_at"] <= time.time():
+            active_chip_enrollment_scan = None
+            raise HTTPException(status_code=410, detail="RFID enrollment scan expired.")
+        if user_id != scan["user_id"]:
+            raise HTTPException(status_code=404, detail="RFID enrollment scan not found.")
+        if not scan["chip_uid"]:
+            return {"status": "pending"}
+
+        chip_uid = scan["chip_uid"]
+        active_chip_enrollment_scan = None
+    return {"status": "scanned", "chip_uid": chip_uid}
+
+
+@app.post("/auth/chip/enroll/scan/report")
+def report_chip_enrollment_scan(req: ChipRequest, request: Request):
+    global active_chip_enrollment_scan
+    require_valid_device_token(request)
+    try:
+        chip_uid = normalize_chip_uid(req.chip_uid).upper()
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    with chip_enrollment_scan_lock:
+        scan = active_chip_enrollment_scan
+        if not scan or scan["expires_at"] <= time.time() or scan["chip_uid"]:
+            return {"status": "ignored"}
+        scan["chip_uid"] = chip_uid
+    return {"status": "scanned"}
+
+
+@app.post("/auth/chip/verify")
+def verify_user_chip(req: ChipRequest, request: Request):
+    device_id = require_valid_device_token(request)
+    try:
+        chip_uid = normalize_chip_uid(req.chip_uid)
+        user_id = verify_chip(chip_uid)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     if not user_id:
         raise HTTPException(status_code=401, detail="Chip is not enrolled.")
-    user = {"id": user_id, "email": None, "name": None}
+
+    previous_session = None
+    with device_sessions_lock:
+        previous_session = device_sessions.get(device_id)
+    if previous_session and previous_session["chip_uid"] == chip_uid:
+        clear_device_session(device_id, previous_session)
+        return {"status": "signed_out"}
+
+    user = {"id": user_id, "email": None, "name": "Student"}
     if os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_KEY"):
         try:
             profile_response = httpx.get(
@@ -777,20 +978,20 @@ def verify_user_chip(req: ChipRequest):
             profile = profile_response.json()
             metadata = profile.get("user_metadata") or {}
             user["email"] = profile.get("email")
-            user["name"] = metadata.get("full_name")
+            user["name"] = (
+                metadata.get("full_name")
+                or profile.get("email", "").split("@")[0]
+                or "Student"
+            )
         except httpx.HTTPError:
             logger.warning("Could not load Supabase profile for RFID user %s.", user_id)
-    for challenge in chip_login_challenges.values():
-        if challenge["expires_at"] > time.time() and challenge["user"] is None:
-            challenge["user"] = user
-            break
-    device_token = secrets.token_urlsafe(32)
-    chip_auth_sessions[device_token] = {
-        "user": user,
-        "expires_at": time.time() + 3600,
-    }
-    active_device_user = user
-    return {"status": "ok", "user_id": user_id, "access_token": device_token}
+    with device_sessions_lock:
+        device_sessions[device_id] = {
+            "user": user,
+            "chip_uid": chip_uid,
+            "last_activity_at": time.time(),
+        }
+    return {"status": "signed_in", "user_id": user_id, "name": user["name"]}
 
 @app.post("/tts")
 async def text_to_speech(req: TTSRequest, request: Request):
@@ -808,18 +1009,11 @@ async def text_to_speech(req: TTSRequest, request: Request):
         raise HTTPException(status_code=422, detail="Text must contain speakable content.")
 
     authorization = request.headers.get("authorization", "")
-    device_token = request.headers.get("x-device-token", "")
-    configured_device_token = os.getenv("KASARITA_DEVICE_TOKEN", "")
-    has_device_user = (
-        device_token
-        and configured_device_token
-        and device_token == configured_device_token
-        and active_device_user is not None
-    )
+    is_device_request = _has_device_identity(request)
     has_authorization = authorization.lower().startswith("bearer ")
     if (
         not has_authorization
-        and not has_device_user
+        and not is_device_request
         and os.getenv("SUPABASE_URL")
         and os.getenv("SUPABASE_KEY")
     ):
@@ -827,14 +1021,12 @@ async def text_to_speech(req: TTSRequest, request: Request):
         _finish_http_voice_log(request_id, 0, "error", started_at)
         raise HTTPException(
             status_code=401,
-            detail="Authenticate the ESP32 with an enrolled RFID card to use that account's audio settings.",
+            detail="A web access token or signed-in ESP32 session is required.",
         )
     try:
-        user_id = (
-            current_user(request)["id"]
-            if has_authorization or has_device_user
-            else "local-user"
-        )
+        user_id = current_user(request)["id"] if (
+            has_authorization or is_device_request
+        ) else "local-user"
     except HTTPException:
         logger.error("voice_request id=%s step=authentication failed", request_id)
         _finish_http_voice_log(request_id, 0, "error", started_at)
@@ -1282,8 +1474,14 @@ async def route_conversation_message(
         return response
 
     study_command = interpret_command(text)
+    if source == "device" and study_command and study_command[0] in DEVICE_DISABLED_TIMER_TOOLS:
+        return {
+            "status": "answered",
+            "answer": "Study timer controls are available in the web app.",
+        }
+
     pending_study = pending_study_sessions.get(user_id)
-    if pending_study:
+    if pending_study and source != "device":
         subject_choice = text.strip().casefold().strip(".,;:!? ")
         subject_choice = re.sub(r"^(?:use|choose|the|subject)\s+", "", subject_choice)
         subject_choice = re.sub(r"\s+(?:please|thanks?)$", "", subject_choice).strip(".,;:!? ")
@@ -1399,7 +1597,12 @@ async def route_conversation_message(
         payload = {
             "model": model,
             "messages": messages,
-            "tools": OPENAI_TOOL_DEFINITIONS,
+            "tools": [
+                tool
+                for tool in OPENAI_TOOL_DEFINITIONS
+                if source != "device"
+                or tool["function"]["name"] not in DEVICE_DISABLED_TIMER_TOOLS
+            ],
             "tool_choice": "auto",
             "temperature": 0.2,
             "max_completion_tokens": 512,
@@ -1429,6 +1632,11 @@ async def route_conversation_message(
                 raw_arguments = function.get("arguments", "{}")
                 arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
                 tool_name = function["name"]
+                if source == "device" and tool_name in DEVICE_DISABLED_TIMER_TOOLS:
+                    return {
+                        "status": "answered",
+                        "answer": "Study timer controls are available in the web app.",
+                    }
                 result = _handle_tool_call(tool_name, arguments, user_id, source)
                 _remember_turn(session_id, user_id, text, result["answer"])
                 return result
@@ -1473,19 +1681,12 @@ async def route_conversation_message(
 
 
 def _authenticated_websocket_user(websocket: WebSocket) -> dict[str, Any]:
-    if has_valid_device_token(websocket):
+    if _has_device_identity(websocket):
         return current_user(websocket)
 
     authorization = websocket.headers.get("authorization", "")
     if not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Authentication is required.")
-
-    token = authorization.split(" ", 1)[1].strip()
-    session = chip_auth_sessions.get(token)
-    if session and session["expires_at"] > time.time():
-        return session["user"]
-    if session:
-        chip_auth_sessions.pop(token, None)
 
     if not os.getenv("SUPABASE_URL") or not os.getenv("SUPABASE_KEY"):
         raise HTTPException(status_code=401, detail="Authentication is required.")
@@ -1503,15 +1704,19 @@ def _log_voice_request(
     timings: dict[str, int],
     total_ms: int,
     status: str,
+    transcript: Optional[str] = None,
+    stt_model: Optional[str] = None,
 ) -> None:
     logger.info(
-        "voice_request id=%s stt_ms=%d ai_ms=%d tts_ms=%d total_ms=%d status=%s",
+        "voice_request id=%s stt_ms=%d ai_ms=%d tts_ms=%d total_ms=%d status=%s stt_engine=%s%s",
         request_id,
         timings.get("stt_ms", 0),
         timings.get("ai_ms", 0),
         timings.get("tts_ms", 0),
         total_ms,
         status,
+        get_transcription_engine(stt_model),
+        f" transcript={transcript!r}" if transcript is not None else "",
     )
 
 
@@ -1520,6 +1725,8 @@ def _defer_http_voice_log(
     timings: dict[str, int],
     request_started_at: float,
     status: str,
+    transcript: Optional[str] = None,
+    stt_model: Optional[str] = None,
 ) -> None:
     now = time.perf_counter()
     expired_ids = [
@@ -1534,6 +1741,8 @@ def _defer_http_voice_log(
         "timings": dict(timings),
         "request_started_at": request_started_at,
         "status": status,
+        "transcript": transcript,
+        "stt_model": stt_model,
         "stored_at": now,
     }
 
@@ -1551,7 +1760,9 @@ def _finish_http_voice_log(
         metrics["request_started_at"] if metrics else tts_started_at
     )
     total_ms = round((time.perf_counter() - request_started_at) * 1000)
-    _log_voice_request(request_id, timings, total_ms, status)
+    transcript = metrics.get("transcript") if metrics else None
+    stt_model = metrics.get("stt_model") if metrics else None
+    _log_voice_request(request_id, timings, total_ms, status, transcript, stt_model)
 
 
 def _complete_sentences(text: str) -> tuple[list[str], str]:
@@ -1575,6 +1786,8 @@ async def voice_websocket_endpoint(websocket: WebSocket):
     timings = {"stt_ms": 0, "ai_ms": 0, "tts_ms": 0}
     outcome = "error"
     error_step = "authentication"
+    transcript: Optional[str] = None
+    stt_model = DEFAULT_STT_MODEL
     tts_task: Optional[asyncio.Task[None]] = None
     tts_started_at: Optional[float] = None
 
@@ -1623,10 +1836,19 @@ async def voice_websocket_endpoint(websocket: WebSocket):
             raise ValueError("Audio must contain non-empty 16-bit PCM samples.")
 
         await websocket.send_json({"type": "request_started", "request_id": request_id})
+        error_step = "settings"
+        settings = await run_in_threadpool(get_audio_settings, user["id"])
+        stt_model = get_transcription_engine(
+            settings.get("stt_model", DEFAULT_STT_MODEL)
+        )
         error_step = "stt"
         started_at = time.perf_counter()
         try:
-            transcript = await run_in_threadpool(transcribe_pcm, bytes(audio))
+            transcript = await run_in_threadpool(
+                transcribe_pcm,
+                bytes(audio),
+                stt_model,
+            )
         finally:
             timings["stt_ms"] = round((time.perf_counter() - started_at) * 1000)
         if transcript is None:
@@ -1637,7 +1859,6 @@ async def voice_websocket_endpoint(websocket: WebSocket):
             return
 
         error_step = "tts"
-        settings = await run_in_threadpool(get_audio_settings, user["id"])
         sentence_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
         ai_text_received = False
         sentence_index = 0
@@ -1732,6 +1953,15 @@ async def voice_websocket_endpoint(websocket: WebSocket):
             "has_audio": sentence_index > 0,
             "request_id": request_id,
         })
+        await manager.broadcast({
+            "event_id": request_id,
+            "reply": result.get("answer", ""),
+            "transcript": transcript,
+            "status": outcome,
+            "tool": result.get("tool"),
+            "source": "esp32",
+            "device_id": websocket.headers.get("x-device-id") or "esp32-s3",
+        })
     except WebSocketDisconnect:
         outcome = "disconnected"
         if tts_task is not None and not tts_task.done():
@@ -1779,13 +2009,15 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                 (time.perf_counter() - tts_started_at) * 1000
             )
         logger.info(
-            "voice_request id=%s stt_ms=%d ai_ms=%d tts_ms=%d total_ms=%d status=%s",
+            "voice_request id=%s stt_ms=%d ai_ms=%d tts_ms=%d total_ms=%d status=%s stt_engine=%s%s",
             request_id,
             timings["stt_ms"],
             timings["ai_ms"],
             timings["tts_ms"],
             total_ms,
             outcome,
+            get_transcription_engine(stt_model),
+            f" transcript={transcript!r}" if transcript is not None else "",
         )
 
 
@@ -1948,7 +2180,16 @@ def create_task_endpoint(req: TaskRequest, request: Request):
 def update_task_endpoint(task_id: str, req: TaskRequest, request: Request):
     user = current_user(request)
     try:
-        result = call_tool("update_task", {"task_id": task_id, "fields": req.arguments}, user["id"])
+        arguments = mcp_module._validate_update_task_arguments({
+            "task_id": task_id,
+            "fields": req.arguments,
+        })
+        effective_user_id = None if user["id"] == "local-user" else user["id"]
+        result = mcp_module.update_task(
+            arguments["task_id"],
+            arguments["fields"],
+            effective_user_id,
+        )
     except (TypeError, ValueError) as error:
         return {"status": "error", "error": str(error)}
     return {"status": "ok", "task": result}
@@ -2000,6 +2241,7 @@ async def audio(request: Request):
     request_id = _request_id(request.headers.get("x-request-id"))
     request_started_at = time.perf_counter()
     timings = {"stt_ms": 0, "ai_ms": 0, "tts_ms": 0}
+    stt_model = DEFAULT_STT_MODEL
     try:
         user = current_user(request)
     except HTTPException:
@@ -2046,7 +2288,15 @@ async def audio(request: Request):
 
     started_at = time.perf_counter()
     try:
-        transcript = await run_in_threadpool(transcribe_pcm, audio_bytes)
+        settings = await run_in_threadpool(get_audio_settings, user["id"])
+        stt_model = get_transcription_engine(
+            settings.get("stt_model", DEFAULT_STT_MODEL)
+        )
+        transcript = await run_in_threadpool(
+            transcribe_pcm,
+            audio_bytes,
+            stt_model,
+        )
     except Exception as error:
         timings["stt_ms"] = round((time.perf_counter() - started_at) * 1000)
         logger.error(
@@ -2059,6 +2309,7 @@ async def audio(request: Request):
             timings,
             round((time.perf_counter() - request_started_at) * 1000),
             "error",
+            stt_model=stt_model,
         )
         return AudioResponse(
             status="error",
@@ -2073,6 +2324,7 @@ async def audio(request: Request):
             timings,
             round((time.perf_counter() - request_started_at) * 1000),
             "unavailable",
+            stt_model=stt_model,
         )
         return AudioResponse(
             status="accepted",
@@ -2087,6 +2339,8 @@ async def audio(request: Request):
             timings,
             round((time.perf_counter() - request_started_at) * 1000),
             "no_speech",
+            transcript,
+            stt_model,
         )
         return AudioResponse(
             status="transcribed",
@@ -2105,6 +2359,8 @@ async def audio(request: Request):
                 timings,
                 request_started_at,
                 "needs_clarification",
+                transcript,
+                stt_model,
             )
             return AudioResponse(
                 status="error",
@@ -2121,7 +2377,14 @@ async def audio(request: Request):
                 "Could not save an ESP32 voice note (%s)",
                 type(error).__name__,
             )
-            _defer_http_voice_log(request_id, timings, request_started_at, "error")
+            _defer_http_voice_log(
+                request_id,
+                timings,
+                request_started_at,
+                "error",
+                transcript,
+                stt_model,
+            )
             return AudioResponse(
                 status="error",
                 message=f"Could not save the voice note: {error}",
@@ -2130,7 +2393,14 @@ async def audio(request: Request):
                 answer="I couldn't save that voice note. Please try again.",
                 device_id=request.headers.get("x-device-id"),
             )
-        _defer_http_voice_log(request_id, timings, request_started_at, "note_saved")
+        _defer_http_voice_log(
+            request_id,
+            timings,
+            request_started_at,
+            "note_saved",
+            transcript,
+            stt_model,
+        )
         return AudioResponse(
             status="note_saved",
             message="Voice note saved.",
@@ -2153,7 +2423,14 @@ async def audio(request: Request):
     audio_status = "answered" if result["status"] == "needs_clarification" else result["status"]
     if result["status"] == "error":
         logger.error("voice_request id=%s step=ai failed", request_id)
-    _defer_http_voice_log(request_id, timings, request_started_at, audio_status)
+    _defer_http_voice_log(
+        request_id,
+        timings,
+        request_started_at,
+        audio_status,
+        transcript,
+        stt_model,
+    )
     resp = AudioResponse(
         status=audio_status,
         message=answer,
@@ -2207,6 +2484,14 @@ def available_tts_voices() -> list[dict[str, Any]]:
         for voice_id, label, _ in AZURE_TTS_VOICES
     )
     return voices
+
+
+def available_stt_models() -> list[dict[str, str]]:
+    return [
+        {"id": "sherpa", "label": "Sherpa-ONNX Zipformer (English)"},
+        {"id": "small.en", "label": "Whisper small.en (more accurate, slower)"},
+        {"id": "base.en", "label": "Whisper base.en (faster, smaller)"},
+    ]
 
 
 @lru_cache(maxsize=3)
@@ -2369,14 +2654,58 @@ def clear_memory_endpoint(request: Request, session_id: str = "default"):
     return {"status": "ok", "message": f"Cleared memory for {target_session}"}
 
 
-@lru_cache(maxsize=1)
-def get_transcription_model():
+@lru_cache(maxsize=2)
+def get_transcription_model(model_name: str = "small.en"):
     from faster_whisper import WhisperModel
 
     return WhisperModel(
-        os.getenv("WHISPER_MODEL", "small.en"),
+        model_name,
         device="cpu",
         compute_type="int8",
+    )
+
+
+def get_transcription_engine(stt_model: Optional[str] = None) -> str:
+    if stt_model is None:
+        stt_model = os.getenv("KASARITA_STT_ENGINE", DEFAULT_STT_MODEL).strip().lower()
+        if stt_model == "whisper":
+            stt_model = os.getenv("WHISPER_MODEL", "small.en").strip().lower()
+    if not isinstance(stt_model, str) or stt_model not in STT_MODELS:
+        raise ValueError(f"Unsupported speech recognition model: {stt_model}")
+    return stt_model
+
+
+@lru_cache(maxsize=1)
+def get_sherpa_recognizer():
+    import sherpa_onnx
+
+    default_model_dir = (
+        Path(__file__).resolve().parent.parent
+        / "models"
+        / "sherpa-onnx-streaming-zipformer-en-2023-06-26"
+    )
+    model_dir = Path(os.getenv("SHERPA_ZIPFORMER_MODEL_DIR", str(default_model_dir)))
+    model_files = {
+        "encoder": model_dir / "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+        "decoder": model_dir / "decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+        "joiner": model_dir / "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+        "tokens": model_dir / "tokens.txt",
+    }
+    missing_files = [str(path) for path in model_files.values() if not path.is_file()]
+    if missing_files:
+        raise FileNotFoundError(
+            "Sherpa Zipformer model files are missing. Download "
+            "sherpa-onnx-streaming-zipformer-en-2023-06-26 into "
+            f"{model_dir}; missing: {', '.join(missing_files)}"
+        )
+
+    return sherpa_onnx.OnlineRecognizer.from_transducer(
+        **{name: str(path) for name, path in model_files.items()},
+        num_threads=2,
+        sample_rate=16000,
+        feature_dim=80,
+        decoding_method="greedy_search",
+        provider="cpu",
     )
 
 
@@ -2396,15 +2725,39 @@ def pcm_to_wav(audio_bytes: bytes) -> io.BytesIO:
     return wav_buffer
 
 
-def transcribe_pcm(audio_bytes: bytes) -> Optional[str]:
-    try:
-        model = get_transcription_model()
-    except ImportError:
-        return None
+def transcribe_pcm(
+    audio_bytes: bytes,
+    stt_model: Optional[str] = None,
+) -> Optional[str]:
+    engine = get_transcription_engine(stt_model)
+    if engine == "sherpa":
+        recognizer = get_sherpa_recognizer()
+        samples = array("h")
+        samples.frombytes(audio_bytes)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        waveform = [sample / 32768.0 for sample in samples]
+        stream = recognizer.create_stream()
+        chunk_size = 3200
+        for offset in range(0, len(waveform), chunk_size):
+            stream.accept_waveform(16000, waveform[offset : offset + chunk_size])
+            while recognizer.is_ready(stream):
+                recognizer.decode_stream(stream)
+        stream.input_finished()
+        while recognizer.is_ready(stream):
+            recognizer.decode_stream(stream)
+        return recognizer.get_result(stream).strip()
 
-    wav_buffer = pcm_to_wav(audio_bytes)
-    segments, _ = model.transcribe(wav_buffer, beam_size=5, vad_filter=True)
-    return " ".join(segment.text.strip() for segment in segments).strip()
+    if engine in {"small.en", "base.en"}:
+        try:
+            model = get_transcription_model(engine)
+        except ImportError:
+            return None
+        wav_buffer = pcm_to_wav(audio_bytes)
+        segments, _ = model.transcribe(wav_buffer, beam_size=5, vad_filter=True)
+        return " ".join(segment.text.strip() for segment in segments).strip()
+
+    raise ValueError(f"Unsupported speech recognition engine: {engine}")
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):

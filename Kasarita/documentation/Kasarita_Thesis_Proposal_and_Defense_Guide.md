@@ -297,13 +297,13 @@ The user holds the physical button. The INMP441 feeds I2S input configured for 1
 At the configured rate and format, 16,000 samples/s × 2 bytes/sample × 10 s = 320,000 bytes. This is a maximum allocation/capture cap, not the normal size for every utterance.
 
 **33. Does the device upload WAV?**  
-No. It uploads raw PCM bytes with `Content-Type: audio/pcm`. The backend constructs a WAV container in memory for the transcription library.
+No. It uploads raw PCM bytes with `Content-Type: audio/pcm`. The backend wraps PCM in a WAV container for Whisper; Sherpa Zipformer consumes normalized PCM samples directly.
 
 **34. Why use 16 kHz mono PCM?**  
 It is the format explicitly configured in the firmware and expected by the current backend path. It reduces bandwidth compared with higher-rate/stereo audio and matches the implementation's preprocessing assumption. It should not be presented as the only possible optimal format.
 
 **35. Where does speech recognition run?**  
-In the Python backend using `faster-whisper`, default `small.en` model on CPU with int8 computation and VAD filtering. It does not run on the ESP32. The model can be overridden with the `WHISPER_MODEL` environment variable.
+In the Python backend, not on the ESP32. Each user can choose Whisper `base.en` (the default), Whisper `small.en`, or Sherpa-ONNX Zipformer in Settings. The current ESP32 flow uploads the full recording before recognition, including when Sherpa's streaming-capable recognizer is selected.
 
 **36. What happens when Whisper is unavailable?**  
 The code can return an accepted-but-not-transcribed response if the module import is unavailable. The device does not then have a normal answer to speak; it may display the response and play the non-answer signal. The deployment should verify model availability before a demo.

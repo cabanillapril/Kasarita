@@ -1,8 +1,9 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { uid, todayISO, fmtDate, cap, normalizeTaskPriority } from '../utils.js'
 
 const STORAGE_KEY = 'kasarita_state_v3'
 const THEME_STORAGE_KEY = 'kasarita_theme'
+const MAX_CACHED_MESSAGES = 100
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 const WS_BASE = API_BASE.replace(/^http/, 'ws') + '/ws'
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || ''
@@ -16,6 +17,123 @@ const DEFAULT_NOTIFICATION_PREFERENCES = {
 }
 
 const AppContext = createContext(null)
+const StudyTimerContext = createContext(null)
+const studyTimerListeners = new Set()
+let studyTimerState = {
+  activeStudySession: null,
+  studySessionStarting: false,
+  lastCompletedSession: null
+}
+
+function updateStudyTimerState(update) {
+  const next = typeof update === 'function' ? update(studyTimerState) : { ...studyTimerState, ...update }
+  if (next === studyTimerState) return
+  studyTimerState = next
+  studyTimerListeners.forEach((listener) => listener())
+}
+
+function setActiveStudySession(update) {
+  updateStudyTimerState((current) => {
+    const activeStudySession = typeof update === 'function'
+      ? update(current.activeStudySession)
+      : update
+    return activeStudySession === current.activeStudySession
+      ? current
+      : { ...current, activeStudySession }
+  })
+}
+
+function setStudySessionStarting(studySessionStarting) {
+  if (studyTimerState.studySessionStarting !== studySessionStarting) {
+    updateStudyTimerState({ studySessionStarting })
+  }
+}
+
+function setLastCompletedSession(lastCompletedSession) {
+  if (studyTimerState.lastCompletedSession !== lastCompletedSession) {
+    updateStudyTimerState({ lastCompletedSession })
+  }
+}
+
+function createStudyTimer({ activeStudySession, lastCompletedSession }) {
+  if (activeStudySession) {
+    const start = Date.parse(activeStudySession.started_at)
+    const stoppedAt = activeStudySession.paused_at
+      ? Date.parse(activeStudySession.paused_at)
+      : Date.now()
+    const elapsed = Math.max(
+      0,
+      Math.floor((stoppedAt - start) / 1000) - Number(activeStudySession.paused_seconds || 0)
+    )
+    const durationMinutes = Number(activeStudySession.duration_minutes || 25)
+    return {
+      ...activeStudySession,
+      sessionId: activeStudySession.id,
+      subjectId: activeStudySession.subject_id,
+      subject: activeStudySession.subject_name || 'Study',
+      durationMinutes,
+      isRunning: !activeStudySession.paused_at,
+      secondsLeft: Math.max(0, durationMinutes * 60 - Math.min(elapsed, durationMinutes * 60)),
+      isFinished: false
+    }
+  }
+  if (lastCompletedSession) {
+    return {
+      ...lastCompletedSession,
+      sessionId: null,
+      subject: lastCompletedSession.subject_name || 'Study',
+      durationMinutes: Number(lastCompletedSession.duration_minutes || 25),
+      isRunning: false,
+      secondsLeft: 0,
+      isFinished: true
+    }
+  }
+  return {
+    sessionId: null,
+    subject: 'Study',
+    durationMinutes: 25,
+    isRunning: false,
+    secondsLeft: 25 * 60,
+    isFinished: false
+  }
+}
+
+function StudyTimerProvider({ children }) {
+  const timerState = useSyncExternalStore(
+    (listener) => {
+      studyTimerListeners.add(listener)
+      return () => studyTimerListeners.delete(listener)
+    },
+    () => studyTimerState,
+    () => studyTimerState
+  )
+  const { stopStudySession } = useApp()
+  const studyTimer = createStudyTimer(timerState)
+
+  useEffect(() => {
+    const session = timerState.activeStudySession
+    if (!session || session.paused_at) return
+    const timerId = setTimeout(
+      () => stopStudySession(session.id),
+      Math.max(0, studyTimer.secondsLeft * 1000)
+    )
+    return () => clearTimeout(timerId)
+  }, [
+    timerState.activeStudySession?.id,
+    timerState.activeStudySession?.paused_at,
+    studyTimer.secondsLeft,
+    stopStudySession
+  ])
+
+  return (
+    <StudyTimerContext.Provider value={{
+      studyTimer,
+      studySessionStarting: timerState.studySessionStarting
+    }}>
+      {children}
+    </StudyTimerContext.Provider>
+  )
+}
 
 const INITIAL_ACHIEVEMENTS = [
   { id: 'ach_1', name: 'First Study', description: 'Complete your first study session.', xpReward: 50, unlocked: false, icon: '🎓' },
@@ -46,7 +164,9 @@ function fromApiTask(task) {
         : 'To do',
     due: task.due_date || null,
     notes: task.notes || '',
-    completedOn: status === 'completed' || status === 'done' ? task.completed_on : undefined
+    completedOn: status === 'completed' || status === 'done'
+      ? String(task.completed_on || '').slice(0, 10) || undefined
+      : undefined
   }
 }
 
@@ -54,6 +174,37 @@ function toApiTaskStatus(status) {
   if (status === 'Done') return 'completed'
   if (status === 'In progress') return 'in_progress'
   return 'pending'
+}
+
+function updateTaskQuestProgress(data) {
+  const today = todayISO()
+  const date = new Date(`${today}T00:00:00Z`)
+  date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7))
+  const weekStart = date.toISOString().slice(0, 10)
+  const quests = (data.gamification?.quests || INITIAL_QUESTS).map((quest) => {
+    if (quest.id !== 'q_1' && quest.id !== 'q_3') return quest
+    const periodKey = quest.id === 'q_1' ? today : weekStart
+    const progress = Math.min(
+      Number(quest.target) || 0,
+      (data.tasks || []).filter((task) => (
+        task.status === 'Done' &&
+        typeof task.completedOn === 'string' &&
+        (quest.id === 'q_1'
+          ? task.completedOn === today
+          : task.completedOn >= weekStart && task.completedOn <= today)
+      )).length
+    )
+    return {
+      ...quest,
+      period_key: periodKey,
+      progress,
+      completed: progress >= Number(quest.target)
+    }
+  })
+  return {
+    ...data,
+    gamification: { ...data.gamification, quests }
+  }
 }
 
 function defaultUserData() {
@@ -100,16 +251,32 @@ function loadState() {
     if (!raw) return defaultState()
     const parsed = JSON.parse(raw)
     if (!parsed.data || !parsed.authToken || !parsed.refreshToken || parsed.users?.some((user) => user.password)) return defaultState()
+    const defaultGamification = defaultUserData().gamification
     parsed.data = Object.fromEntries(
       Object.entries(parsed.data).map(([userId, data]) => [
         userId,
         {
           ...data,
-          tasks: (data.tasks || []).map((task) => ({
+          tasks: (data.tasks || []).filter((task) => !task.isSaving).map((task) => ({
             ...task,
             priority: normalizeTaskPriority(task.priority)
           })),
-          gamification: defaultUserData().gamification
+          messages: (data.messages || []).slice(-MAX_CACHED_MESSAGES),
+          gamification: {
+            ...defaultGamification,
+            ...(data.gamification || {}),
+            achievements: Array.isArray(data.gamification?.achievements)
+              ? data.gamification.achievements
+              : defaultGamification.achievements,
+            quests: Array.isArray(data.gamification?.quests)
+              ? data.gamification.quests
+              : defaultGamification.quests,
+            subjectTime: data.gamification?.subjectTime &&
+              typeof data.gamification.subjectTime === 'object' &&
+              !Array.isArray(data.gamification.subjectTime)
+              ? data.gamification.subjectTime
+              : defaultGamification.subjectTime
+          }
         }
       ])
     )
@@ -138,9 +305,6 @@ export function AppProvider({ children }) {
   const [reminders, setReminders] = useState([])
   const [subjects, setSubjects] = useState([])
   const [studySessions, setStudySessions] = useState([])
-  const [activeStudySession, setActiveStudySession] = useState(null)
-  const [lastCompletedSession, setLastCompletedSession] = useState(null)
-  const [clockNow, setClockNow] = useState(Date.now())
   const [remindersLoadError, setRemindersLoadError] = useState(false)
   const [route, setRoute] = useState('dashboard')
   const [modal, setModal] = useState({ type: null, payload: null })
@@ -149,10 +313,17 @@ export function AppProvider({ children }) {
   const wsRef = useRef(null)
   const recentRealtimeEventsRef = useRef(new Map())
   const refreshPromiseRef = useRef(null)
+  const progressReloadTimerRef = useRef(null)
   const pendingTaskTogglesRef = useRef(new Set())
+  const pendingTaskToggleOriginalRef = useRef(new Map())
+  const queuedTaskTogglesRef = useRef(new Map())
   const pendingTaskDeletesRef = useRef(new Set())
   const completingSessionsRef = useRef(new Set())
   const studySessionMutationRef = useRef(false)
+  const studySessionQueueRef = useRef(Promise.resolve())
+  const studySessionPendingCountRef = useRef(0)
+  const studySessionStartsPendingRef = useRef(0)
+  const pendingStudySessionIdsRef = useRef(new Map())
   const studySessionRevisionRef = useRef(0)
   const studySessionPollErrorRef = useRef(false)
 
@@ -197,49 +368,6 @@ export function AppProvider({ children }) {
     return response
   }, [refreshAccessToken, state.authToken, state.refreshToken])
 
-  const studyTimer = (() => {
-    if (activeStudySession) {
-      const start = Date.parse(activeStudySession.started_at)
-      const stoppedAt = activeStudySession.paused_at
-        ? Date.parse(activeStudySession.paused_at)
-        : clockNow
-      const elapsed = Math.max(
-        0,
-        Math.floor((stoppedAt - start) / 1000) - Number(activeStudySession.paused_seconds || 0)
-      )
-      const durationMinutes = Number(activeStudySession.duration_minutes || 25)
-      return {
-        ...activeStudySession,
-        sessionId: activeStudySession.id,
-        subjectId: activeStudySession.subject_id,
-        subject: activeStudySession.subject_name || 'Study',
-        durationMinutes,
-        isRunning: !activeStudySession.paused_at,
-        secondsLeft: Math.max(0, durationMinutes * 60 - Math.min(elapsed, durationMinutes * 60)),
-        isFinished: false
-      }
-    }
-    if (lastCompletedSession) {
-      return {
-        ...lastCompletedSession,
-        sessionId: null,
-        subject: lastCompletedSession.subject_name || 'Study',
-        durationMinutes: Number(lastCompletedSession.duration_minutes || 25),
-        isRunning: false,
-        secondsLeft: 0,
-        isFinished: true
-      }
-    }
-    return {
-      sessionId: null,
-      isRunning: false,
-      subject: '',
-      durationMinutes: 25,
-      secondsLeft: 1500,
-      isFinished: false
-    }
-  })()
-
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
@@ -247,6 +375,8 @@ export function AppProvider({ children }) {
       console.warn('Kasarita: could not save state.', e)
     }
   }, [state])
+
+  useEffect(() => () => clearTimeout(progressReloadTimerRef.current), [])
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -256,16 +386,6 @@ export function AppProvider({ children }) {
       console.warn('Kasarita: could not save theme preference.', e)
     }
   }, [theme])
-
-  useEffect(() => {
-    const updateClock = () => setClockNow(Date.now())
-    const interval = setInterval(updateClock, 1000)
-    document.addEventListener('visibilitychange', updateClock)
-    return () => {
-      clearInterval(interval)
-      document.removeEventListener('visibilitychange', updateClock)
-    }
-  }, [])
 
   function showToast(msg) {
     setToast(msg)
@@ -282,6 +402,74 @@ export function AppProvider({ children }) {
   useEffect(() => {
     currentUserRef.current = currentUser
   }, [currentUser])
+
+  useEffect(() => {
+    const userId = currentUser?.id
+    if (!userId) return
+
+    let active = true
+    authFetch(`${API_BASE}/memory?limit=100`)
+      .then(async (response) => {
+        const payload = await response.json()
+        if (!response.ok || !Array.isArray(payload.messages)) {
+          throw new Error(payload.detail || `Conversation history load failed (HTTP ${response.status}).`)
+        }
+        return payload.messages
+      })
+      .then((savedMessages) => {
+        if (!active) return
+        const history = savedMessages
+          .filter((message) => (
+            ['user', 'assistant'].includes(message.role) &&
+            typeof message.content === 'string' &&
+            message.content.length > 0
+          ))
+          .map((message) => ({
+            id: String(message.id || uid()),
+            role: message.role,
+            content: message.content,
+            source: 'history',
+            timestamp: message.created_at || new Date().toISOString()
+          }))
+
+        setState((currentState) => {
+          const existing = currentState.data[userId] || defaultUserData()
+          const localMessages = [...(existing.messages || [])]
+          const matchedLocal = new Set()
+          const messages = history.map((savedMessage) => {
+            const matchIndex = localMessages.findIndex((localMessage, index) => (
+              !matchedLocal.has(index) &&
+              localMessage.role === savedMessage.role &&
+              localMessage.content === savedMessage.content
+            ))
+            if (matchIndex < 0) return savedMessage
+            matchedLocal.add(matchIndex)
+            return localMessages[matchIndex]
+          })
+          localMessages.forEach((message, index) => {
+            if (!matchedLocal.has(index)) messages.push(message)
+          })
+          messages.sort((left, right) => (
+            Date.parse(left.timestamp || 0) - Date.parse(right.timestamp || 0)
+          ))
+
+          return {
+            ...currentState,
+            data: {
+              ...currentState.data,
+              [userId]: { ...existing, messages: messages.slice(-MAX_CACHED_MESSAGES) }
+            }
+          }
+        })
+      })
+      .catch((error) => {
+        if (active) console.warn('Kasarita: could not load saved conversation history.', error)
+      })
+
+    return () => {
+      active = false
+    }
+  }, [currentUser?.id, authFetch])
 
   function setProfileImage(profileImage) {
     const user = currentUserRef.current
@@ -463,7 +651,7 @@ export function AppProvider({ children }) {
       if (!response.ok || !Array.isArray(payload.tasks)) {
         throw new Error(payload.detail || `Task load failed (HTTP ${response.status}).`)
       }
-      mutateUserData(user.id, (d) => ({
+      mutateUserData(user.id, (d) => updateTaskQuestProgress({
         ...d,
         tasks: payload.tasks.map(fromApiTask)
       }))
@@ -570,6 +758,14 @@ export function AppProvider({ children }) {
     }
   }
 
+  function scheduleProgressReload() {
+    clearTimeout(progressReloadTimerRef.current)
+    progressReloadTimerRef.current = setTimeout(() => {
+      progressReloadTimerRef.current = null
+      void reloadProgress()
+    }, 750)
+  }
+
   function reloadReminders() {
     authFetch(`${API_BASE}/reminders`)
       .then((res) => {
@@ -665,11 +861,14 @@ export function AppProvider({ children }) {
       setStudySessions([])
       setActiveStudySession(null)
       setLastCompletedSession(null)
+      setStudySessionStarting(false)
       return
     }
     setSubjects([])
     setStudySessions([])
     setActiveStudySession(null)
+    setLastCompletedSession(null)
+    setStudySessionStarting(false)
     reloadReminders()
     reloadProgress()
     reloadSubjects().then(() => reloadTasks())
@@ -702,9 +901,10 @@ export function AppProvider({ children }) {
 
         studySessionPollErrorRef.current = false
         const remoteSession = payload.session || null
-        const endedRemotely = Boolean(activeStudySession && !remoteSession)
+        const currentSession = studyTimerState.activeStudySession
+        const endedRemotely = Boolean(currentSession && !remoteSession)
         const changedSession = Boolean(
-          remoteSession && activeStudySession?.id !== remoteSession.id
+          remoteSession && currentSession?.id !== remoteSession.id
         )
         if (endedRemotely || changedSession) setLastCompletedSession(null)
         setActiveStudySession((existing) => {
@@ -730,17 +930,14 @@ export function AppProvider({ children }) {
       }
     }
 
-    const interval = setInterval(synchronizeOpenStudySession, 2000)
+    const interval = setInterval(synchronizeOpenStudySession, 10000)
+    document.addEventListener('visibilitychange', synchronizeOpenStudySession)
     return () => {
       active = false
       clearInterval(interval)
+      document.removeEventListener('visibilitychange', synchronizeOpenStudySession)
     }
-  }, [currentUser?.id, activeStudySession?.id, authFetch])
-
-  useEffect(() => {
-    if (!activeStudySession || activeStudySession.paused_at || studyTimer.secondsLeft > 0) return
-    stopStudySession(activeStudySession.id)
-  }, [activeStudySession?.id, activeStudySession?.paused_at, studyTimer.secondsLeft])
+  }, [currentUser?.id, authFetch])
 
   const lastMsgRef = useRef({ role: '', content: '', time: 0 })
 
@@ -764,7 +961,7 @@ export function AppProvider({ children }) {
       timestamp: new Date().toISOString()
     }
     mutateUserData(user.id, (d) => {
-      d.messages = [...(d.messages || []), msg]
+      d.messages = [...(d.messages || []), msg].slice(-MAX_CACHED_MESSAGES)
       return d
     })
     return msg
@@ -849,68 +1046,169 @@ export function AppProvider({ children }) {
   }, [])
 
 
+  function enqueueStudySessionOperation(operation) {
+    studySessionPendingCountRef.current += 1
+    studySessionMutationRef.current = true
+    studySessionRevisionRef.current += 1
+    const operationPromise = studySessionQueueRef.current
+      .catch(() => undefined)
+      .then(operation)
+    studySessionQueueRef.current = operationPromise.catch(() => undefined)
+    return operationPromise.finally(() => {
+      studySessionPendingCountRef.current -= 1
+      studySessionMutationRef.current = studySessionPendingCountRef.current > 0
+      studySessionRevisionRef.current += 1
+    })
+  }
+
+  function getPersistedStudySessionId(sessionId) {
+    if (!sessionId) return null
+    if (pendingStudySessionIdsRef.current.has(sessionId)) {
+      return pendingStudySessionIdsRef.current.get(sessionId)
+    }
+    return sessionId.startsWith('pending-') ? null : sessionId
+  }
+
+  function forgetPendingStudySessionId(persistedId) {
+    for (const [pendingId, sessionId] of pendingStudySessionIdsRef.current) {
+      if (sessionId === persistedId) pendingStudySessionIdsRef.current.delete(pendingId)
+    }
+  }
+
+  function isCurrentStudySessionIntent(sessionId, persistedId, intendedSession) {
+    const currentSession = studyTimerState.activeStudySession
+    return (
+      (currentSession?.id === sessionId || currentSession?.id === persistedId) &&
+      currentSession.paused_at === intendedSession.paused_at &&
+      Number(currentSession.paused_seconds || 0) === Number(intendedSession.paused_seconds || 0)
+    )
+  }
+
   async function startStudySession(subjectId, minutes = 25, taskId = null) {
-    if (!currentUserRef.current || activeStudySession) return false
+    const user = currentUserRef.current
+    const activeStudySession = studyTimerState.activeStudySession
+    if (!user || activeStudySession) return false
     const subject = subjects.find((item) => item.id === subjectId && !item.archived_at)
     if (!subject) {
       showToast('Choose an active subject before starting a session.')
       return false
     }
+    const startedAt = new Date().toISOString()
+    const pendingSessionId = `pending-${Date.now()}`
+    setActiveStudySession({
+      id: pendingSessionId,
+      user_id: user.id,
+      subject_id: subjectId,
+      subject_name: subject.name,
+      started_at: startedAt,
+      ended_at: null,
+      duration_minutes: minutes,
+      paused_at: null,
+      paused_seconds: 0,
+      minutes: null,
+      task_id: taskId,
+      source: 'web'
+    })
     setLastCompletedSession(null)
-    studySessionMutationRef.current = true
-    studySessionRevisionRef.current += 1
-    try {
-      const response = await authFetch(`${API_BASE}/study-sessions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          subject_id: subjectId,
-          duration_minutes: minutes,
-          task_id: taskId
+    studySessionStartsPendingRef.current += 1
+    setStudySessionStarting(true)
+    return enqueueStudySessionOperation(async () => {
+      try {
+        const response = await authFetch(`${API_BASE}/study-sessions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            subject_id: subjectId,
+            duration_minutes: minutes,
+            task_id: taskId
+          })
         })
-      })
-      const payload = await response.json()
-      if (!response.ok || !payload.session) {
-        throw new Error(payload.detail || `Could not start session (HTTP ${response.status}).`)
+        const payload = await response.json()
+        if (!response.ok || !payload.session) {
+          throw new Error(payload.detail || `Could not start session (HTTP ${response.status}).`)
+        }
+        pendingStudySessionIdsRef.current.set(pendingSessionId, payload.session.id)
+        if (currentUserRef.current?.id === user.id) {
+          setActiveStudySession((currentSession) => {
+            if (currentSession?.id !== pendingSessionId) return currentSession
+            return {
+              ...payload.session,
+              paused_at: currentSession.paused_at,
+              paused_seconds: currentSession.paused_seconds
+            }
+          })
+          if (studyTimerState.activeStudySession?.id === pendingSessionId) {
+            showToast(`Started ${minutes}-minute focus session for ${subject.name}.`)
+          }
+        }
+        return true
+      } catch (error) {
+        console.warn('Kasarita: could not start study session.', error)
+        if (
+          currentUserRef.current?.id === user.id &&
+          studyTimerState.activeStudySession?.id === pendingSessionId
+        ) {
+          setActiveStudySession(null)
+          if (error.message?.includes('open study session')) void reloadOpenStudySession()
+        }
+        if (studyTimerState.lastCompletedSession?.id === pendingSessionId) {
+          setLastCompletedSession(null)
+        }
+        showToast(`Could not start the study session: ${error.message || 'Check the backend connection.'}`)
+        return false
+      } finally {
+        studySessionStartsPendingRef.current = Math.max(0, studySessionStartsPendingRef.current - 1)
+        setStudySessionStarting(studySessionStartsPendingRef.current > 0)
       }
-      setActiveStudySession(payload.session)
-      showToast(`Started ${minutes}-minute focus session for ${subject.name}.`)
-      return true
-    } catch (error) {
-      console.warn('Kasarita: could not start study session.', error)
-      if (error.message?.includes('open study session')) await reloadOpenStudySession()
-      showToast(`Could not start the study session: ${error.message || 'Check the backend connection.'}`)
-      return false
-    } finally {
-      studySessionMutationRef.current = false
-      studySessionRevisionRef.current += 1
-    }
+    })
   }
 
-  async function updateStudySession(action) {
+  function updateStudySession(action) {
+    const activeStudySession = studyTimerState.activeStudySession
     const sessionId = activeStudySession?.id
-    if (!sessionId) return false
-    studySessionMutationRef.current = true
-    studySessionRevisionRef.current += 1
-    try {
-      const response = await authFetch(`${API_BASE}/study-sessions/${sessionId}/${action}`, {
-        method: 'POST'
-      })
-      const payload = await response.json()
-      if (!response.ok || !payload.session) {
-        throw new Error(payload.detail || `Could not ${action} the study session.`)
+    const previousSession = activeStudySession
+    if (!sessionId || !previousSession) return false
+    if (action === 'pause' && previousSession.paused_at) return false
+    if (action === 'resume' && !previousSession.paused_at) return false
+    const now = new Date()
+    const optimisticSession = action === 'pause'
+      ? { ...previousSession, paused_at: now.toISOString() }
+      : {
+          ...previousSession,
+          paused_at: null,
+          paused_seconds: Number(previousSession.paused_seconds || 0) +
+            Math.max(0, Math.floor((now.getTime() - Date.parse(previousSession.paused_at)) / 1000))
+        }
+    setActiveStudySession(optimisticSession)
+    return enqueueStudySessionOperation(async () => {
+      const persistedId = getPersistedStudySessionId(sessionId)
+      if (!persistedId) return false
+      try {
+        const response = await authFetch(`${API_BASE}/study-sessions/${persistedId}/${action}`, {
+          method: 'POST'
+        })
+        const payload = await response.json()
+        if (!response.ok || !payload.session) {
+          throw new Error(payload.detail || `Could not ${action} the study session.`)
+        }
+        if (isCurrentStudySessionIntent(sessionId, persistedId, optimisticSession)) {
+          setActiveStudySession(payload.session)
+        }
+        return true
+      } catch (error) {
+        console.warn(`Kasarita: could not ${action} study session.`, error)
+        if (isCurrentStudySessionIntent(sessionId, persistedId, optimisticSession)) {
+          setActiveStudySession((currentSession) => ({
+            ...currentSession,
+            paused_at: previousSession.paused_at,
+            paused_seconds: previousSession.paused_seconds
+          }))
+        }
+        showToast(`Could not ${action} the study session: ${error.message || 'Try again.'}`)
+        if (studySessionPendingCountRef.current === 1) void reloadOpenStudySession()
+        return false
       }
-      setActiveStudySession(payload.session)
-      return true
-    } catch (error) {
-      console.warn(`Kasarita: could not ${action} study session.`, error)
-      showToast(`Could not ${action} the study session: ${error.message || 'Try again.'}`)
-      await reloadOpenStudySession()
-      return false
-    } finally {
-      studySessionMutationRef.current = false
-      studySessionRevisionRef.current += 1
-    }
+    })
   }
 
   function pauseStudySession() {
@@ -921,61 +1219,103 @@ export function AppProvider({ children }) {
     return updateStudySession('resume')
   }
 
-  async function stopStudySession(sessionId = activeStudySession?.id) {
-    if (!sessionId || completingSessionsRef.current.has(sessionId)) return false
-    completingSessionsRef.current.add(sessionId)
-    studySessionMutationRef.current = true
-    studySessionRevisionRef.current += 1
-    try {
-      const response = await authFetch(`${API_BASE}/study-sessions/${sessionId}/stop`, {
-        method: 'POST'
-      })
-      const payload = await response.json()
-      if (!response.ok || !payload.session) {
-        throw new Error(payload.detail || `Could not stop the study session (HTTP ${response.status}).`)
-      }
-      setActiveStudySession(null)
-      setLastCompletedSession(payload.session)
-      completeStudySession(payload.session.subject_name, payload.session.minutes)
-      await reloadStudySessions()
-      await reloadProgress()
-      return true
-    } catch (error) {
-      console.warn('Kasarita: could not stop study session.', error)
-      showToast(`Could not stop the study session: ${error.message || 'Try again.'}`)
-      await reloadOpenStudySession()
-      return false
-    } finally {
-      completingSessionsRef.current.delete(sessionId)
-      studySessionMutationRef.current = false
-      studySessionRevisionRef.current += 1
+  function stopStudySession(sessionId = studyTimerState.activeStudySession?.id) {
+    const previousSession = studyTimerState.activeStudySession
+    if (
+      !sessionId ||
+      !previousSession ||
+      previousSession.id !== sessionId ||
+      completingSessionsRef.current.has(sessionId)
+    ) return false
+    const now = new Date()
+    const stoppedAt = previousSession.paused_at
+      ? Date.parse(previousSession.paused_at)
+      : now.getTime()
+    const elapsedSeconds = Math.max(
+      0,
+      Math.floor((stoppedAt - Date.parse(previousSession.started_at)) / 1000) -
+        Number(previousSession.paused_seconds || 0)
+    )
+    const completedSession = {
+      ...previousSession,
+      ended_at: now.toISOString(),
+      minutes: Math.ceil(Math.min(
+        elapsedSeconds,
+        Number(previousSession.duration_minutes || 25) * 60
+      ) / 60)
     }
+    completingSessionsRef.current.add(sessionId)
+    setActiveStudySession(null)
+    setLastCompletedSession(completedSession)
+    return enqueueStudySessionOperation(async () => {
+      const persistedId = getPersistedStudySessionId(sessionId)
+      if (!persistedId) {
+        completingSessionsRef.current.delete(sessionId)
+        return false
+      }
+      try {
+        const response = await authFetch(`${API_BASE}/study-sessions/${persistedId}/stop`, {
+          method: 'POST'
+        })
+        const payload = await response.json()
+        if (!response.ok || !payload.session) {
+          throw new Error(payload.detail || `Could not stop the study session (HTTP ${response.status}).`)
+        }
+        forgetPendingStudySessionId(persistedId)
+        if (studyTimerState.lastCompletedSession?.id === sessionId) {
+          setLastCompletedSession(payload.session)
+        }
+        completeStudySession(payload.session.subject_name, payload.session.minutes)
+        void Promise.all([reloadStudySessions(), reloadProgress()])
+        return true
+      } catch (error) {
+        console.warn('Kasarita: could not stop study session.', error)
+        if (
+          !studyTimerState.activeStudySession &&
+          studyTimerState.lastCompletedSession?.id === sessionId
+        ) {
+          setActiveStudySession({ ...previousSession, id: persistedId })
+          setLastCompletedSession(null)
+        }
+        showToast(`Could not stop the study session: ${error.message || 'Try again.'}`)
+        if (!studyTimerState.activeStudySession) void reloadOpenStudySession()
+        return false
+      } finally {
+        completingSessionsRef.current.delete(sessionId)
+      }
+    })
   }
 
-  async function cancelStudySession() {
+  function cancelStudySession() {
+    const activeStudySession = studyTimerState.activeStudySession
     const sessionId = activeStudySession?.id
     if (!sessionId) return false
-    studySessionMutationRef.current = true
-    studySessionRevisionRef.current += 1
-    try {
-      const response = await authFetch(`${API_BASE}/study-sessions/${sessionId}`, { method: 'DELETE' })
-      const payload = await response.json()
-      if (!response.ok || payload.status !== 'ok') {
-        throw new Error(payload.detail || 'Could not cancel the study session.')
+    setActiveStudySession(null)
+    setLastCompletedSession(null)
+    return enqueueStudySessionOperation(async () => {
+      const persistedId = getPersistedStudySessionId(sessionId)
+      if (!persistedId) return false
+      try {
+        const response = await authFetch(`${API_BASE}/study-sessions/${persistedId}`, {
+          method: 'DELETE'
+        })
+        const payload = await response.json()
+        if (!response.ok || payload.status !== 'ok') {
+          throw new Error(payload.detail || 'Could not cancel the study session.')
+        }
+        forgetPendingStudySessionId(persistedId)
+        showToast('Study session cancelled.')
+        return true
+      } catch (error) {
+        console.warn('Kasarita: could not cancel study session.', error)
+        if (!studyTimerState.activeStudySession && !studyTimerState.lastCompletedSession) {
+          setActiveStudySession({ ...activeStudySession, id: persistedId })
+        }
+        showToast(`Could not cancel the study session: ${error.message || 'Try again.'}`)
+        if (!studyTimerState.activeStudySession) void reloadOpenStudySession()
+        return false
       }
-      setActiveStudySession(null)
-      setLastCompletedSession(null)
-      showToast('Study session cancelled.')
-      return true
-    } catch (error) {
-      console.warn('Kasarita: could not cancel study session.', error)
-      showToast(`Could not cancel the study session: ${error.message || 'Try again.'}`)
-      await reloadOpenStudySession()
-      return false
-    } finally {
-      studySessionMutationRef.current = false
-      studySessionRevisionRef.current += 1
-    }
+    })
   }
 
   function completeStudySession(subject, minutes) {
@@ -1054,9 +1394,10 @@ export function AppProvider({ children }) {
         id: localId,
         subject_id: normalizedTask.subject_id || null,
         completedOn: normalizedTask.status === 'Done' ? todayISO() : undefined,
-        ...normalizedTask
+        ...normalizedTask,
+        isSaving: true
       }, ...d.tasks]
-      return d
+      return updateTaskQuestProgress(d)
     })
     try {
       const response = await authFetch(`${API_BASE}/tasks`, {
@@ -1078,19 +1419,19 @@ export function AppProvider({ children }) {
       if (!response.ok || payload.status !== 'ok' || !payload.task) {
         throw new Error(payload.error || payload.detail || `Task save failed (HTTP ${response.status}).`)
       }
-      mutateUserData(user.id, (d) => ({
+      mutateUserData(user.id, (d) => updateTaskQuestProgress({
         ...d,
         tasks: [fromApiTask(payload.task), ...d.tasks.filter((item) => item.id !== localId)]
       }))
       if (payload.task.subject_id && !subjects.some((item) => item.id === payload.task.subject_id)) {
-        await reloadSubjects()
+        void reloadSubjects()
       }
-      await reloadProgress()
+      scheduleProgressReload()
       showToast(`Task created: "${normalizedTask.title}"`)
       return true
     } catch (error) {
       console.warn('Kasarita: could not save task.', error)
-      mutateUserData(user.id, (d) => ({
+      mutateUserData(user.id, (d) => updateTaskQuestProgress({
         ...d,
         tasks: d.tasks.filter((item) => item.id !== localId)
       }))
@@ -1102,15 +1443,18 @@ export function AppProvider({ children }) {
   async function updateTask(id, task) {
     if (!currentUser) return
     const userId = currentUser.id
+    const previousTask = userData.tasks.find((item) => item.id === id)
     const updatedTask = {
       ...task,
       title: cap(task.title.trim()),
       subject: task.subject || task.category || 'General',
-      priority: normalizeTaskPriority(task.priority)
+      priority: normalizeTaskPriority(task.priority),
+      completedOn: task.status === 'Done'
+        ? (previousTask?.completedOn || todayISO())
+        : undefined
     }
-    const previousTask = userData.tasks.find((item) => item.id === id)
 
-    mutateUserData(userId, (d) => ({
+    mutateUserData(userId, (d) => updateTaskQuestProgress({
       ...d,
       tasks: d.tasks.map((item) => item.id === id ? { ...item, ...updatedTask } : item)
     }))
@@ -1143,19 +1487,19 @@ export function AppProvider({ children }) {
         throw new Error(message || `Task update failed with status ${response.status}`)
       }
       const savedTask = fromApiTask(payload.task)
-      mutateUserData(userId, (d) => ({
+      mutateUserData(userId, (d) => updateTaskQuestProgress({
         ...d,
         tasks: d.tasks.map((item) => item.id === id
           ? savedTask
           : item)
       }))
-      await reloadProgress()
+      scheduleProgressReload()
       showToast(`Task updated: "${updatedTask.title}"`)
       return true
     } catch (error) {
       console.warn('Kasarita: could not sync task changes.', error)
       if (previousTask) {
-        mutateUserData(userId, (d) => ({
+        mutateUserData(userId, (d) => updateTaskQuestProgress({
           ...d,
           tasks: d.tasks.map((item) => item.id === id ? previousTask : item)
         }))
@@ -1170,39 +1514,97 @@ export function AppProvider({ children }) {
 
   async function toggleTask(id) {
     const user = currentUserRef.current
-    if (!user || pendingTaskTogglesRef.current.has(id)) return
+    if (!user) return
     const task = userData.tasks.find((t) => t.id === id)
     if (!task) return
-    const isNowDone = task.status !== 'Done'
-    pendingTaskTogglesRef.current.add(id)
-    try {
-      const response = await authFetch(`${API_BASE}/tasks/${id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ arguments: { status: isNowDone ? 'completed' : 'pending' } })
-      })
-      const payload = await response.json()
-      if (!response.ok || payload.status !== 'ok' || !payload.task) {
-        throw new Error(payload.error || `Task update failed with status ${response.status}`)
-      }
+    const queuedAction = {
+      status: task.status === 'Done' ? 'To do' : 'Done',
+      completedOn: task.status === 'Done' ? undefined : todayISO(),
+      originalTask: pendingTaskTogglesRef.current.has(id)
+        ? pendingTaskToggleOriginalRef.current.get(id)
+        : task
+    }
+    mutateUserData(user.id, (data) => updateTaskQuestProgress({
+      ...data,
+      tasks: data.tasks.map((item) => item.id === id
+        ? { ...item, status: queuedAction.status, completedOn: queuedAction.completedOn }
+        : item)
+    }))
 
-      const savedStatus = fromApiTask(payload.task).status
-      mutateUserData(user.id, (data) => ({
-        ...data,
-        tasks: data.tasks.map((item) => item.id === id
-          ? {
-              ...item,
-              status: savedStatus,
-              completedOn: savedStatus === 'Done' ? (payload.task.completed_on || todayISO()) : undefined
-            }
-          : item)
-      }))
-      await reloadProgress()
-    } catch (error) {
-      console.warn('Kasarita: could not update task status.', error)
-      showToast('Could not update task status. Please try again.')
+    if (pendingTaskTogglesRef.current.has(id)) {
+      queuedTaskTogglesRef.current.set(id, queuedAction)
+      return
+    }
+
+    pendingTaskTogglesRef.current.add(id)
+    pendingTaskToggleOriginalRef.current.set(id, queuedAction.originalTask)
+    let action = queuedAction
+    try {
+      while (action) {
+        if (currentUserRef.current?.id !== user.id) break
+        try {
+          const response = await authFetch(`${API_BASE}/tasks/${id}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              arguments: { status: toApiTaskStatus(action.status) }
+            })
+          })
+          const payload = await response.json()
+          if (!response.ok || payload.status !== 'ok' || !payload.task) {
+            throw new Error(payload.error || `Task update failed with status ${response.status}`)
+          }
+
+          const nextAction = queuedTaskTogglesRef.current.get(id)
+          if (nextAction) {
+            queuedTaskTogglesRef.current.delete(id)
+            action = nextAction
+            continue
+          }
+          if (currentUserRef.current?.id !== user.id) break
+          const savedStatus = fromApiTask(payload.task).status
+          mutateUserData(user.id, (data) => updateTaskQuestProgress({
+            ...data,
+            tasks: data.tasks.map((item) => item.id === id
+              ? {
+                  ...item,
+                  status: savedStatus,
+                  completedOn: savedStatus === 'Done'
+                    ? (payload.task.completed_on || todayISO())
+                    : undefined
+                }
+              : item)
+          }))
+          scheduleProgressReload()
+          action = null
+        } catch (error) {
+          console.warn('Kasarita: could not update task status.', error)
+          const nextAction = queuedTaskTogglesRef.current.get(id)
+          if (nextAction) {
+            queuedTaskTogglesRef.current.delete(id)
+            action = nextAction
+            continue
+          }
+          if (currentUserRef.current?.id === user.id) {
+            mutateUserData(user.id, (data) => updateTaskQuestProgress({
+              ...data,
+              tasks: data.tasks.map((item) => item.id === id
+                ? {
+                    ...item,
+                    status: action.originalTask.status,
+                    completedOn: action.originalTask.completedOn
+                  }
+                : item)
+            }))
+            showToast('Could not update task status. Please try again.')
+          }
+          action = null
+        }
+      }
     } finally {
       pendingTaskTogglesRef.current.delete(id)
+      pendingTaskToggleOriginalRef.current.delete(id)
+      queuedTaskTogglesRef.current.delete(id)
     }
   }
 
@@ -1213,7 +1615,7 @@ export function AppProvider({ children }) {
     if (!existing) return false
     const originalIndex = userData.tasks.findIndex((task) => task.id === id)
     pendingTaskDeletesRef.current.add(id)
-    mutateUserData(user.id, (d) => ({
+    mutateUserData(user.id, (d) => updateTaskQuestProgress({
       ...d,
       tasks: d.tasks.filter((task) => task.id !== id)
     }))
@@ -1223,7 +1625,7 @@ export function AppProvider({ children }) {
       if (!response.ok || payload.status !== 'ok') {
         throw new Error(payload.error || payload.detail || `Task delete failed (HTTP ${response.status}).`)
       }
-      await reloadProgress()
+      scheduleProgressReload()
       showToast('Task removed.')
       return true
     } catch (error) {
@@ -1232,7 +1634,7 @@ export function AppProvider({ children }) {
         if (d.tasks.some((task) => task.id === id)) return d
         const tasks = [...d.tasks]
         tasks.splice(Math.min(originalIndex, tasks.length), 0, existing)
-        return { ...d, tasks }
+        return updateTaskQuestProgress({ ...d, tasks })
       })
       showToast(`Could not delete task: ${error.message || 'Check the backend connection.'}`)
       return false
@@ -1404,39 +1806,13 @@ export function AppProvider({ children }) {
     return payload
   }
 
-  async function loginWithChip() {
-    const start = await fetch(`${API_BASE}/auth/chip/login/start`, { method: 'POST' })
-    const challenge = await start.json()
-    if (!start.ok) throw new Error(challenge.detail || 'Could not start RFID sign-in.')
-
-    const deadline = Date.now() + (challenge.expires_in || 60) * 1000
-    while (Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 750))
-      const response = await fetch(`${API_BASE}/auth/chip/login/status/${challenge.challenge_id}`)
-      const payload = await response.json()
-      if (response.status === 404 || response.status === 410) {
-        throw new Error(payload.detail || 'RFID sign-in expired.')
-      }
-      if (!response.ok) throw new Error(payload.detail || 'RFID sign-in failed.')
-      if (payload.status === 'authenticated') {
-        const user = {
-          id: payload.user.id,
-          name: payload.user.name || payload.user.email?.split('@')[0] || 'RFID Student',
-          email: payload.user.email || ''
-        }
-        setState((s) => ({
-          ...s,
-          users: [user],
-          data: { ...clearCachedGamification(s.data), [user.id]: defaultUserData() },
-          currentUserId: user.id,
-          authToken: payload.access_token,
-          refreshToken: payload.refresh_token || null
-        }))
-        setRoute('dashboard')
-        return { ok: true }
-      }
-    }
-    throw new Error('No linked card was detected before the sign-in window expired.')
+  async function unlinkChip() {
+    const response = await authFetch(`${API_BASE}/auth/chip/enroll`, {
+      method: 'DELETE'
+    })
+    const payload = await response.json()
+    if (!response.ok) throw new Error(payload.detail || 'Could not unlink the RFID card.')
+    return payload
   }
 
   function logout() {
@@ -1479,7 +1855,6 @@ export function AppProvider({ children }) {
     markNotificationRead,
     markAllNotificationsRead,
     deleteNotification,
-    studyTimer,
     startStudySession,
     pauseStudySession,
     resumeStudySession,
@@ -1499,16 +1874,26 @@ export function AppProvider({ children }) {
     clearChatMemory,
     register,
     login,
-    loginWithChip,
     enrollChip,
+    unlinkChip,
     logout
   }
 
-  return <AppContext.Provider value={value}>{children}</AppContext.Provider>
+  return (
+    <AppContext.Provider value={value}>
+      <StudyTimerProvider>{children}</StudyTimerProvider>
+    </AppContext.Provider>
+  )
 }
 
 export function useApp() {
   const ctx = useContext(AppContext)
   if (!ctx) throw new Error('useApp must be used within AppProvider')
+  return ctx
+}
+
+export function useStudyTimer() {
+  const ctx = useContext(StudyTimerContext)
+  if (!ctx) throw new Error('useStudyTimer must be used within AppProvider')
   return ctx
 }
