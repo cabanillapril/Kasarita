@@ -998,6 +998,7 @@ async def text_to_speech(req: TTSRequest, request: Request):
     request_id = _request_id(request.headers.get("x-request-id"))
     started_at = time.perf_counter()
     text = clean_for_speech(req.text)
+    tts_engine: Optional[str] = None
     if not text:
         logger.error("voice_request id=%s step=tts failed (empty_text)", request_id)
         _finish_http_voice_log(
@@ -1033,6 +1034,7 @@ async def text_to_speech(req: TTSRequest, request: Request):
         raise
     try:
         settings = get_audio_settings(user_id)
+        tts_engine = _tts_engine_name(settings["tts_voice"])
         synthesis_args = [
             text,
             settings["tts_voice"],
@@ -1050,7 +1052,9 @@ async def text_to_speech(req: TTSRequest, request: Request):
             request_id,
             type(error).__name__,
         )
-        _finish_http_voice_log(request_id, elapsed_ms, "error", started_at)
+        _finish_http_voice_log(
+            request_id, elapsed_ms, "error", started_at, tts_engine
+        )
         raise HTTPException(status_code=503, detail=str(error)) from error
     except ValueError as error:
         elapsed_ms = round((time.perf_counter() - started_at) * 1000)
@@ -1059,7 +1063,9 @@ async def text_to_speech(req: TTSRequest, request: Request):
             request_id,
             type(error).__name__,
         )
-        _finish_http_voice_log(request_id, elapsed_ms, "error", started_at)
+        _finish_http_voice_log(
+            request_id, elapsed_ms, "error", started_at, tts_engine
+        )
         raise HTTPException(status_code=503, detail=str(error)) from error
     except Exception as error:
         elapsed_ms = round((time.perf_counter() - started_at) * 1000)
@@ -1068,11 +1074,15 @@ async def text_to_speech(req: TTSRequest, request: Request):
             request_id,
             type(error).__name__,
         )
-        _finish_http_voice_log(request_id, elapsed_ms, "error", started_at)
+        _finish_http_voice_log(
+            request_id, elapsed_ms, "error", started_at, tts_engine
+        )
         raise HTTPException(status_code=500, detail="Speech synthesis failed; check backend logs.") from error
 
     tts_ms = round((time.perf_counter() - started_at) * 1000)
-    _finish_http_voice_log(request_id, tts_ms, "completed", started_at)
+    _finish_http_voice_log(
+        request_id, tts_ms, "completed", started_at, tts_engine
+    )
     return Response(
         content=pcm_audio,
         media_type="audio/pcm",
@@ -1706,16 +1716,23 @@ def _log_voice_request(
     status: str,
     transcript: Optional[str] = None,
     stt_model: Optional[str] = None,
+    tts_engine: Optional[str] = None,
 ) -> None:
+    stt_engine = (
+        get_transcription_engine(stt_model)
+        if stt_model is not None
+        else "not_started"
+    )
     logger.info(
-        "voice_request id=%s stt_ms=%d ai_ms=%d tts_ms=%d total_ms=%d status=%s stt_engine=%s%s",
+        "voice_request id=%s stt_ms=%d ai_ms=%d tts_ms=%d total_ms=%d status=%s stt_engine=%s tts_engine=%s%s",
         request_id,
         timings.get("stt_ms", 0),
         timings.get("ai_ms", 0),
         timings.get("tts_ms", 0),
         total_ms,
         status,
-        get_transcription_engine(stt_model),
+        stt_engine,
+        tts_engine or "not_started",
         f" transcript={transcript!r}" if transcript is not None else "",
     )
 
@@ -1752,6 +1769,7 @@ def _finish_http_voice_log(
     tts_ms: int,
     status: str,
     tts_started_at: float,
+    tts_engine: Optional[str] = None,
 ) -> None:
     metrics = pending_http_voice_metrics.pop(request_id, None)
     timings = metrics["timings"] if metrics else {"stt_ms": 0, "ai_ms": 0}
@@ -1762,7 +1780,15 @@ def _finish_http_voice_log(
     total_ms = round((time.perf_counter() - request_started_at) * 1000)
     transcript = metrics.get("transcript") if metrics else None
     stt_model = metrics.get("stt_model") if metrics else None
-    _log_voice_request(request_id, timings, total_ms, status, transcript, stt_model)
+    _log_voice_request(
+        request_id,
+        timings,
+        total_ms,
+        status,
+        transcript,
+        stt_model,
+        tts_engine,
+    )
 
 
 def _complete_sentences(text: str) -> tuple[list[str], str]:
@@ -1787,7 +1813,8 @@ async def voice_websocket_endpoint(websocket: WebSocket):
     outcome = "error"
     error_step = "authentication"
     transcript: Optional[str] = None
-    stt_model = DEFAULT_STT_MODEL
+    stt_model: Optional[str] = None
+    tts_engine: Optional[str] = None
     tts_task: Optional[asyncio.Task[None]] = None
     tts_started_at: Optional[float] = None
 
@@ -1869,7 +1896,7 @@ async def voice_websocket_endpoint(websocket: WebSocket):
             await sentence_queue.put(delta)
 
         async def synthesize_and_send(sentence: str) -> None:
-            nonlocal tts_started_at, sentence_index
+            nonlocal tts_started_at, sentence_index, tts_engine
             spoken = clean_for_speech(sentence).strip()
             if not spoken:
                 return
@@ -1883,6 +1910,7 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                     "encoding": "pcm_s16le",
                 })
             sentence_index += 1
+            tts_engine = _tts_engine_name(settings["tts_voice"])
             await websocket.send_json({
                 "type": "sentence_start",
                 "index": sentence_index,
@@ -2008,16 +2036,14 @@ async def voice_websocket_endpoint(websocket: WebSocket):
             timings["tts_ms"] = round(
                 (time.perf_counter() - tts_started_at) * 1000
             )
-        logger.info(
-            "voice_request id=%s stt_ms=%d ai_ms=%d tts_ms=%d total_ms=%d status=%s stt_engine=%s%s",
+        _log_voice_request(
             request_id,
-            timings["stt_ms"],
-            timings["ai_ms"],
-            timings["tts_ms"],
+            timings,
             total_ms,
             outcome,
-            get_transcription_engine(stt_model),
-            f" transcript={transcript!r}" if transcript is not None else "",
+            transcript,
+            stt_model,
+            tts_engine,
         )
 
 
@@ -2241,7 +2267,7 @@ async def audio(request: Request):
     request_id = _request_id(request.headers.get("x-request-id"))
     request_started_at = time.perf_counter()
     timings = {"stt_ms": 0, "ai_ms": 0, "tts_ms": 0}
-    stt_model = DEFAULT_STT_MODEL
+    stt_model: Optional[str] = None
     try:
         user = current_user(request)
     except HTTPException:
@@ -2580,6 +2606,10 @@ def synthesize_azure_speech_pcm(
     return response.content
 
 
+def _tts_engine_name(voice_name: Optional[str]) -> str:
+    return "azure" if voice_name and voice_name.startswith("azure:") else "piper"
+
+
 def synthesize_speech_pcm(
     text: str,
     voice_name: Optional[str] = None,
@@ -2587,7 +2617,7 @@ def synthesize_speech_pcm(
 ) -> bytes:
     if speech_rate not in TTS_RATES:
         raise ValueError("Unsupported speech rate.")
-    if voice_name and voice_name.startswith("azure:"):
+    if _tts_engine_name(voice_name) == "azure":
         return synthesize_azure_speech_pcm(text, voice_name, speech_rate)
     voice = get_piper_voice(voice_name)
     if speech_rate == DEFAULT_TTS_RATE:

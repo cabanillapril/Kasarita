@@ -399,7 +399,7 @@ def test_chip_enrollment_scan_is_limited_to_one_active_scan(monkeypatch):
     assert conflict.status_code == 409
 
 
-def test_tts_endpoint_returns_16khz_pcm_and_logs_only_request_timings(monkeypatch, caplog):
+def test_tts_endpoint_returns_16khz_pcm_and_logs_piper_engine(monkeypatch, caplog):
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_REQUIRE_AUTH", "true")
@@ -433,6 +433,8 @@ def test_tts_endpoint_returns_16khz_pcm_and_logs_only_request_timings(monkeypatc
     assert response.content == audio
     assert "voice_request id=tts-test-1" in caplog.text
     assert "stt_ms=0 ai_ms=0 tts_ms=" in caplog.text
+    assert "stt_engine=not_started" in caplog.text
+    assert "tts_engine=piper" in caplog.text
     assert "Hello Kasarita" not in caplog.text
 
 
@@ -685,13 +687,14 @@ def test_legacy_supabase_audio_settings_default_rate_until_schema_migration(monk
         mcp.save_audio_settings("existing-user", {"stt_model": "base.en"})
 
 
-def test_tts_uses_azure_online_voice(monkeypatch):
+def test_tts_uses_azure_online_voice_and_logs_engine(monkeypatch, caplog):
     import app.main as main
 
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("AZURE_SPEECH_KEY", "test-key")
     monkeypatch.setenv("AZURE_SPEECH_REGION", "eastus")
+    caplog.set_level("INFO", logger="uvicorn.error")
     monkeypatch.setattr(
         main,
         "get_audio_settings",
@@ -725,6 +728,7 @@ def test_tts_uses_azure_online_voice(monkeypatch):
     assert "name='en-US-AriaNeural'" in request_data["content"].decode("utf-8")
     assert "<prosody rate='+20%'>Hello &amp; welcome</prosody>" in request_data["content"].decode("utf-8")
     assert "Hello &amp; welcome" in request_data["content"].decode("utf-8")
+    assert "tts_engine=azure" in caplog.text
 
 
 def test_tts_applies_saved_speaker_volume(monkeypatch):
@@ -1130,6 +1134,7 @@ def test_authenticated_voice_websocket_streams_audio_and_logs_escaped_transcript
     assert "stt_ms=" in caplog.text
     assert "ai_ms=25" in caplog.text
     assert "stt_engine=base.en" in caplog.text
+    assert "tts_engine=piper" in caplog.text
     assert f"transcript={transcript!r}" in caplog.text
     assert answer not in caplog.text
     assert broadcasts == [{
@@ -1233,6 +1238,7 @@ def test_http_fallback_logs_one_combined_voice_timing(monkeypatch, caplog):
     assert "ai_ms=23" in caplog.text
     assert "stt_ms=" in caplog.text
     assert "tts_ms=" in caplog.text
+    assert "tts_engine=piper" in caplog.text
     assert transcribed_models == ["small.en"]
     assert "stt_engine=small.en" in caplog.text
     assert "transcript='spoken prompt'" in caplog.text

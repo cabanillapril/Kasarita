@@ -1,4 +1,5 @@
 #include "backend_bridge.h"
+#include "../include/backend_target.h"
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <WebSocketsClient.h>
