@@ -9,19 +9,22 @@ import time
 import sys
 from threading import Lock
 import wave
-from datetime import date
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 from array import array
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 import httpx
 from pydantic import BaseModel, Field
+from pywebpush import WebPushException, webpush
 import json
 from starlette.concurrency import run_in_threadpool
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Literal, Optional
 from dotenv import load_dotenv
 from xml.sax.saxutils import escape
 from . import mcp as mcp_module
@@ -122,7 +125,7 @@ pending_reminder_actions: dict[str, dict[str, Any]] = {}
 pending_item_type_choices: dict[str, dict[str, Any]] = {}
 pending_analytics_questions: set[str] = set()
 last_list_context: dict[str, dict[str, Any]] = {}
-pending_study_sessions: dict[str, dict[str, int]] = {}
+pending_study_sessions: dict[str, dict[str, Any]] = {}
 pending_voice_notes: set[str] = set()
 pending_http_voice_metrics: dict[str, dict[str, Any]] = {}
 DEVICE_DISABLED_TIMER_TOOLS = frozenset({
@@ -199,6 +202,34 @@ class TaskRequest(BaseModel):
 class ReminderRequest(BaseModel):
     title: str = Field(min_length=1, max_length=500)
     remind_at: Optional[str] = None
+
+
+class ReminderUpdateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=500)
+    remind_at: Optional[str] = None
+
+
+class PushSubscriptionRequest(BaseModel):
+    subscription: dict[str, Any]
+
+
+class PushSubscriptionDeleteRequest(BaseModel):
+    endpoint: str = Field(min_length=1, max_length=4000)
+
+
+class PushPreferencesRequest(BaseModel):
+    enabled: bool = True
+    task: bool = True
+    reminder: bool = True
+    study: bool = True
+    reward: bool = True
+
+
+class PushNotificationRequest(BaseModel):
+    type: Literal["task", "reminder", "study", "reward"]
+    title: str = Field(min_length=1, max_length=200)
+    message: str = Field(min_length=1, max_length=500)
+    source_key: Optional[str] = Field(default=None, max_length=500)
 
 
 def apply_speaker_volume(pcm_audio: bytes, speaker_volume: int) -> bytes:
@@ -467,6 +498,64 @@ async def generate_voice_note_reviewer(note: dict[str, Any]) -> str:
 def health():
     return {"status": "ok"}
 
+
+@app.get("/device/status")
+def read_device_status(request: Request):
+    user = current_user(request)
+    device_id = active_device_for_user(user["id"])
+    return {"connected": device_id is not None, "device_id": device_id}
+
+
+@app.get("/notifications/push-config")
+def read_push_config():
+    public_key = os.getenv("VAPID_PUBLIC_KEY", "")
+    if not public_key or not os.getenv("VAPID_PRIVATE_KEY"):
+        raise HTTPException(
+            status_code=503,
+            detail="Browser push is not configured. Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY on the backend.",
+        )
+    return {"public_key": public_key}
+
+
+@app.post("/notifications/push-subscriptions")
+def create_push_subscription(req: PushSubscriptionRequest, request: Request):
+    user = current_user(request)
+    try:
+        _save_push_subscription(user["id"], req.subscription)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return {"status": "ok"}
+
+
+@app.delete("/notifications/push-subscriptions")
+def remove_push_subscription(req: PushSubscriptionDeleteRequest, request: Request):
+    user = current_user(request)
+    _delete_push_subscription(user["id"], req.endpoint)
+    return {"status": "ok"}
+
+
+@app.put("/notifications/preferences")
+def update_push_preferences(req: PushPreferencesRequest, request: Request):
+    user = current_user(request)
+    _save_push_preferences(user["id"], req.model_dump())
+    return {"status": "ok"}
+
+
+@app.post("/notifications/push")
+def send_push_notification_endpoint(req: PushNotificationRequest, request: Request):
+    user = current_user(request)
+    source_key = req.source_key or f"notification:{secrets.token_urlsafe(18)}"
+    try:
+        delivered, failed = _deliver_push_notification(
+            user["id"],
+            {"type": req.type, "title": req.title, "message": req.message},
+            source_key,
+        )
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return {"status": "ok" if not failed else "partial", "delivered": delivered, "failed": failed}
+
+
 @app.get("/settings/audio")
 def read_audio_settings(request: Request):
     user = current_user(request)
@@ -634,6 +723,19 @@ def active_device_user(
     return session["user"]
 
 
+def active_device_for_user(user_id: str) -> Optional[str]:
+    with device_sessions_lock:
+        device_ids = [
+            device_id
+            for device_id, session in device_sessions.items()
+            if session["user"]["id"] == user_id
+        ]
+    for device_id in device_ids:
+        if active_device_user(device_id, record_activity=False):
+            return device_id
+    return None
+
+
 def current_user(
     request: Optional[Request],
     record_activity: bool = True,
@@ -672,6 +774,355 @@ def current_user(
     except httpx.HTTPError as error:
         raise HTTPException(status_code=401, detail="Invalid or expired access token.") from error
     return {"id": user["id"], "email": user.get("email")}
+
+
+DEFAULT_PUSH_PREFERENCES = {
+    "enabled": True,
+    "task": True,
+    "reminder": True,
+    "study": True,
+    "reward": True,
+}
+
+
+def _read_push_subscriptions(user_id: str) -> list[dict[str, Any]]:
+    if use_supabase():
+        return mcp_module.supabase_request(
+            "GET",
+            "push_subscriptions",
+            params={"user_id": f"eq.{user_id}", "select": "subscription"},
+        )
+    initialize_database()
+    with mcp_module.connect() as connection:
+        rows = connection.execute(
+            "SELECT subscription_json FROM push_subscriptions WHERE user_id = ?",
+            (user_id,),
+        ).fetchall()
+    return [json.loads(row["subscription_json"]) for row in rows]
+
+
+def _read_push_preferences(user_id: str) -> dict[str, bool]:
+    if use_supabase():
+        rows = mcp_module.supabase_request(
+            "GET",
+            "push_preferences",
+            params={"user_id": f"eq.{user_id}", "select": "preferences"},
+        )
+        stored = rows[0].get("preferences", {}) if rows else {}
+    else:
+        initialize_database()
+        with mcp_module.connect() as connection:
+            row = connection.execute(
+                "SELECT preferences_json FROM push_preferences WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        stored = json.loads(row["preferences_json"]) if row else {}
+    return {**DEFAULT_PUSH_PREFERENCES, **(stored or {})}
+
+
+def _save_push_preferences(user_id: str, preferences: dict[str, bool]) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    if use_supabase():
+        mcp_module.supabase_request(
+            "POST",
+            "push_preferences",
+            params={"on_conflict": "user_id"},
+            extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+            json={"user_id": user_id, "preferences": preferences, "updated_at": now},
+        )
+        return
+    initialize_database()
+    with mcp_module.connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO push_preferences (user_id, preferences_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                preferences_json = excluded.preferences_json,
+                updated_at = excluded.updated_at
+            """,
+            (user_id, json.dumps(preferences), now),
+        )
+
+
+def _save_push_subscription(user_id: str, subscription: dict[str, Any]) -> None:
+    endpoint = subscription.get("endpoint")
+    keys = subscription.get("keys")
+    parsed_endpoint = urlparse(endpoint) if isinstance(endpoint, str) else None
+    allowed_push_hosts = (
+        "fcm.googleapis.com",
+        "push.services.mozilla.com",
+        "push.apple.com",
+        "notify.windows.com",
+    )
+    allowed_host = bool(
+        parsed_endpoint
+        and parsed_endpoint.scheme == "https"
+        and parsed_endpoint.hostname
+        and any(
+            parsed_endpoint.hostname == host or parsed_endpoint.hostname.endswith(f".{host}")
+            for host in allowed_push_hosts
+        )
+    )
+    if not allowed_host:
+        raise ValueError("The browser returned an invalid push endpoint.")
+    if not isinstance(keys, dict) or not keys.get("p256dh") or not keys.get("auth"):
+        raise ValueError("The browser push subscription is missing encryption keys.")
+    now = datetime.now(timezone.utc).isoformat()
+    if use_supabase():
+        mcp_module.supabase_request(
+            "POST",
+            "push_subscriptions",
+            params={"on_conflict": "endpoint"},
+            extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"},
+            json={
+                "endpoint": endpoint,
+                "user_id": user_id,
+                "subscription": subscription,
+                "created_at": now,
+            },
+        )
+        return
+    initialize_database()
+    with mcp_module.connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO push_subscriptions (endpoint, user_id, subscription_json, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(endpoint) DO UPDATE SET
+                user_id = excluded.user_id,
+                subscription_json = excluded.subscription_json,
+                created_at = excluded.created_at
+            """,
+            (endpoint, user_id, json.dumps(subscription), now),
+        )
+
+
+def _delete_push_subscription(user_id: str, endpoint: str) -> None:
+    if use_supabase():
+        mcp_module.supabase_request(
+            "DELETE",
+            "push_subscriptions",
+            params={"user_id": f"eq.{user_id}", "endpoint": f"eq.{endpoint}"},
+        )
+        return
+    initialize_database()
+    with mcp_module.connect() as connection:
+        connection.execute(
+            "DELETE FROM push_subscriptions WHERE user_id = ? AND endpoint = ?",
+            (user_id, endpoint),
+        )
+
+
+def _push_delivery_exists(user_id: str, notification_key: str) -> bool:
+    if use_supabase():
+        rows = mcp_module.supabase_request(
+            "GET",
+            "push_notification_deliveries",
+            params={
+                "user_id": f"eq.{user_id}",
+                "notification_key": f"eq.{notification_key}",
+                "select": "notification_key",
+                "limit": "1",
+            },
+        )
+        return bool(rows)
+    initialize_database()
+    with mcp_module.connect() as connection:
+        return connection.execute(
+            """
+            SELECT 1 FROM push_notification_deliveries
+            WHERE user_id = ? AND notification_key = ?
+            """,
+            (user_id, notification_key),
+        ).fetchone() is not None
+
+
+def _record_push_delivery(user_id: str, notification_key: str) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    if use_supabase():
+        mcp_module.supabase_request(
+            "POST",
+            "push_notification_deliveries",
+            json={
+                "user_id": user_id,
+                "notification_key": notification_key,
+                "created_at": now,
+            },
+        )
+        return
+    initialize_database()
+    with mcp_module.connect() as connection:
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO push_notification_deliveries
+                (user_id, notification_key, created_at)
+            VALUES (?, ?, ?)
+            """,
+            (user_id, notification_key, now),
+        )
+
+
+def _deliver_push_notification(
+    user_id: str,
+    notification: dict[str, Any],
+    notification_key: str,
+) -> tuple[int, int]:
+    preferences = _read_push_preferences(user_id)
+    if not preferences.get("enabled") or not preferences.get(notification["type"]):
+        return 0, 0
+    subscriptions = _read_push_subscriptions(user_id)
+    if not subscriptions or _push_delivery_exists(user_id, notification_key):
+        return 0, 0
+
+    private_key = os.getenv("VAPID_PRIVATE_KEY", "")
+    if not private_key:
+        raise RuntimeError("VAPID_PRIVATE_KEY is required to send browser push notifications.")
+    claims = {"sub": os.getenv("VAPID_SUBJECT", "mailto:admin@kasarita.local")}
+    payload = json.dumps({
+        **notification,
+        "url": "/",
+        "key": notification_key,
+    })
+    delivered = 0
+    failed = 0
+    for subscription in subscriptions:
+        try:
+            webpush(
+                subscription_info=subscription,
+                data=payload,
+                vapid_private_key=private_key,
+                vapid_claims=claims,
+                ttl=60,
+            )
+            delivered += 1
+        except WebPushException as error:
+            status_code = getattr(error.response, "status_code", None)
+            if status_code in {404, 410}:
+                _delete_push_subscription(user_id, subscription["endpoint"])
+            else:
+                failed += 1
+                logger.warning(
+                    "Web push delivery failed for one subscription (HTTP %s).",
+                    status_code or "unknown",
+                )
+    if delivered:
+        _record_push_delivery(user_id, notification_key)
+    return delivered, failed
+
+
+def _push_value_is_due(value: Any, now: datetime, today: date) -> bool:
+    if not value:
+        return False
+    text = str(value).strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return text <= today.isoformat()
+    try:
+        due_at = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        logger.warning("Skipping a push reminder with an invalid date value.")
+        return False
+    if due_at.tzinfo is None:
+        due_at = due_at.replace(tzinfo=ZoneInfo("Asia/Manila"))
+    return due_at.astimezone(timezone.utc) <= now
+
+
+def push_due_notifications() -> None:
+    now = datetime.now(timezone.utc)
+    today = mcp_module.manila_today(now)
+    if use_supabase():
+        reminders = mcp_module.supabase_request(
+            "GET",
+            "reminders",
+            params={"select": "id,user_id,title,remind_at,status", "limit": "1000"},
+        )
+        tasks = mcp_module.supabase_request(
+            "GET",
+            "tasks",
+            params={"select": "id,user_id,title,due_date,status", "limit": "1000"},
+        )
+    else:
+        initialize_database()
+        with mcp_module.connect() as connection:
+            reminders = [
+                dict(row)
+                for row in connection.execute(
+                    """
+                    SELECT id, coalesce(user_id, 'local-user') AS user_id,
+                        title, remind_at, status
+                    FROM reminders
+                    """
+                ).fetchall()
+            ]
+            tasks = [
+                dict(row)
+                for row in connection.execute(
+                    """
+                    SELECT id, coalesce(user_id, 'local-user') AS user_id,
+                        title, due_date, status
+                    FROM tasks
+                    """
+                ).fetchall()
+            ]
+
+    for reminder in reminders:
+        if (
+            str(reminder.get("status", "pending")).casefold() == "completed"
+            or not _push_value_is_due(reminder.get("remind_at"), now, today)
+        ):
+            continue
+        user_id = str(reminder.get("user_id") or "local-user")
+        key = f"reminder-due:{reminder['id']}:{reminder.get('remind_at')}"
+        _deliver_push_notification(
+            user_id,
+            {"type": "reminder", "title": "Reminder due", "message": reminder["title"]},
+            key,
+        )
+
+    for task in tasks:
+        if (
+            str(task.get("status", "")).casefold() in {"done", "completed"}
+            or not _push_value_is_due(task.get("due_date"), now, today)
+        ):
+            continue
+        user_id = str(task.get("user_id") or "local-user")
+        key = f"task-due:{task['id']}:{task.get('due_date')}"
+        _deliver_push_notification(
+            user_id,
+            {"type": "task", "title": "Task due", "message": task["title"]},
+            key,
+        )
+
+
+async def _push_delivery_loop() -> None:
+    while True:
+        try:
+            await run_in_threadpool(push_due_notifications)
+        except (ValueError, sqlite3.Error, httpx.HTTPError, RuntimeError) as error:
+            logger.exception("Background push delivery failed: %s", error)
+        await asyncio.sleep(60)
+
+
+push_delivery_task: Optional[asyncio.Task] = None
+
+
+@app.on_event("startup")
+async def start_push_delivery():
+    global push_delivery_task
+    if os.getenv("VAPID_PRIVATE_KEY") and os.getenv("VAPID_PUBLIC_KEY"):
+        push_delivery_task = asyncio.create_task(_push_delivery_loop())
+
+
+@app.on_event("shutdown")
+async def stop_push_delivery():
+    global push_delivery_task
+    if push_delivery_task:
+        push_delivery_task.cancel()
+        try:
+            await push_delivery_task
+        except asyncio.CancelledError:
+            pass
+        push_delivery_task = None
 
 
 class ChipRequest(BaseModel):
@@ -722,6 +1173,7 @@ class StudySessionStartRequest(BaseModel):
     duration_minutes: int = Field(default=25, ge=1, le=240)
     task_id: Optional[str] = None
     source: str = "web"
+    pomodoro: bool = False
 
 
 def raise_study_api_error(error: ValueError) -> None:
@@ -814,6 +1266,7 @@ def add_study_session(req: StudySessionStartRequest, request: Request):
             req.duration_minutes,
             req.task_id,
             "device" if has_valid_device_token(request) else "web",
+            pomodoro=req.pomodoro,
         )
         return {"session": session}
     except ValueError as error:
@@ -2372,6 +2825,7 @@ async def route_conversation_message(
                 {
                     "subject": selected_subject["name"],
                     "duration_minutes": pending_study["duration_minutes"],
+                    **({"pomodoro": True} if pending_study.get("pomodoro") else {}),
                 },
                 user_id,
                 source,
@@ -2399,7 +2853,10 @@ async def route_conversation_message(
         tool_name, arguments = study_command
         if tool_name == "start_study_session" and not arguments.get("subject"):
             duration_minutes = int(arguments["duration_minutes"])
-            pending_study_sessions[user_id] = {"duration_minutes": duration_minutes}
+            pending = {"duration_minutes": duration_minutes}
+            if arguments.get("pomodoro"):
+                pending["pomodoro"] = True
+            pending_study_sessions[user_id] = pending
             response = _study_subject_clarification(user_id, duration_minutes)
             _remember_turn(session_id, user_id, text, response["answer"])
             return response
@@ -2527,6 +2984,12 @@ async def route_conversation_message(
                 raw_arguments = function.get("arguments", "{}")
                 arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
                 tool_name = function["name"]
+                if (
+                    tool_name == "start_study_session"
+                    and re.search(r"\bpomodoro\b", text, flags=re.IGNORECASE)
+                ):
+                    arguments["pomodoro"] = True
+                    arguments.setdefault("duration_minutes", 25)
                 if source == "device" and tool_name in DEVICE_DISABLED_TIMER_TOOLS:
                     return {
                         "status": "answered",
@@ -3058,6 +3521,25 @@ def create_reminder_endpoint(req: ReminderRequest, request: Request):
         )
     except (TypeError, ValueError, sqlite3.Error) as error:
         return {"status": "error", "error": str(error)}
+    return {"status": "ok", "reminder": result}
+
+
+@app.put("/reminders/{reminder_id}")
+def update_reminder_endpoint(
+    reminder_id: str,
+    req: ReminderUpdateRequest,
+    request: Request,
+):
+    user = current_user(request)
+    try:
+        result = mcp_module.update_reminder(
+            reminder_id,
+            req.title,
+            req.remind_at,
+            None if user["id"] == "local-user" else user["id"],
+        )
+    except (TypeError, ValueError, sqlite3.Error) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
     return {"status": "ok", "reminder": result}
 
 @app.patch("/reminders/{reminder_id}")

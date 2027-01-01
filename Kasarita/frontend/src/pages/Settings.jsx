@@ -77,6 +77,12 @@ function resizeProfileImage(file) {
   })
 }
 
+function decodeVapidKey(encodedKey) {
+  const paddedKey = encodedKey + '='.repeat((4 - encodedKey.length % 4) % 4)
+  const rawKey = window.atob(paddedKey.replace(/-/g, '+').replace(/_/g, '/'))
+  return Uint8Array.from(rawKey, (character) => character.charCodeAt(0))
+}
+
 export default function Settings() {
   const {
     currentUser,
@@ -114,6 +120,8 @@ export default function Settings() {
   const [speakerVolume, setSpeakerVolume] = useState(100)
   const [speakerVolumeStatus, setSpeakerVolumeStatus] = useState('Loading...')
   const [speakerVolumeError, setSpeakerVolumeError] = useState('')
+  const [pushEnabled, setPushEnabled] = useState(false)
+  const [pushStatus, setPushStatus] = useState('')
   const [ttsVoice, setTtsVoice] = useState('en_US-hfc_female-medium.onnx')
   const [ttsRate, setTtsRate] = useState('normal')
   const [ttsVoices, setTtsVoices] = useState([])
@@ -149,6 +157,67 @@ export default function Settings() {
       active = false
     }
   }, [authFetch, currentUser?.id])
+
+  useEffect(() => {
+    let active = true
+    if (!currentUser || !('serviceWorker' in navigator)) {
+      setPushEnabled(false)
+      return undefined
+    }
+    navigator.serviceWorker.ready
+      .then((registration) => registration.pushManager.getSubscription())
+      .then((subscription) => {
+        if (active) setPushEnabled(Boolean(subscription))
+      })
+      .catch((error) => {
+        if (!active) return
+        console.warn('Kasarita: could not read push subscription state.', error)
+        setPushStatus('Push status unavailable.')
+      })
+    return () => {
+      active = false
+    }
+  }, [currentUser?.id])
+
+  useEffect(() => {
+    if (!pushEnabled || !currentUser) return undefined
+    let active = true
+    navigator.serviceWorker.ready
+      .then((registration) => registration.pushManager.getSubscription())
+      .then(async (subscription) => {
+        if (!active || !subscription) return
+        const subscriptionResponse = await authFetch(`${API_BASE}/notifications/push-subscriptions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ subscription: subscription.toJSON() })
+        })
+        if (!subscriptionResponse.ok) throw new Error('Could not link this device push subscription to your account.')
+        const response = await authFetch(`${API_BASE}/notifications/preferences`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(notificationPreferences)
+        })
+        if (!response.ok) throw new Error('Could not sync push notification preferences.')
+      })
+      .catch((error) => {
+        if (active) {
+          console.warn('Kasarita: could not sync push preferences.', error)
+          setPushStatus(error.message || 'Push preferences could not be saved.')
+        }
+      })
+    return () => {
+      active = false
+    }
+  }, [
+    authFetch,
+    currentUser?.id,
+    notificationPreferences.enabled,
+    notificationPreferences.task,
+    notificationPreferences.reminder,
+    notificationPreferences.study,
+    notificationPreferences.reward,
+    pushEnabled
+  ])
 
   useEffect(() => {
     let active = true
@@ -370,14 +439,17 @@ export default function Settings() {
   async function checkBackendConnection() {
     setChecking(true)
     try {
-      const res = await fetch(`${API_BASE}/tasks`, { signal: AbortSignal.timeout(5000) })
-      if (res.ok) {
+      const res = await authFetch(`${API_BASE}/health`, { signal: AbortSignal.timeout(5000) })
+      const result = await res.json()
+      if (res.ok && result.status === 'ok') {
         showToast('Backend connected successfully!')
         setDeviceStatus((d) => ({ ...d, backendOk: true }))
       } else {
-        showToast('Backend responded with an error.')
+        setDeviceStatus((d) => ({ ...d, backendOk: false }))
+        showToast('Backend health check failed.')
       }
     } catch {
+      setDeviceStatus((d) => ({ ...d, backendOk: false }))
       showToast('Cannot reach backend. Check that it is running.')
     } finally {
       setChecking(false)
@@ -387,18 +459,98 @@ export default function Settings() {
   async function checkDeviceConnection() {
     setChecking(true)
     try {
-      const res = await fetch(`${API_BASE}/device/status`, { signal: AbortSignal.timeout(5000) })
+      const res = await authFetch(`${API_BASE}/device/status`, { signal: AbortSignal.timeout(5000) })
       if (res.ok) {
         const data = await res.json()
         setDeviceStatus((d) => ({ ...d, connected: data.connected }))
         showToast(data.connected ? 'ESP32 device online!' : 'ESP32 device not detected.')
       } else {
+        setDeviceStatus((d) => ({ ...d, connected: false }))
         showToast('Could not reach device status endpoint.')
       }
     } catch {
+      setDeviceStatus((d) => ({ ...d, connected: false }))
       showToast('Device status endpoint not available yet.')
     } finally {
       setChecking(false)
+    }
+  }
+
+  async function enablePushNotifications() {
+    if (
+      !window.isSecureContext ||
+      !('serviceWorker' in navigator) ||
+      !('PushManager' in window) ||
+      !('Notification' in window)
+    ) {
+      setPushStatus('This browser does not support secure push notifications.')
+      return
+    }
+
+    setPushStatus('Enabling push notifications...')
+    try {
+      const permission = await Notification.requestPermission()
+      if (permission !== 'granted') throw new Error('Allow notifications in your browser settings to enable push.')
+      const configResponse = await authFetch(`${API_BASE}/notifications/push-config`)
+      const config = await configResponse.json()
+      if (!configResponse.ok || !config.public_key) {
+        throw new Error(config.detail || 'Push notifications are not configured on the backend.')
+      }
+
+      const registration = await navigator.serviceWorker.ready
+      let subscription = await registration.pushManager.getSubscription()
+      if (!subscription) {
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: decodeVapidKey(config.public_key)
+        })
+      }
+
+      const response = await authFetch(`${API_BASE}/notifications/push-subscriptions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subscription: subscription.toJSON() })
+      })
+      const payload = await response.json()
+      if (!response.ok || payload.status !== 'ok') {
+        throw new Error(payload.detail || 'Could not register this device for push notifications.')
+      }
+      const preferenceResponse = await authFetch(`${API_BASE}/notifications/preferences`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(notificationPreferences)
+      })
+      if (!preferenceResponse.ok) throw new Error('Could not save push notification preferences.')
+      setPushEnabled(true)
+      setPushStatus('Push notifications enabled on this device.')
+    } catch (error) {
+      setPushStatus(error.message || 'Could not enable push notifications.')
+      showToast(error.message || 'Could not enable push notifications.')
+    }
+  }
+
+  async function disablePushNotifications() {
+    setPushStatus('Disabling push notifications...')
+    try {
+      const registration = await navigator.serviceWorker.ready
+      const subscription = await registration.pushManager.getSubscription()
+      if (subscription) {
+        const response = await authFetch(`${API_BASE}/notifications/push-subscriptions`, {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ endpoint: subscription.endpoint })
+        })
+        const payload = await response.json()
+        if (!response.ok || payload.status !== 'ok') {
+          throw new Error(payload.detail || 'Could not remove the push subscription from your account.')
+        }
+        await subscription.unsubscribe()
+      }
+      setPushEnabled(false)
+      setPushStatus('Push notifications disabled on this device.')
+    } catch (error) {
+      setPushStatus(error.message || 'Could not disable push notifications.')
+      showToast(error.message || 'Could not disable push notifications.')
     }
   }
 
@@ -547,6 +699,19 @@ export default function Settings() {
                 onChange={(enabled) => setNotificationPreference('enabled', enabled)}
               />
             </SettingRow>
+            <SettingRow label="Push notifications" desc="Deliver due reminders when Kasarita is closed">
+              <button
+                className={`btn ${pushEnabled ? 'btn-ghost' : 'btn-accent'}`}
+                type="button"
+                onClick={pushEnabled ? disablePushNotifications : enablePushNotifications}
+                style={{ whiteSpace: 'nowrap' }}
+              >
+                {pushEnabled ? 'Disable on device' : 'Enable on device'}
+              </button>
+            </SettingRow>
+            <div role="status" aria-live="polite" style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+              {pushStatus}
+            </div>
           </div>
 
           <div className="settings-control-group">
@@ -574,7 +739,7 @@ export default function Settings() {
               </select>
             </SettingRow>
             <SettingRow label="Voice Volume" desc="Set the spoken reply volume on your ESP32 speaker">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+              <div className="speaker-volume-control">
                 <input
                   aria-label="ESP32 speaker volume"
                   id="speaker-volume"
@@ -585,10 +750,7 @@ export default function Settings() {
                   value={speakerVolume}
                   disabled={speakerVolumeStatus === 'Loading...' || speakerVolumeStatus === 'Unavailable'}
                   onChange={(event) => changeSpeakerVolume(event.target.value)}
-                  style={{
-                    width: '130px',
-                    '--range-progress': `${speakerVolume}%`
-                  }}
+                  style={{ '--range-progress': `${speakerVolume}%` }}
                 />
                 <span style={{ minWidth: '3rem', fontVariantNumeric: 'tabular-nums' }}>{speakerVolume}%</span>
               </div>
@@ -781,7 +943,8 @@ export default function Settings() {
               disabled={checking}
               style={{ width: '100%', justifyContent: 'center' }}
             >
-              <Cpu size={16} /> Test ESP32 Device Status
+              {checking ? <RefreshCw size={16} className="spin" /> : <Cpu size={16} />}
+              Test ESP32 Device Status
             </button>
           </div>
         </Section>

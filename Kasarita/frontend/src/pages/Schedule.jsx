@@ -1,11 +1,29 @@
 import React from 'react'
-import { X } from 'lucide-react'
+import { Pencil, X } from 'lucide-react'
 import { useApp } from '../context/store.jsx'
-import { todayISO, fmtDate } from '../utils.js'
+import { todayISO, fmtDate, manilaDateTimeParts } from '../utils.js'
 
 export default function Schedule() {
-  const { userData, openModal, deleteEvent } = useApp()
-  const events = [...(userData.events || [])].sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time))
+  const { userData, reminders, openModal, deleteEvent, deleteReminder } = useApp()
+  const events = [
+    ...(userData.events || [])
+      .filter((event) => event.type !== 'Reminder')
+      .map((event) => ({ ...event, itemType: 'event' })),
+    ...reminders
+      .filter((reminder) => reminder.status !== 'completed')
+      .map((reminder) => {
+        const { date, time } = manilaDateTimeParts(reminder.remind_at)
+        return {
+          ...reminder,
+          id: `reminder-${reminder.id}`,
+          reminderId: reminder.id,
+          date,
+          time,
+          type: 'Reminder',
+          itemType: 'reminder'
+        }
+      })
+  ].sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time))
 
   const groups = {}
   const order = []
@@ -24,9 +42,14 @@ export default function Schedule() {
           <h1 className="page-title">Schedule &amp; reminders</h1>
           <div className="page-sub">Classes, study sessions, and reminders in one timeline.</div>
         </div>
-        <button className="btn btn-accent" onClick={() => openModal('event')}>
-          + New entry
-        </button>
+        <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
+          <button className="btn btn-ghost" onClick={() => openModal('reminder')}>
+            + New reminder
+          </button>
+          <button className="btn btn-accent" onClick={() => openModal('event')}>
+            + New entry
+          </button>
+        </div>
       </div>
       <div className="panel">
         {order.length ? (
@@ -42,7 +65,23 @@ export default function Schedule() {
                     <div className="tl-time">{e.time}</div>
                     <div className="tl-title">
                       {e.title}{' '}
-                      <button className="icon-btn danger inline" onClick={() => deleteEvent(e.id)} aria-label="Remove">
+                      {e.itemType === 'reminder' && (
+                        <button
+                          className="icon-btn inline"
+                          onClick={() => openModal('reminder', e)}
+                          aria-label={`Edit reminder ${e.title}`}
+                          title="Edit reminder"
+                        >
+                          <Pencil size={13} />
+                        </button>
+                      )}
+                      <button
+                        className="icon-btn danger inline"
+                        onClick={() => e.itemType === 'reminder'
+                          ? deleteReminder(e.reminderId)
+                          : deleteEvent(e.id)}
+                        aria-label={`Remove ${e.type.toLowerCase()} ${e.title}`}
+                      >
                         <X size={13} />
                       </button>
                     </div>

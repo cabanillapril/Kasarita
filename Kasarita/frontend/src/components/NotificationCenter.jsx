@@ -157,7 +157,9 @@ export default function NotificationCenter() {
               })
             )}
           </div>
-          <p className="notification-delivery-note">In-app alerts appear while Kasarita is open.</p>
+          <p className="notification-delivery-note">
+            Push reminders arrive when enabled; notification sound follows your device settings.
+          </p>
         </section>
       )}
     </div>

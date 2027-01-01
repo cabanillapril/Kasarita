@@ -33,6 +33,8 @@ To use Supabase as the sole application data store, set `SUPABASE_URL` and `SUPA
 
 For subjects, tasks, XP, and persistent study sessions, apply the migrations in order as listed in [migrations/migration.md](migrations/migration.md). Apply the XP-source migration only after its approval. Migration 001 uses PostgreSQL 15+ syntax.
 
+For Pomodoro cycles and background browser push, apply migrations 006 and 007 after the preceding migrations. Configure `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` in the backend environment, and configure the public key for the same deployment. Browser push requires HTTPS (except localhost); students enable permission and subscribe per device in Settings. Due reminders and task dates are sent while the app is closed, and immediate study/reward alerts are pushed when generated in the app. Notification sound follows the browser and operating-system notification settings.
+
 Run the updated `supabase_schema.sql` to add the task `subject` column and reminder `status` column. Reminder creation remains compatible with an older reminders table that lacks `status`; completion and deletion still require the updated schema.
 
 The web Settings page saves the ESP32 speaker volume and assistant voice per user. The backend applies the saved TTS voice and volume to each ESP32 request. Run the updated `supabase_schema.sql` to add these fields when using Supabase.

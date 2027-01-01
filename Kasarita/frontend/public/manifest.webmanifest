@@ -1,0 +1,15 @@
+{
+  "name": "Kasarita Study Companion",
+  "short_name": "Kasarita",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#0b1120",
+  "icons": [
+    {
+      "src": "/kasarita_icon.png",
+      "sizes": "any",
+      "type": "image/png"
+    }
+  ]
+}

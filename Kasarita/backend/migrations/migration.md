@@ -9,6 +9,8 @@ Apply migrations to Supabase in numerical order. The project owner reports that 
 | 003 | `003_study_session_timer_state.sql` | Persists session duration and pause state; synchronizes task subject labels after a subject rename. | Applied (reported) |
 | 004 | `004_azure_speech_stt.sql` | Adds Azure Speech-to-Text and migrates legacy Sherpa selections. | Verify in the target database |
 | 005 | `005_remove_sherpa_stt.sql` | Replaces any remaining Sherpa selections with `base.en` and removes Sherpa from allowed STT values. | Apply after 004 |
+| 006 | `006_pomodoro_mode.sql` | Persists whether a study session uses the Pomodoro cycle. | Apply after 005 |
+| 007 | `007_web_push_notifications.sql` | Stores account-scoped browser push subscriptions, preferences, and delivery deduplication. | Apply after 006 |
 
 ## Migration 001: study core
 

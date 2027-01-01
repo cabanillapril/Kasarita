@@ -243,7 +243,7 @@ function defaultState() {
     authToken: null,
     refreshToken: null,
     data: {},
-    device: { connected: true, wakeWord: false, lastSync: new Date().toISOString() }
+    device: { connected: false, wakeWord: false, lastSync: null }
   }
 }
 
@@ -314,6 +314,7 @@ function loadRoute() {
 export function AppProvider({ children }) {
   const [state, setState] = useState(loadState)
   const [theme, setTheme] = useState(loadTheme)
+  const pushNotificationSnapshotRef = useRef({ userId: null, ids: new Set() })
   const [reminders, setReminders] = useState([])
   const [subjects, setSubjects] = useState([])
   const [studySessions, setStudySessions] = useState([])
@@ -822,6 +823,35 @@ export function AppProvider({ children }) {
     }
   }
 
+  async function updateReminder(reminderId, { title, date, time }) {
+    const remindAt = `${date}T${time}:00`
+    const response = await authFetch(`${API_BASE}/reminders/${reminderId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: title.trim(), remind_at: remindAt })
+    })
+    const payload = await response.json()
+    if (!response.ok || payload.status !== 'ok' || !payload.reminder) {
+      throw new Error(payload.detail || payload.error || `Reminder update failed with status ${response.status}`)
+    }
+
+    setReminders((items) => items.map((item) =>
+      item.id === reminderId ? payload.reminder : item
+    ))
+    const user = currentUserRef.current
+    if (user) {
+      mutateUserData(user.id, (data) => ({
+        ...data,
+        events: data.events.map((event) => (
+          event.reminderId === reminderId
+            ? { ...event, title: title.trim(), date, time }
+            : event
+        ))
+      }))
+    }
+    showToast('Reminder updated.')
+  }
+
   async function deleteReminder(reminderId) {
     try {
       const response = await authFetch(`${API_BASE}/reminders/${reminderId}`, { method: 'DELETE' })
@@ -830,6 +860,13 @@ export function AppProvider({ children }) {
         throw new Error(payload.error || `Reminder deletion failed with status ${response.status}`)
       }
       setReminders((items) => items.filter((item) => item.id !== reminderId))
+      const user = currentUserRef.current
+      if (user) {
+        mutateUserData(user.id, (data) => ({
+          ...data,
+          events: data.events.filter((event) => event.reminderId !== reminderId)
+        }))
+      }
       showToast('Reminder deleted.')
     } catch (error) {
       console.warn('Kasarita: could not delete reminder.', error)
@@ -874,6 +911,47 @@ export function AppProvider({ children }) {
     const interval = setInterval(checkDueNotifications, 60 * 1000)
     return () => clearInterval(interval)
   }, [currentUser?.id, userData.tasks, reminders, addNotification])
+
+  useEffect(() => {
+    const snapshot = pushNotificationSnapshotRef.current
+    const currentNotifications = userData.notifications || []
+    if (!currentUser) {
+      pushNotificationSnapshotRef.current = { userId: null, ids: new Set() }
+      return
+    }
+
+    const currentIds = new Set(currentNotifications.map((notification) => notification.id))
+    if (snapshot.userId !== currentUser.id) {
+      pushNotificationSnapshotRef.current = { userId: currentUser.id, ids: currentIds }
+      return
+    }
+    const addedNotifications = currentNotifications.filter((notification) => !snapshot.ids.has(notification.id))
+    pushNotificationSnapshotRef.current = { userId: currentUser.id, ids: currentIds }
+
+    addedNotifications.forEach((notification) => {
+      if (notification.type === 'task' || notification.type === 'reminder') return
+      void (async () => {
+        try {
+          const response = await authFetch(`${API_BASE}/notifications/push`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              type: notification.type,
+              title: notification.title,
+              message: notification.message,
+              source_key: notification.sourceKey || notification.id
+            })
+          })
+          if (!response.ok) {
+            const payload = await response.json()
+            throw new Error(payload.detail || `Push request failed with status ${response.status}.`)
+          }
+        } catch (error) {
+          console.warn('Kasarita: could not deliver a push notification.', error)
+        }
+      })()
+    })
+  }, [authFetch, currentUser?.id, userData.notifications])
 
   useEffect(() => {
     if (!currentUser) {
@@ -1104,7 +1182,7 @@ export function AppProvider({ children }) {
     )
   }
 
-  async function startStudySession(subjectId, minutes = 25, taskId = null) {
+  async function startStudySession(subjectId, minutes = 25, taskId = null, pomodoro = false) {
     const user = currentUserRef.current
     const activeStudySession = studyTimerState.activeStudySession
     if (!user || activeStudySession) return false
@@ -1123,6 +1201,7 @@ export function AppProvider({ children }) {
       started_at: startedAt,
       ended_at: null,
       duration_minutes: minutes,
+      pomodoro,
       paused_at: null,
       paused_seconds: 0,
       minutes: null,
@@ -1140,7 +1219,8 @@ export function AppProvider({ children }) {
           body: JSON.stringify({
             subject_id: subjectId,
             duration_minutes: minutes,
-            task_id: taskId
+            task_id: taskId,
+            pomodoro
           })
         })
         const payload = await response.json()
@@ -1851,6 +1931,7 @@ export function AppProvider({ children }) {
     remindersLoadError,
     markReminderDone,
     deleteReminder,
+    updateReminder,
     level,
     xp,
     theme,

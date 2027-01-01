@@ -140,6 +140,15 @@ export default function App() {
           <EventForm onDone={closeModal} />
         </Modal>
       )}
+      {modal.type === 'reminder' && (
+        <Modal title={modal.payload ? 'Edit reminder' : 'New reminder'} onClose={closeModal}>
+          <EventForm
+            existing={modal.payload}
+            defaultType="Reminder"
+            onDone={closeModal}
+          />
+        </Modal>
+      )}
       {tour && (
         <Walkthrough
           steps={tour.steps}

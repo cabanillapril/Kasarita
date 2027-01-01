@@ -36,7 +36,7 @@
   {"text": "start a deep work session with Database", "tool": "start_study_session", "arguments": {"subject": "Database", "duration_minutes": 90}},
   {"text": "start a rest and review session in Math", "tool": "start_study_session", "arguments": {"subject": "Math", "duration_minutes": 10}},
   {"text": "start a quick burst session for Coding", "tool": "start_study_session", "arguments": {"subject": "Coding", "duration_minutes": 15}},
-  {"text": "start a Pomodoro session with Lab", "tool": "start_study_session", "arguments": {"subject": "Lab", "duration_minutes": 25}},
+  {"text": "start a Pomodoro session with Lab", "tool": "start_study_session", "arguments": {"subject": "Lab", "duration_minutes": 25, "pomodoro": true}},
   {"text": "start a 5-minute study session for Database", "tool": "start_study_session", "arguments": {"subject": "Database", "duration_minutes": 5}},
   {"text": "start a 5 minute study session", "tool": "start_study_session", "arguments": {"subject": null, "duration_minutes": 5}},
   {"text": "start a 2 hour study session with Math", "tool": "start_study_session", "arguments": {"subject": "Math", "duration_minutes": 120}},

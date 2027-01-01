@@ -256,6 +256,7 @@ def _initialize_database_schema() -> None:
                 paused_at TEXT,
                 paused_seconds INTEGER NOT NULL DEFAULT 0 CHECK (paused_seconds >= 0),
                 minutes INTEGER CHECK (minutes BETWEEN 1 AND 240),
+                pomodoro INTEGER NOT NULL DEFAULT 0 CHECK (pomodoro IN (0, 1)),
                 source TEXT NOT NULL DEFAULT 'web' CHECK (source IN ('web', 'voice', 'device')),
                 CHECK ((ended_at IS NULL) = (minutes IS NULL)),
                 CHECK (ended_at IS NULL OR ended_at > started_at)
@@ -288,6 +289,23 @@ def _initialize_database_schema() -> None:
                 remind_at TEXT,
                 status TEXT NOT NULL DEFAULT 'pending',
                 created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS push_subscriptions (
+                endpoint TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                subscription_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS push_preferences (
+                user_id TEXT PRIMARY KEY,
+                preferences_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS push_notification_deliveries (
+                user_id TEXT NOT NULL,
+                notification_key TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, notification_key)
             );
             CREATE TABLE IF NOT EXISTS conversation_memory (
                 id TEXT PRIMARY KEY,
@@ -598,6 +616,14 @@ def _initialize_database_schema() -> None:
         if "status" not in reminder_columns:
             connection.execute(
                 "ALTER TABLE reminders ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'"
+            )
+        study_session_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(study_sessions)").fetchall()
+        }
+        if "pomodoro" not in study_session_columns:
+            connection.execute(
+                "ALTER TABLE study_sessions ADD COLUMN pomodoro INTEGER NOT NULL DEFAULT 0 "
+                "CHECK (pomodoro IN (0, 1))"
             )
         chip_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(chip_credentials)").fetchall()
@@ -1493,6 +1519,7 @@ def start_study_session(
     duration_minutes: int = 25,
     task_id: Optional[str] = None,
     source: str = "web",
+    pomodoro: bool = False,
 ) -> dict[str, Any]:
     if not user_id or user_id == "local-user" and use_supabase():
         raise ValueError("Sign in before starting a study session.")
@@ -1523,6 +1550,7 @@ def start_study_session(
         "paused_at": None,
         "paused_seconds": 0,
         "minutes": None,
+        "pomodoro": bool(pomodoro),
         "source": source,
     }
     if use_supabase():
@@ -1540,12 +1568,12 @@ def start_study_session(
                 """
                 INSERT INTO study_sessions
                     (id, user_id, subject_id, task_id, started_at, ended_at, duration_minutes,
-                     paused_at, paused_seconds, minutes, source)
-                VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, 0, NULL, ?)
+                     paused_at, paused_seconds, minutes, pomodoro, source)
+                VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, 0, NULL, ?, ?)
                 """,
                 (
                     session["id"], user_id, subject_id, task_id, session["started_at"],
-                    duration_minutes, source,
+                    duration_minutes, int(bool(pomodoro)), source,
                 ),
             )
     except sqlite3.IntegrityError as error:
@@ -2087,11 +2115,13 @@ TOOL_SCHEMAS = [
     _tool_schema(
         "start_study_session",
         "Start a study session for an existing subject. Honor explicitly requested minutes or hours. "
-        "Duration presets are Rest & Review 10 minutes, Quick Burst 15 minutes, Pomodoro 25 minutes, "
-        "and Deep Work 90 minutes.",
+        "Duration presets are Rest & Review 10 minutes, Quick Burst 15 minutes, a regular 25-minute focus "
+        "session, and Deep Work 90 minutes. Set pomodoro=true only when the user explicitly requests the "
+        "Pomodoro technique, which includes breaks.",
         {
         "subject": {"type": "string"},
         "duration_minutes": {"type": ["integer", "null"]},
+        "pomodoro": {"type": "boolean"},
         },
         ["subject", "duration_minutes"],
     ),
@@ -3037,6 +3067,49 @@ def complete_reminder(reminder_id: str, user_id: Optional[str] = None) -> dict[s
     return row_to_dict(row)
 
 
+def update_reminder(
+    reminder_id: str,
+    title: str,
+    remind_at: Optional[str],
+    user_id: Optional[str] = None,
+) -> dict[str, Any]:
+    title = _clean_item_title(title)
+    if not title:
+        raise ValueError("Reminder title cannot be empty.")
+    normalized_remind_at = _normalize_date_value(remind_at) if remind_at is not None else None
+    if use_supabase():
+        result = supabase_request(
+            "PATCH",
+            "reminders",
+            params={
+                "id": f"eq.{reminder_id}",
+                **({"user_id": f"eq.{user_id}"} if user_id else {}),
+            },
+            json={"title": title, "remind_at": normalized_remind_at},
+        )
+        if result:
+            return result[0]
+        raise ValueError(f"Reminder not found: {reminder_id}")
+
+    initialize_database()
+    with connect() as connection:
+        condition = "id = ?" + (" AND user_id = ?" if user_id else "")
+        values = (title, normalized_remind_at, reminder_id, user_id) if user_id else (
+            title, normalized_remind_at, reminder_id
+        )
+        connection.execute(
+            "UPDATE reminders SET title = ?, remind_at = ? WHERE " + condition,
+            values,
+        )
+        row = connection.execute(
+            "SELECT * FROM reminders WHERE " + condition,
+            (reminder_id, user_id) if user_id else (reminder_id,),
+        ).fetchone()
+    if row is None:
+        raise ValueError(f"Reminder not found: {reminder_id}")
+    return row_to_dict(row)
+
+
 def delete_reminder(reminder_id: str, user_id: Optional[str] = None) -> dict[str, Any]:
     reminder = next(
         (item for item in get_schedule(user_id) if str(item.get("id")) == reminder_id),
@@ -3315,6 +3388,7 @@ def start_study_session_tool(
     user_id: str,
     subject: str,
     duration_minutes: Optional[int] = None,
+    pomodoro: bool = False,
     source: str = "web",
 ) -> dict[str, Any]:
     matching_subjects = [
@@ -3332,6 +3406,7 @@ def start_study_session_tool(
         matching_subjects[0]["id"],
         duration_minutes if duration_minutes is not None else 25,
         source=source,
+        pomodoro=pomodoro,
     )
 
 
@@ -3582,7 +3657,7 @@ def call_tool(
     optional_defaults = {
         "create_task": {"subject": None, "due_date": None, "priority": None, "notes": None},
         "create_reminder": {"remind_at": None},
-        "start_study_session": {"duration_minutes": None},
+        "start_study_session": {"duration_minutes": None, "pomodoro": False},
         "search_tasks": {
             "subject": None,
             "due_date": None,
@@ -3794,10 +3869,13 @@ def _parse_start_study_session_command(text: str) -> Optional[tuple[str, dict[st
         ).strip(" .,;:!? ")
     if subject == "":
         subject = None
-    return "start_study_session", {
+    arguments = {
         "subject": subject,
         "duration_minutes": duration_minutes,
     }
+    if re.search(r"\bpomodoro\b", details, flags=re.IGNORECASE):
+        arguments["pomodoro"] = True
+    return "start_study_session", arguments
 
 
 def parse_task_search_request(text: str) -> Optional[dict[str, Any]]:

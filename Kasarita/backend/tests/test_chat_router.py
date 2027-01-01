@@ -124,6 +124,30 @@ def test_chat_start_uses_named_and_custom_session_durations(tmp_path, monkeypatc
         mcp.cancel_study_session("student-1", session["id"])
 
 
+def test_chat_distinguishes_pomodoro_cycles_from_a_regular_25_minute_session(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+
+    pomodoro_response = client.post(
+        "/chat",
+        json={"text": "start a Pomodoro session with Math"},
+    )
+    assert pomodoro_response.status_code == 200
+    pomodoro_session = mcp.get_open_study_session("student-1")
+    assert pomodoro_session["duration_minutes"] == 25
+    assert bool(pomodoro_session["pomodoro"]) is True
+    mcp.cancel_study_session("student-1", pomodoro_session["id"])
+
+    regular_response = client.post(
+        "/chat",
+        json={"text": "start a 25-minute study session with Math"},
+    )
+    assert regular_response.status_code == 200
+    regular_session = mcp.get_open_study_session("student-1")
+    assert regular_session["duration_minutes"] == 25
+    assert bool(regular_session["pomodoro"]) is False
+    mcp.cancel_study_session("student-1", regular_session["id"])
+
+
 def test_chat_requests_subject_and_keeps_custom_duration(tmp_path, monkeypatch):
     configure_local_database(tmp_path, monkeypatch)
     main.pending_study_sessions.pop("student-1", None)

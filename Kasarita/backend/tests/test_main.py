@@ -1520,6 +1520,14 @@ def test_reminders_rest_endpoint(tmp_path, monkeypatch):
     assert list_response.json()["reminders"] == [reminder]
     assert reminder["status"] == "pending"
 
+    update_response = client.put(
+        f"/reminders/{reminder['id']}",
+        json={"title": "Call Mom after class", "remind_at": "2030-11-11T10:15:00"},
+    )
+    assert update_response.status_code == 200
+    assert update_response.json()["reminder"]["title"] == "Call Mom after class"
+    assert update_response.json()["reminder"]["remind_at"] == "2030-11-11T02:15:00+00:00"
+
     complete_response = client.patch(f"/reminders/{reminder['id']}")
     assert complete_response.json()["status"] == "ok"
     assert complete_response.json()["reminder"]["status"] == "completed"
@@ -1528,6 +1536,102 @@ def test_reminders_rest_endpoint(tmp_path, monkeypatch):
     delete_response = client.delete(f"/reminders/{reminder['id']}")
     assert delete_response.json()["status"] == "ok"
     assert client.get("/reminders").json()["reminders"] == []
+
+
+def test_device_status_only_reports_an_active_rfid_user_for_the_current_account(monkeypatch):
+    from app import main
+
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-a"})
+    monkeypatch.setattr(main, "device_sessions", {
+        "esp32-s3": {
+            "user": {"id": "student-a", "name": "Student A"},
+            "chip_uid": "A1A1",
+            "last_activity_at": main.time.time(),
+        }
+    })
+
+    assert client.get("/device/status").json()["connected"] is True
+
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-b"})
+    assert client.get("/device/status").json()["connected"] is False
+
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-a"})
+    main.device_sessions["esp32-s3"]["last_activity_at"] -= 301
+    assert client.get("/device/status").json()["connected"] is False
+    assert "esp32-s3" not in main.device_sessions
+
+
+def test_browser_push_subscription_sends_once_and_honors_preferences(tmp_path, monkeypatch):
+    from app import main
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "push.db"))
+    monkeypatch.setenv("VAPID_PRIVATE_KEY", "test-private-key")
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "push-user"})
+    delivered = []
+    monkeypatch.setattr(main, "webpush", lambda **kwargs: delivered.append(json.loads(kwargs["data"])))
+
+    subscription = {
+        "endpoint": "https://fcm.googleapis.com/fcm/send/test-subscription",
+        "keys": {"p256dh": "public-key", "auth": "auth-secret"},
+    }
+    registered = client.post(
+        "/notifications/push-subscriptions",
+        json={"subscription": subscription},
+    )
+    assert registered.status_code == 200
+
+    notification = {
+        "type": "study",
+        "title": "Study complete",
+        "message": "Math · 25 minutes",
+        "source_key": "study-session-1",
+    }
+    first = client.post("/notifications/push", json=notification)
+    duplicate = client.post("/notifications/push", json=notification)
+    assert first.json()["delivered"] == 1
+    assert duplicate.json()["delivered"] == 0
+    assert len(delivered) == 1
+
+    preferences = client.put(
+        "/notifications/preferences",
+        json={"enabled": True, "task": True, "reminder": True, "study": False, "reward": True},
+    )
+    assert preferences.status_code == 200
+    notification["source_key"] = "study-session-2"
+    disabled = client.post("/notifications/push", json=notification)
+    assert disabled.json()["delivered"] == 0
+
+
+def test_background_push_delivers_due_reminders_only_once(tmp_path, monkeypatch):
+    from app import main
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "scheduled-push.db"))
+    monkeypatch.setenv("VAPID_PRIVATE_KEY", "test-private-key")
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "push-user"})
+    sent = []
+    monkeypatch.setattr(main, "webpush", lambda **kwargs: sent.append(json.loads(kwargs["data"])))
+    client.post(
+        "/notifications/push-subscriptions",
+        json={"subscription": {
+            "endpoint": "https://fcm.googleapis.com/fcm/send/scheduled",
+            "keys": {"p256dh": "public-key", "auth": "auth-secret"},
+        }},
+    )
+    reminder_response = client.post(
+        "/reminders",
+        json={"title": "Review notes", "remind_at": "2000-01-01T09:00:00"},
+    )
+    assert reminder_response.status_code == 200
+
+    main.push_due_notifications()
+    main.push_due_notifications()
+
+    assert len(sent) == 1
+    assert sent[0]["title"] == "Reminder due"
 
 
 def test_existing_reminder_database_gets_pending_status_migration(tmp_path, monkeypatch):
