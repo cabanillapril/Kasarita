@@ -7,6 +7,7 @@ on:
       - master
     paths:
       - "Kasarita/frontend/**"
+      - ".github/workflows/deploy-frontend.yml"
   workflow_dispatch:
 
 permissions:
@@ -48,4 +49,4 @@ jobs:
           app_location: "Kasarita/frontend"
           api_location: ""
           output_location: "dist"
-          app_build_command: "npm run build"
+          app_build_command: "node node_modules/vite/bin/vite.js build"
