@@ -2514,7 +2514,6 @@ def available_tts_voices() -> list[dict[str, Any]]:
 
 def available_stt_models() -> list[dict[str, str]]:
     models = [
-        {"id": "sherpa", "label": "Sherpa-ONNX Zipformer (English)"},
         {"id": "small.en", "label": "Whisper small.en (more accurate, slower)"},
         {"id": "base.en", "label": "Whisper base.en (faster, smaller)"},
     ]
@@ -2708,40 +2707,6 @@ def get_transcription_engine(stt_model: Optional[str] = None) -> str:
     return stt_model
 
 
-@lru_cache(maxsize=1)
-def get_sherpa_recognizer():
-    import sherpa_onnx
-
-    default_model_dir = (
-        Path(__file__).resolve().parent.parent
-        / "models"
-        / "sherpa-onnx-streaming-zipformer-en-2023-06-26"
-    )
-    model_dir = Path(os.getenv("SHERPA_ZIPFORMER_MODEL_DIR", str(default_model_dir)))
-    model_files = {
-        "encoder": model_dir / "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
-        "decoder": model_dir / "decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
-        "joiner": model_dir / "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
-        "tokens": model_dir / "tokens.txt",
-    }
-    missing_files = [str(path) for path in model_files.values() if not path.is_file()]
-    if missing_files:
-        raise FileNotFoundError(
-            "Sherpa Zipformer model files are missing. Download "
-            "sherpa-onnx-streaming-zipformer-en-2023-06-26 into "
-            f"{model_dir}; missing: {', '.join(missing_files)}"
-        )
-
-    return sherpa_onnx.OnlineRecognizer.from_transducer(
-        **{name: str(path) for name, path in model_files.items()},
-        num_threads=2,
-        sample_rate=16000,
-        feature_dim=80,
-        decoding_method="greedy_search",
-        provider="cpu",
-    )
-
-
 def azure_speech_is_configured() -> bool:
     region = os.getenv("AZURE_SPEECH_REGION", "").strip().lower()
     return bool(os.getenv("AZURE_SPEECH_KEY", "").strip() and re.fullmatch(r"[a-z0-9-]+", region))
@@ -2814,24 +2779,6 @@ def transcribe_pcm(
     engine = get_transcription_engine(stt_model)
     if engine == "azure":
         return transcribe_azure_pcm(audio_bytes)
-    if engine == "sherpa":
-        recognizer = get_sherpa_recognizer()
-        samples = array("h")
-        samples.frombytes(audio_bytes)
-        if sys.byteorder != "little":
-            samples.byteswap()
-        waveform = [sample / 32768.0 for sample in samples]
-        stream = recognizer.create_stream()
-        chunk_size = 3200
-        for offset in range(0, len(waveform), chunk_size):
-            stream.accept_waveform(16000, waveform[offset : offset + chunk_size])
-            while recognizer.is_ready(stream):
-                recognizer.decode_stream(stream)
-        stream.input_finished()
-        while recognizer.is_ready(stream):
-            recognizer.decode_stream(stream)
-        return recognizer.get_result(stream).strip()
-
     if engine in {"small.en", "base.en"}:
         try:
             model = get_transcription_model(engine)

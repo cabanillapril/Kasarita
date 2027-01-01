@@ -18,6 +18,36 @@ The temporary Azure pilot is available at:
 
 The frontend uses Free Azure Static Web Apps. The FastAPI backend runs in Azure Container Apps Consumption in Southeast Asia, with scale-to-zero and a maximum of one replica. [The backend image workflow](../../.github/workflows/publish-backend-image.yml) publishes to a public GitHub Container Registry (GHCR) package and deploys the published image. The Container App has been switched to GHCR; the old Basic Azure Container Registry may still exist and incur charges until it is deleted. Backend Supabase, Azure Speech, and Groq keys are stored in Key Vault and read through a managed identity. The existing Supabase project remains the application data store. The backend uses `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL` as compatible-client setting names, but the deployed base URL and model point to Groq. AI requests are therefore handled and billed by Groq, not OpenAI; Azure credits do not cover Groq usage. Large local speech models are not included in the cloud image.
 
+### Temporarily increase Container Apps compute
+
+The current Container App configuration is 1 CPU, 2 GiB memory, and 0–1 replicas. To temporarily run one larger replica (4 CPU, 8 GiB) for a limited period, use:
+
+```powershell
+az account set --subscription "d75adb9a-376a-4de7-88c4-e2c0b40983b8"
+
+az containerapp update `
+  --name "azapiz35m2xi5wmnqa" `
+  --resource-group "rg-kasarita-pilot" `
+  --subscription "d75adb9a-376a-4de7-88c4-e2c0b40983b8" `
+  --cpu 4 `
+  --memory 8Gi `
+  --min-replicas 1 `
+  --max-replicas 1
+```
+
+This changes the live app, may restart its revision, and incurs compute charges; credits may cover eligible costs but do not guarantee the service is free. The change does not expire automatically. After the temporary period, restore the previous compute and scale settings with:
+
+```powershell
+az containerapp update `
+  --name "azapiz35m2xi5wmnqa" `
+  --resource-group "rg-kasarita-pilot" `
+  --subscription "d75adb9a-376a-4de7-88c4-e2c0b40983b8" `
+  --cpu 1 `
+  --memory 2Gi `
+  --min-replicas 0 `
+  --max-replicas 1
+```
+
 ### Automatically deploy the Azure API from GHCR
 
 The workflow builds and publishes `ghcr.io/<lowercase-owner>/<lowercase-repository>-backend` and deploys the commit-tagged image to Azure Container Apps on pushes to `main` or `master` that change `backend/**`. It can also be run manually from the Actions tab on either branch. The image is intentionally public, so anyone can pull and inspect the backend image. GitHub currently lists Container registry image storage and bandwidth as free; confirm current terms in [GitHub Packages billing](https://docs.github.com/en/billing/concepts/product-billing/github-packages).
@@ -78,7 +108,7 @@ The Bicep template now accepts a public `containerImage` parameter and no longer
 
 When `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION` are configured, **Settings → Voice Controls → Speech Recognition** offers Azure Speech-to-Text. The pilot's Speech resource is on Free (F0): Azure lists 5 hours per month of real-time speech recognition at no charge; its Free tier stops accepting requests when the allowance is exhausted. Standard neural text-to-speech has a separate 500,000-character monthly allowance. Do not switch the resource to Standard (S0) if you need to avoid usage charges. See [Azure Speech pricing](https://azure.microsoft.com/en-us/pricing/details/speech/).
 
-After deploying the backend image that includes Azure Speech support, apply [`backend/migrations/004_azure_speech_stt.sql`](../backend/migrations/004_azure_speech_stt.sql) in the Supabase SQL Editor. It allows the Azure model value and switches existing Sherpa selections to Azure. The backend sends the completed 16-kHz mono recording to the Speech SDK push stream and waits for a final transcript; the current ESP32 protocol uploads the recording first, so it does not deliver interim captions while recording.
+Before deploying the backend that removes Sherpa, confirm [`backend/migrations/004_azure_speech_stt.sql`](../backend/migrations/004_azure_speech_stt.sql) has been applied, then apply [`backend/migrations/005_remove_sherpa_stt.sql`](../backend/migrations/005_remove_sherpa_stt.sql) in the Supabase SQL Editor. Migration 005 converts existing Sherpa selections to Whisper `base.en` and removes Sherpa from the allowed model values. The backend sends the completed 16-kHz mono recording to the Speech SDK push stream and waits for a final transcript; the current ESP32 protocol uploads the recording first, so it does not deliver interim captions while recording.
 
 ### ESP32 local/Azure backend selection
 

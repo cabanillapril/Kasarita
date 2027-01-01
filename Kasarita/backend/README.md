@@ -37,27 +37,13 @@ Run the updated `supabase_schema.sql` to add the task `subject` column and remin
 
 The web Settings page saves the ESP32 speaker volume and assistant voice per user. The backend applies the saved TTS voice and volume to each ESP32 request. Run the updated `supabase_schema.sql` to add these fields when using Supabase.
 
-The default English speech recognizer is Whisper `base.en`. Sherpa-ONNX streaming Zipformer is also available as a selectable backend model; it runs on the backend CPU, and the ESP32 firmware and CMake configuration are unchanged. The current ESP32 protocol still uploads the complete recording before recognition starts, so selecting Zipformer tests its recognition latency and behavior, not live microphone streaming. To use Sherpa, download its four int8 model files from the [official English streaming Zipformer model](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26) into the backend model directory:
+The default English speech recognizer is Whisper `base.en`. The `small.en` and `base.en` Whisper models run on the backend CPU; the ESP32 firmware and CMake configuration are unchanged. The current ESP32 protocol uploads the complete recording before recognition starts.
 
-```powershell
-$modelDir = "models\sherpa-onnx-streaming-zipformer-en-2023-06-26"
-New-Item -ItemType Directory -Force $modelDir | Out-Null
-$base = "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26/resolve/main"
-@(
-  "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
-  "decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
-  "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
-  "tokens.txt"
-) | ForEach-Object {
-  Invoke-WebRequest -Uri "$base/$_" -OutFile (Join-Path $modelDir $_)
-}
-```
-
-Install the backend requirements before starting the server. In Settings under Voice Controls, each user can select Sherpa-ONNX Zipformer, Whisper `small.en`, or Whisper `base.en` for ESP32 speech recognition; `base.en` is the default for new or unconfigured preferences. Existing saved model choices are preserved. Whisper downloads its selected model into the backend machine's model cache the first time it is used. Local SQLite databases are migrated automatically; when using Supabase, apply `supabase_schema.sql` to add the `stt_model` preference column. The Assistant Voice dropdown offers local Piper voices and optional Azure neural voices. Speaking Speed applies to both Piper and Azure; faster Piper speech is shorter but may sound less natural. To enable Azure voices, create an Azure Speech resource on the Free (F0) tier and configure its `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION` in `backend/.env`. Azure F0 includes 0.5 million neural text-to-speech characters per month. Azure receives assistant reply text when an online voice is selected. Do not put the Azure key in frontend code or commit `.env`. See [Azure Speech pricing](https://azure.microsoft.com/en-us/pricing/details/speech/) for current quotas.
+Install the backend requirements before starting the server. In Settings under Voice Controls, each user can select Whisper `small.en` or `base.en` for ESP32 speech recognition; `base.en` is the default for new or unconfigured preferences. Existing Sherpa selections are migrated to `base.en`. Whisper downloads its selected model into the backend machine's model cache the first time it is used. Local SQLite databases are migrated automatically; when using Supabase, apply `supabase_schema.sql` to add the `stt_model` preference column. The Assistant Voice dropdown offers local Piper voices and optional Azure neural voices. Speaking Speed applies to both Piper and Azure; faster Piper speech is shorter but may sound less natural. To enable Azure voices, create an Azure Speech resource on the Free (F0) tier and configure its `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION` in `backend/.env`. Azure F0 includes 0.5 million neural text-to-speech characters per month. Azure receives assistant reply text when an online voice is selected. Do not put the Azure key in frontend code or commit `.env`. See [Azure Speech pricing](https://azure.microsoft.com/en-us/pricing/details/speech/) for current quotas.
 
 Backend request summaries include the active `stt_engine`, recognized transcript, and STT, AI, TTS, and total durations. Transcripts may contain private speech; audio contents, tokens, and keys are not logged.
 
-On Windows, confirm the Sherpa model files were extracted to `backend/models/sherpa-onnx-streaming-zipformer-en-2023-06-26` before selecting it. Whisper model files download automatically on first use.
+Whisper model files download automatically on first use.
 
 ```powershell
 .\.venv\Scripts\python.exe -c "from faster_whisper import WhisperModel; WhisperModel('small.en', device='cpu', compute_type='int8'); print('small.en ready')"

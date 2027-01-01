@@ -51,75 +51,6 @@ def test_transcribe_pcm_uses_selected_whisper_model(monkeypatch, model_name):
     }
 
 
-def test_transcribe_pcm_uses_selected_sherpa_zipformer(monkeypatch, tmp_path):
-    from app import main
-
-    model_dir = tmp_path / "zipformer"
-    model_dir.mkdir()
-    for name in (
-        "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
-        "decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
-        "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
-        "tokens.txt",
-    ):
-        (model_dir / name).touch()
-
-    class FakeStream:
-        def __init__(self):
-            self.ready = False
-            self.accepted_samples = []
-
-        def accept_waveform(self, sample_rate, samples):
-            assert sample_rate == 16000
-            self.accepted_samples.extend(samples)
-            self.ready = True
-
-        def input_finished(self):
-            pass
-
-    class FakeRecognizer:
-        def __init__(self):
-            self.stream = FakeStream()
-
-        def create_stream(self):
-            return self.stream
-
-        def is_ready(self, stream):
-            return stream.ready
-
-        def decode_stream(self, stream):
-            stream.ready = False
-
-        def get_result(self, stream):
-            return "hello Kasarita"
-
-    recognizer = FakeRecognizer()
-    sherpa_module = ModuleType("sherpa_onnx")
-
-    def from_transducer(**kwargs):
-        assert kwargs["feature_dim"] == 80
-        assert kwargs["sample_rate"] == 16000
-        assert kwargs["provider"] == "cpu"
-        assert kwargs["encoder"].endswith(
-            "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx"
-        )
-        return recognizer
-
-    sherpa_module.OnlineRecognizer = SimpleNamespace(from_transducer=from_transducer)
-    monkeypatch.setitem(sys.modules, "sherpa_onnx", sherpa_module)
-    monkeypatch.delenv("KASARITA_STT_ENGINE", raising=False)
-    monkeypatch.setenv("SHERPA_ZIPFORMER_MODEL_DIR", str(model_dir))
-    main.get_sherpa_recognizer.cache_clear()
-
-    try:
-        assert main.get_transcription_engine() == "base.en"
-        assert main.transcribe_pcm(b"\x00\x40\x00\xc0", "sherpa") == "hello Kasarita"
-    finally:
-        main.get_sherpa_recognizer.cache_clear()
-
-    assert recognizer.stream.accepted_samples == [0.5, -0.5]
-
-
 def test_health_endpoint():
     response = client.get("/health")
     assert response.status_code == 200
@@ -451,6 +382,7 @@ def test_audio_settings_save_and_validate_volume(tmp_path, monkeypatch):
     invalid = client.put("/settings/audio", json={"speaker_volume": 101})
     invalid_rate = client.put("/settings/audio", json={"tts_rate": "extreme"})
     invalid_model = client.put("/settings/audio", json={"stt_model": "large-v3"})
+    removed_model = client.put("/settings/audio", json={"stt_model": "sherpa"})
 
     assert saved.status_code == 200
     assert saved.json() == {"speaker_volume": 35}
@@ -460,7 +392,6 @@ def test_audio_settings_save_and_validate_volume(tmp_path, monkeypatch):
     assert loaded.json()["speaker_volume"] == 35
     assert loaded.json()["stt_model"] == "base.en"
     assert {model["id"] for model in loaded.json()["stt_models"]} == {
-        "sherpa",
         "small.en",
         "base.en",
     }
@@ -470,6 +401,7 @@ def test_audio_settings_save_and_validate_volume(tmp_path, monkeypatch):
     assert invalid.status_code == 422
     assert invalid_rate.status_code == 422
     assert invalid_model.status_code == 422
+    assert removed_model.status_code == 422
 
 
 def test_existing_sqlite_audio_preferences_get_new_defaults(tmp_path, monkeypatch):
@@ -537,13 +469,13 @@ def test_audio_settings_include_and_save_azure_voices(tmp_path, monkeypatch):
     assert azure_voice["available"] is True
 
 
-def test_existing_sherpa_preference_migrates_to_azure_when_configured(tmp_path, monkeypatch):
+def test_existing_sherpa_preference_migrates_to_base_en(tmp_path, monkeypatch):
     database = tmp_path / "sherpa-preferences.db"
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_DB_PATH", str(database))
-    monkeypatch.setenv("AZURE_SPEECH_KEY", "test-key")
-    monkeypatch.setenv("AZURE_SPEECH_REGION", "eastus")
+    monkeypatch.delenv("AZURE_SPEECH_KEY", raising=False)
+    monkeypatch.delenv("AZURE_SPEECH_REGION", raising=False)
     with sqlite3.connect(database) as connection:
         connection.execute(
             """
@@ -554,7 +486,7 @@ def test_existing_sherpa_preference_migrates_to_azure_when_configured(tmp_path, 
                 tts_rate TEXT NOT NULL DEFAULT 'normal',
                 stt_provider TEXT NOT NULL DEFAULT 'local',
                 stt_model TEXT NOT NULL DEFAULT 'base.en'
-                    CHECK (stt_model IN ('sherpa', 'small.en', 'base.en')),
+                    CHECK (stt_model IN ('azure', 'sherpa', 'small.en', 'base.en')),
                 updated_at TEXT NOT NULL
             )
             """
@@ -572,12 +504,12 @@ def test_existing_sherpa_preference_migrates_to_azure_when_configured(tmp_path, 
 
     settings = get_audio_settings("existing-user")
 
-    assert settings["stt_model"] == "azure"
+    assert settings["stt_model"] == "base.en"
     with sqlite3.connect(database) as connection:
         assert connection.execute(
             "SELECT stt_model FROM user_preferences WHERE user_id = ?",
             ("existing-user",),
-        ).fetchone()[0] == "azure"
+        ).fetchone()[0] == "base.en"
 
 
 def test_transcribe_pcm_uses_azure_streaming_recognizer(monkeypatch):

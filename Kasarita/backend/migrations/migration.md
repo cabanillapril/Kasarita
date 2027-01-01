@@ -1,12 +1,14 @@
 # Database migrations
 
-Apply migrations to Supabase in numerical order. The project owner reports that migrations 001–003 have been applied to the project's Supabase database; this status has not been independently checked against the live database.
+Apply migrations to Supabase in numerical order. The project owner reports that migrations 001–003 have been applied to the project's Supabase database; this status has not been independently checked against the live database. Confirm whether migration 004 has been applied before applying 005.
 
 | Number | File | Purpose | Status |
 |---|---|---|---|
 | 001 | `001_study_core.sql` | Adds subjects, task subject/notes fields, study sessions, and initial XP event storage. | Applied |
 | 002 | `002_xp_sources.sql` | Makes XP awards source-idempotent, carries legacy XP forward once, and stores per-user streak, quest, and achievement progress. | Applied (reported) |
 | 003 | `003_study_session_timer_state.sql` | Persists session duration and pause state; synchronizes task subject labels after a subject rename. | Applied (reported) |
+| 004 | `004_azure_speech_stt.sql` | Adds Azure Speech-to-Text and migrates legacy Sherpa selections. | Verify in the target database |
+| 005 | `005_remove_sherpa_stt.sql` | Replaces any remaining Sherpa selections with `base.en` and removes Sherpa from allowed STT values. | Apply after 004 |
 
 ## Migration 001: study core
 
