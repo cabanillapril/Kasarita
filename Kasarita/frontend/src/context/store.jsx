@@ -3,6 +3,8 @@ import { uid, todayISO, fmtDate, cap, normalizeTaskPriority } from '../utils.js'
 
 const STORAGE_KEY = 'kasarita_state_v3'
 const THEME_STORAGE_KEY = 'kasarita_theme'
+const ROUTE_STORAGE_KEY = 'kasarita_route'
+const VALID_ROUTES = new Set(['dashboard', 'tasks', 'chat', 'study', 'progress', 'analytics', 'settings'])
 const MAX_CACHED_MESSAGES = 100
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 const WS_BASE = API_BASE.replace(/^http/, 'ws') + '/ws'
@@ -299,6 +301,16 @@ function loadTheme() {
   }
 }
 
+function loadRoute() {
+  try {
+    const route = localStorage.getItem(ROUTE_STORAGE_KEY)
+    return VALID_ROUTES.has(route) ? route : 'dashboard'
+  } catch (error) {
+    console.warn('Kasarita: using the dashboard because the last page could not be loaded.', error)
+    return 'dashboard'
+  }
+}
+
 export function AppProvider({ children }) {
   const [state, setState] = useState(loadState)
   const [theme, setTheme] = useState(loadTheme)
@@ -306,7 +318,7 @@ export function AppProvider({ children }) {
   const [subjects, setSubjects] = useState([])
   const [studySessions, setStudySessions] = useState([])
   const [remindersLoadError, setRemindersLoadError] = useState(false)
-  const [route, setRoute] = useState('dashboard')
+  const [route, setRoute] = useState(loadRoute)
   const [modal, setModal] = useState({ type: null, payload: null })
   const [toast, setToast] = useState('')
   const toastTimer = useRef(null)
@@ -386,6 +398,14 @@ export function AppProvider({ children }) {
       console.warn('Kasarita: could not save theme preference.', e)
     }
   }, [theme])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(ROUTE_STORAGE_KEY, route)
+    } catch (error) {
+      console.warn('Kasarita: could not save the current page.', error)
+    }
+  }, [route])
 
   function showToast(msg) {
     setToast(msg)
