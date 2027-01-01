@@ -16,29 +16,61 @@ The temporary Azure pilot is available at:
 - Web app: <https://mango-meadow-0db7e0800.3.azurestaticapps.net>
 - API: <https://azapiz35m2xi5wmnqa.wonderfulsmoke-3327b649.southeastasia.azurecontainerapps.io>
 
-The frontend uses Free Azure Static Web Apps. The FastAPI backend runs in Azure Container Apps Consumption in Southeast Asia, with scale-to-zero and a maximum of one replica. [The backend image workflow](../../.github/workflows/publish-backend-image.yml) is configured to publish images to a public GitHub Container Registry (GHCR) package. The active Azure pilot may still be using its existing Basic Azure Container Registry until the migration steps below are completed. Backend Supabase, Azure Speech, and Groq keys are stored in Key Vault and read through a managed identity. The existing Supabase project remains the application data store. The backend uses `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL` as compatible-client setting names, but the deployed base URL and model point to Groq. AI requests are therefore handled and billed by Groq, not OpenAI; Azure credits do not cover Groq usage. Large local speech models are not included in the cloud image.
+The frontend uses Free Azure Static Web Apps. The FastAPI backend runs in Azure Container Apps Consumption in Southeast Asia, with scale-to-zero and a maximum of one replica. [The backend image workflow](../../.github/workflows/publish-backend-image.yml) publishes to a public GitHub Container Registry (GHCR) package and deploys the published image. The Container App has been switched to GHCR; the old Basic Azure Container Registry may still exist and incur charges until it is deleted. Backend Supabase, Azure Speech, and Groq keys are stored in Key Vault and read through a managed identity. The existing Supabase project remains the application data store. The backend uses `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL` as compatible-client setting names, but the deployed base URL and model point to Groq. AI requests are therefore handled and billed by Groq, not OpenAI; Azure credits do not cover Groq usage. Large local speech models are not included in the cloud image.
 
-### Move the Azure API image to GHCR
+### Automatically deploy the Azure API from GHCR
 
-The workflow publishes `ghcr.io/<lowercase-owner>/<lowercase-repository>-backend` on pushes to `main` or `master` that change `backend/**`, or when manually run from the Actions tab. The image is intentionally public, so anyone can pull and inspect the backend image. GitHub currently lists Container registry image storage and bandwidth as free; confirm current terms in [GitHub Packages billing](https://docs.github.com/en/billing/concepts/product-billing/github-packages).
+The workflow builds and publishes `ghcr.io/<lowercase-owner>/<lowercase-repository>-backend` and deploys the commit-tagged image to Azure Container Apps on pushes to `main` or `master` that change `backend/**`. It can also be run manually from the Actions tab on either branch. The image is intentionally public, so anyone can pull and inspect the backend image. GitHub currently lists Container registry image storage and bandwidth as free; confirm current terms in [GitHub Packages billing](https://docs.github.com/en/billing/concepts/product-billing/github-packages).
 
-1. Push this workflow to the GitHub repository and run it from **Actions** (or push a backend change).
-2. In the published package's GitHub settings, change **Package visibility** to **Public**. GHCR packages are private by default. Do not proceed until the image can be pulled without credentials.
-3. Switch the existing Container App to the published image:
+Before the first automatic deployment:
 
-   ```powershell
-   az containerapp update --name <CONTAINER_APP_NAME> --resource-group rg-kasarita-pilot --image ghcr.io/<lowercase-owner>/<lowercase-repository>-backend:latest
-   ```
+1. Configure Azure workload identity federation (OIDC) for a Microsoft Entra application/service principal. Add federated credentials for both `repo:<OWNER>/<REPOSITORY>:ref:refs/heads/main` and `repo:<OWNER>/<REPOSITORY>:ref:refs/heads/master`, using audience `api://AzureADTokenExchange`. Assign the **Container Apps Contributor** role to the service principal on resource group `rg-kasarita-pilot`.
+2. In GitHub **Settings → Secrets and variables → Actions**, add repository secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_SUBSCRIPTION_ID` with the corresponding Entra application and Azure identifiers. No client secret is needed.
+3. Add repository variables `AZURE_RESOURCE_GROUP` (`rg-kasarita-pilot`) and `AZURE_CONTAINER_APP_NAME`. Find the app name with `az containerapp list --resource-group rg-kasarita-pilot --query "[].name" --output table`.
+4. In the published package's GitHub settings, set **Package visibility** to **Public**. GHCR packages are private by default; the Container App must be able to pull the image without credentials.
 
-   Find the app name with `az containerapp list --resource-group rg-kasarita-pilot --query "[].name" --output table`. Wait for the new revision to become healthy, then test the deployed API and the frontend before continuing.
+After setup, a backend commit to `main` or `master` builds the image, publishes it to GHCR, then updates the Container App to that exact commit's image. The workflow uses OIDC rather than a stored Azure password. Wait for the new revision to become healthy, then test the deployed API and frontend.
 
-4. Find the old registry with `az acr list --resource-group rg-kasarita-pilot --query "[].name" --output table`, then delete that specific registry:
+For a manual fallback, update the Container App to a published image:
+
+```powershell
+az containerapp update --name <CONTAINER_APP_NAME> --resource-group rg-kasarita-pilot --image ghcr.io/<lowercase-owner>/<lowercase-repository>-backend:<COMMIT_SHA>
+```
+
+After confirming the Container App runs from GHCR, find the old registry with `az acr list --resource-group rg-kasarita-pilot --query "[].name" --output table`, then delete only that specific registry:
 
    ```powershell
    az acr delete --name <ACR_NAME> --resource-group rg-kasarita-pilot --yes
    ```
 
    Do not delete ACR before the Container App is successfully running from GHCR. Removing the registry from Bicep does not delete an existing registry from an incremental deployment.
+
+### Automatically deploy the frontend
+
+The frontend workflow builds the Vite app and deploys it to Azure Static Web Apps when files under `Kasarita/frontend/**` change on `main` or `master`. Before the first deployment, add the following GitHub repository settings:
+
+- Secret `AZURE_STATIC_WEB_APPS_API_TOKEN`: get the token from the existing Static Web App and pipe it directly into `gh` so it is not printed:
+
+  ```powershell
+  $repo = "cabanillapril/Kasarita"
+  $rg = "rg-kasarita-pilot"
+  az staticwebapp list --resource-group $rg --query "[].{name:name,hostname:defaultHostname}" --output table
+  $swaName = "<name shown above>"
+  az staticwebapp secrets list --name $swaName --resource-group $rg --query properties.apiKey --output tsv | gh secret set AZURE_STATIC_WEB_APPS_API_TOKEN --repo $repo
+  ```
+
+- Repository variables `VITE_API_URL`, `VITE_SUPABASE_URL`, and `VITE_SUPABASE_ANON_KEY`. Set them with `gh variable set`; use the production API URL and the frontend's Supabase project URL and public anon/publishable key. Never use a Supabase service-role key in the frontend.
+
+For example:
+
+```powershell
+$repo = "cabanillapril/Kasarita"
+gh variable set VITE_API_URL --repo $repo --body "https://azapiz35m2xi5wmnqa.wonderfulsmoke-3327b649.southeastasia.azurecontainerapps.io"
+gh variable set VITE_SUPABASE_URL --repo $repo --body "<your Supabase project URL>"
+gh variable set VITE_SUPABASE_ANON_KEY --repo $repo --body "<your Supabase public anon/publishable key>"
+```
+
+After the workflow and settings are on GitHub, pushing a frontend change to `main` or `master` deploys the new UI. Run `gh workflow run deploy-frontend.yml --repo cabanillapril/Kasarita --ref main` to test immediately; this updates the live site.
 
 The Bicep template now accepts a public `containerImage` parameter and no longer provisions or configures ACR. It remains an initial-provisioning template, not a complete representation of the live pilot; do not redeploy it to the active pilot without restoring the real Key Vault references and public ingress. Supply `containerImage` when deploying the template.
 
@@ -48,23 +80,25 @@ When `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION` are configured, **Settings →
 
 After deploying the backend image that includes Azure Speech support, apply [`backend/migrations/004_azure_speech_stt.sql`](../backend/migrations/004_azure_speech_stt.sql) in the Supabase SQL Editor. It allows the Azure model value and switches existing Sherpa selections to Azure. The backend sends the completed 16-kHz mono recording to the Speech SDK push stream and waits for a final transcript; the current ESP32 protocol uploads the recording first, so it does not deliver interim captions while recording.
 
-### Separate ESP32 Azure firmware
+### ESP32 local/Azure backend selection
 
-The default PlatformIO target, `esp32-s3-n16r8`, still connects to the local backend. To build the separate HTTPS/WSS Azure target, make sure `backend/.env` contains the same private `KASARITA_DEVICE_TOKEN` configured for the Azure API, then run from the repository root:
+Both backend choices use the same PlatformIO environment and build cache. In `include/backend_target.h`, leave `KASARITA_AZURE_CLOUD` commented out for the local backend, or uncomment it for Azure. Only `src/backend_bridge.cpp` needs recompilation when switching this setting; do not run a clean build.
 
-```powershell
-pio run -e esp32-s3-n16r8-azure
-```
-
-The build uses the existing Wi-Fi settings in `src/backend_bridge.cpp`; that network must have internet access. It waits for NTP time synchronization so Azure TLS certificates can be verified. Azure Container Apps may scale to zero, so the first cloud request can take longer. The device also needs a linked RFID card and suitable cloud speech selections (Azure Speech and Whisper).
-
-The Azure firmware binary contains the device-auth token. Do not share or commit it. Only upload it when you intentionally want to switch the connected board to the cloud API:
+Build from the repository root with:
 
 ```powershell
-pio run -e esp32-s3-n16r8-azure -t upload
+pio run -e esp32-s3-n16r8
 ```
 
-To return the board to the local API, upload the original `esp32-s3-n16r8` target instead. Keep the local backend token and Azure Key Vault token in sync if you rotate the device token.
+To flash the selected backend:
+
+```powershell
+pio run -e esp32-s3-n16r8 -t upload
+```
+
+Azure mode uses the existing Wi-Fi settings in `src/backend_bridge.cpp`; that network must have internet access. It waits for NTP time synchronization so Azure TLS certificates can be verified. Azure Container Apps may scale to zero, so the first cloud request can take longer. The device also needs a linked RFID card and suitable cloud speech selections (Azure Speech and Whisper).
+
+The firmware binary contains the device-auth token. Do not share or commit it. Keep the local backend token and Azure Key Vault token in sync if you rotate the device token.
 
 The pilot resources are grouped in `rg-kasarita-pilot`. The Bicep template is for initial provisioning and requires a public GHCR `containerImage` parameter. It does not represent the active pilot's Key Vault references or public ingress; do not redeploy it to the active pilot as-is.
 
