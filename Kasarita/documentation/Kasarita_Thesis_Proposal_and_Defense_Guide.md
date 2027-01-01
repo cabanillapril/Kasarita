@@ -303,7 +303,7 @@ No. It uploads raw PCM bytes with `Content-Type: audio/pcm`. The backend wraps P
 It is the format explicitly configured in the firmware and expected by the current backend path. It reduces bandwidth compared with higher-rate/stereo audio and matches the implementation's preprocessing assumption. It should not be presented as the only possible optimal format.
 
 **35. Where does speech recognition run?**  
-In the Python backend, not on the ESP32. Each user can choose Whisper `base.en` (the default), Whisper `small.en`, or Sherpa-ONNX Zipformer in Settings. The current ESP32 flow uploads the full recording before recognition, including when Sherpa's streaming-capable recognizer is selected.
+In the Python backend, not on the ESP32. Each user can choose Whisper `base.en` (the default), Whisper `small.en`, Sherpa-ONNX Zipformer, or Azure Speech-to-Text in Settings when Azure credentials are configured. The current ESP32 flow uploads the full recording before recognition, so neither Sherpa's streaming-capable recognizer nor Azure Speech streams interim captions to the device while recording.
 
 **36. What happens when Whisper is unavailable?**  
 The code can return an accepted-but-not-transcribed response if the module import is unavailable. The device does not then have a normal answer to speak; it may display the response and play the non-answer signal. The deployment should verify model availability before a demo.

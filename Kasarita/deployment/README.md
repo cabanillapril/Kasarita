@@ -31,6 +31,7 @@ The workflow publishes `ghcr.io/<lowercase-owner>/<lowercase-repository>-backend
    ```
 
    Find the app name with `az containerapp list --resource-group rg-kasarita-pilot --query "[].name" --output table`. Wait for the new revision to become healthy, then test the deployed API and the frontend before continuing.
+
 4. Find the old registry with `az acr list --resource-group rg-kasarita-pilot --query "[].name" --output table`, then delete that specific registry:
 
    ```powershell
@@ -40,6 +41,12 @@ The workflow publishes `ghcr.io/<lowercase-owner>/<lowercase-repository>-backend
    Do not delete ACR before the Container App is successfully running from GHCR. Removing the registry from Bicep does not delete an existing registry from an incremental deployment.
 
 The Bicep template now accepts a public `containerImage` parameter and no longer provisions or configures ACR. It remains an initial-provisioning template, not a complete representation of the live pilot; do not redeploy it to the active pilot without restoring the real Key Vault references and public ingress. Supply `containerImage` when deploying the template.
+
+### Azure streaming speech recognition
+
+When `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION` are configured, **Settings → Voice Controls → Speech Recognition** offers Azure Speech-to-Text. The pilot's Speech resource is on Free (F0): Azure lists 5 hours per month of real-time speech recognition at no charge; its Free tier stops accepting requests when the allowance is exhausted. Standard neural text-to-speech has a separate 500,000-character monthly allowance. Do not switch the resource to Standard (S0) if you need to avoid usage charges. See [Azure Speech pricing](https://azure.microsoft.com/en-us/pricing/details/speech/).
+
+After deploying the backend image that includes Azure Speech support, apply [`backend/migrations/004_azure_speech_stt.sql`](../backend/migrations/004_azure_speech_stt.sql) in the Supabase SQL Editor. It allows the Azure model value and switches existing Sherpa selections to Azure. The backend sends the completed 16-kHz mono recording to the Speech SDK push stream and waits for a final transcript; the current ESP32 protocol uploads the recording first, so it does not deliver interim captions while recording.
 
 ### Separate ESP32 Azure firmware
 

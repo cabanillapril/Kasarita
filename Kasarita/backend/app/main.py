@@ -2487,11 +2487,14 @@ def available_tts_voices() -> list[dict[str, Any]]:
 
 
 def available_stt_models() -> list[dict[str, str]]:
-    return [
+    models = [
         {"id": "sherpa", "label": "Sherpa-ONNX Zipformer (English)"},
         {"id": "small.en", "label": "Whisper small.en (more accurate, slower)"},
         {"id": "base.en", "label": "Whisper base.en (faster, smaller)"},
     ]
+    if azure_speech_is_configured():
+        models.insert(0, {"id": "azure", "label": "Azure Speech-to-Text (streaming)"})
+    return models
 
 
 @lru_cache(maxsize=3)
@@ -2714,6 +2717,55 @@ def azure_speech_is_configured() -> bool:
     return bool(os.getenv("AZURE_SPEECH_KEY", "").strip() and re.fullmatch(r"[a-z0-9-]+", region))
 
 
+def transcribe_azure_pcm(audio_bytes: bytes) -> str:
+    if not azure_speech_is_configured():
+        raise RuntimeError(
+            "Azure speech recognition requires AZURE_SPEECH_KEY and AZURE_SPEECH_REGION."
+        )
+    try:
+        import azure.cognitiveservices.speech as speechsdk
+    except ImportError as error:
+        raise RuntimeError(
+            "Azure Speech SDK is not installed. Install backend requirements."
+        ) from error
+
+    speech_config = speechsdk.SpeechConfig(
+        subscription=os.environ["AZURE_SPEECH_KEY"].strip(),
+        region=os.environ["AZURE_SPEECH_REGION"].strip().lower(),
+    )
+    speech_config.speech_recognition_language = "en-US"
+    audio_format = speechsdk.audio.AudioStreamFormat(
+        samples_per_second=16000,
+        bits_per_sample=16,
+        channels=1,
+    )
+    push_stream = speechsdk.audio.PushAudioInputStream(stream_format=audio_format)
+    audio_config = speechsdk.audio.AudioConfig(stream=push_stream)
+    recognizer = speechsdk.SpeechRecognizer(
+        speech_config=speech_config,
+        audio_config=audio_config,
+    )
+    recognition = recognizer.recognize_once_async()
+    try:
+        chunk_size = 3200
+        for offset in range(0, len(audio_bytes), chunk_size):
+            push_stream.write(audio_bytes[offset : offset + chunk_size])
+    finally:
+        push_stream.close()
+    result = recognition.get()
+
+    if result.reason == speechsdk.ResultReason.RecognizedSpeech:
+        return result.text.strip()
+    if result.reason == speechsdk.ResultReason.NoMatch:
+        return ""
+    if result.reason == speechsdk.ResultReason.Canceled:
+        details = speechsdk.CancellationDetails.from_result(result)
+        raise RuntimeError(
+            f"Azure speech recognition failed ({details.reason}; {details.error_code})."
+        )
+    raise RuntimeError("Azure speech recognition returned an unsupported result.")
+
+
 def pcm_to_wav(audio_bytes: bytes) -> io.BytesIO:
     wav_buffer = io.BytesIO()
     with wave.open(wav_buffer, "wb") as wav_file:
@@ -2730,6 +2782,8 @@ def transcribe_pcm(
     stt_model: Optional[str] = None,
 ) -> Optional[str]:
     engine = get_transcription_engine(stt_model)
+    if engine == "azure":
+        return transcribe_azure_pcm(audio_bytes)
     if engine == "sherpa":
         recognizer = get_sherpa_recognizer()
         samples = array("h")

@@ -15,7 +15,7 @@ DEFAULT_SPEAKER_VOLUME = 100
 DEFAULT_TTS_VOICE = "en_US-hfc_female-medium.onnx"
 DEFAULT_TTS_RATE = "normal"
 DEFAULT_STT_MODEL = "base.en"
-STT_MODELS = frozenset({"sherpa", "small.en", "base.en"})
+STT_MODELS = frozenset({"azure", "sherpa", "small.en", "base.en"})
 TTS_RATES = {"slow", "normal", "fast"}
 TASK_PRIORITIES = {"low", "medium", "high"}
 DEFAULT_SUBJECT_NAMES = ("Coding", "Study", "Database", "Networking", "Math", "Lab")
@@ -316,7 +316,7 @@ def _initialize_database_schema() -> None:
                     CHECK (tts_rate IN ('slow', 'normal', 'fast')),
                 stt_provider TEXT NOT NULL DEFAULT 'local',
                 stt_model TEXT NOT NULL DEFAULT 'base.en'
-                    CHECK (stt_model IN ('sherpa', 'small.en', 'base.en')),
+                    CHECK (stt_model IN ('azure', 'sherpa', 'small.en', 'base.en')),
                 updated_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS chip_credentials (
@@ -364,7 +364,64 @@ def _initialize_database_schema() -> None:
         if "stt_model" not in preference_columns:
             connection.execute(
                 "ALTER TABLE user_preferences ADD COLUMN stt_model TEXT NOT NULL "
-                "DEFAULT 'base.en' CHECK (stt_model IN ('sherpa', 'small.en', 'base.en'))"
+                "DEFAULT 'base.en' CHECK (stt_model IN ('azure', 'sherpa', 'small.en', 'base.en'))"
+            )
+        preference_schema = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'user_preferences'"
+        ).fetchone()["sql"]
+        if "'azure'" not in preference_schema:
+            use_azure_stt = bool(
+                os.getenv("AZURE_SPEECH_KEY", "").strip()
+                and re.fullmatch(
+                    r"[a-z0-9-]+",
+                    os.getenv("AZURE_SPEECH_REGION", "").strip().lower(),
+                )
+            )
+            migrated_stt_model = (
+                "CASE WHEN stt_model = 'sherpa' THEN 'azure' ELSE stt_model END"
+                if use_azure_stt
+                else "stt_model"
+            )
+            connection.execute(
+                """
+                CREATE TABLE user_preferences_new (
+                    user_id TEXT PRIMARY KEY,
+                    speaker_volume INTEGER NOT NULL DEFAULT 100
+                        CHECK (speaker_volume BETWEEN 0 AND 100),
+                    tts_voice TEXT NOT NULL DEFAULT 'en_US-hfc_female-medium.onnx',
+                    tts_rate TEXT NOT NULL DEFAULT 'normal'
+                        CHECK (tts_rate IN ('slow', 'normal', 'fast')),
+                    stt_provider TEXT NOT NULL DEFAULT 'local',
+                    stt_model TEXT NOT NULL DEFAULT 'base.en'
+                        CHECK (stt_model IN ('azure', 'sherpa', 'small.en', 'base.en')),
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                f"""
+                INSERT INTO user_preferences_new (
+                    user_id, speaker_volume, tts_voice, tts_rate,
+                    stt_provider, stt_model, updated_at
+                )
+                SELECT user_id, speaker_volume, tts_voice, tts_rate,
+                    stt_provider, {migrated_stt_model}, updated_at
+                FROM user_preferences
+                """
+            )
+            connection.execute("DROP TABLE user_preferences")
+            connection.execute(
+                "ALTER TABLE user_preferences_new RENAME TO user_preferences"
+            )
+        if (
+            os.getenv("AZURE_SPEECH_KEY", "").strip()
+            and re.fullmatch(
+                r"[a-z0-9-]+",
+                os.getenv("AZURE_SPEECH_REGION", "").strip().lower(),
+            )
+        ):
+            connection.execute(
+                "UPDATE user_preferences SET stt_model = 'azure' WHERE stt_model = 'sherpa'"
             )
         task_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(tasks)").fetchall()

@@ -439,6 +439,8 @@ def test_tts_endpoint_returns_16khz_pcm_and_logs_only_request_timings(monkeypatc
 def test_audio_settings_save_and_validate_volume(tmp_path, monkeypatch):
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.delenv("AZURE_SPEECH_KEY", raising=False)
+    monkeypatch.delenv("AZURE_SPEECH_REGION", raising=False)
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "audio-settings.db"))
 
     saved = client.put("/settings/audio", json={"speaker_volume": 35})
@@ -512,20 +514,146 @@ def test_audio_settings_include_and_save_azure_voices(tmp_path, monkeypatch):
         json={"tts_voice": "azure:en-US-GuyNeural"},
     )
     rate_response = client.put("/settings/audio", json={"tts_rate": "slow"})
+    stt_response = client.put("/settings/audio", json={"stt_model": "azure"})
     loaded = client.get("/settings/audio")
 
     assert voice_response.status_code == 200
     assert voice_response.json() == {"tts_voice": "azure:en-US-GuyNeural"}
     assert rate_response.status_code == 200
     assert rate_response.json() == {"tts_rate": "slow"}
+    assert stt_response.status_code == 200
+    assert stt_response.json() == {"stt_model": "azure"}
     assert loaded.json()["tts_voice"] == "azure:en-US-GuyNeural"
     assert loaded.json()["tts_rate"] == "slow"
+    assert loaded.json()["stt_model"] == "azure"
+    assert any(model["id"] == "azure" for model in loaded.json()["stt_models"])
     azure_voice = next(
         voice for voice in loaded.json()["tts_voices"]
         if voice["id"] == "azure:en-US-GuyNeural"
     )
     assert azure_voice["label"] == "Azure Guy (online)"
     assert azure_voice["available"] is True
+
+
+def test_existing_sherpa_preference_migrates_to_azure_when_configured(tmp_path, monkeypatch):
+    database = tmp_path / "sherpa-preferences.db"
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(database))
+    monkeypatch.setenv("AZURE_SPEECH_KEY", "test-key")
+    monkeypatch.setenv("AZURE_SPEECH_REGION", "eastus")
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """
+            CREATE TABLE user_preferences (
+                user_id TEXT PRIMARY KEY,
+                speaker_volume INTEGER NOT NULL DEFAULT 100,
+                tts_voice TEXT NOT NULL DEFAULT 'en_US-hfc_female-medium.onnx',
+                tts_rate TEXT NOT NULL DEFAULT 'normal',
+                stt_provider TEXT NOT NULL DEFAULT 'local',
+                stt_model TEXT NOT NULL DEFAULT 'base.en'
+                    CHECK (stt_model IN ('sherpa', 'small.en', 'base.en')),
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO user_preferences (
+                user_id, stt_model, updated_at
+            ) VALUES (?, ?, ?)
+            """,
+            ("existing-user", "sherpa", "2024-01-01T00:00:00Z"),
+        )
+
+    from app.mcp import get_audio_settings
+
+    settings = get_audio_settings("existing-user")
+
+    assert settings["stt_model"] == "azure"
+    with sqlite3.connect(database) as connection:
+        assert connection.execute(
+            "SELECT stt_model FROM user_preferences WHERE user_id = ?",
+            ("existing-user",),
+        ).fetchone()[0] == "azure"
+
+
+def test_transcribe_pcm_uses_azure_streaming_recognizer(monkeypatch):
+    from app import main
+
+    writes = []
+    format_args = {}
+    speech_config_args = {}
+
+    class FakePushStream:
+        def __init__(self, stream_format):
+            self.stream_format = stream_format
+            self.closed = False
+
+        def write(self, chunk):
+            writes.append(chunk)
+
+        def close(self):
+            self.closed = True
+
+    class FakeRecognizer:
+        def __init__(self, speech_config, audio_config):
+            self.speech_config = speech_config
+            self.audio_config = audio_config
+
+        def recognize_once_async(self):
+            return SimpleNamespace(
+                get=lambda: SimpleNamespace(
+                    reason=1,
+                    text="  hello from Azure  ",
+                )
+            )
+
+    def speech_config(**kwargs):
+        speech_config_args.update(kwargs)
+        return SimpleNamespace()
+
+    def audio_format(**kwargs):
+        format_args.update(kwargs)
+        return SimpleNamespace()
+
+    speech_module = ModuleType("azure.cognitiveservices.speech")
+    speech_module.SpeechConfig = speech_config
+    speech_module.SpeechRecognizer = FakeRecognizer
+    speech_module.ResultReason = SimpleNamespace(
+        RecognizedSpeech=1,
+        NoMatch=2,
+        Canceled=3,
+    )
+    speech_module.CancellationDetails = SimpleNamespace(
+        from_result=lambda result: SimpleNamespace(reason="Error", error_code="Test")
+    )
+    speech_module.audio = SimpleNamespace(
+        AudioStreamFormat=audio_format,
+        PushAudioInputStream=FakePushStream,
+        AudioConfig=lambda stream: SimpleNamespace(stream=stream),
+    )
+    azure_module = ModuleType("azure")
+    azure_module.__path__ = []
+    cognitiveservices_module = ModuleType("azure.cognitiveservices")
+    cognitiveservices_module.__path__ = []
+    cognitiveservices_module.speech = speech_module
+    monkeypatch.setitem(sys.modules, "azure", azure_module)
+    monkeypatch.setitem(sys.modules, "azure.cognitiveservices", cognitiveservices_module)
+    monkeypatch.setitem(sys.modules, "azure.cognitiveservices.speech", speech_module)
+    monkeypatch.setenv("AZURE_SPEECH_KEY", "test-key")
+    monkeypatch.setenv("AZURE_SPEECH_REGION", "eastus")
+
+    transcript = main.transcribe_pcm(b"\x00" * 6400, "azure")
+
+    assert transcript == "hello from Azure"
+    assert speech_config_args == {"subscription": "test-key", "region": "eastus"}
+    assert format_args == {
+        "samples_per_second": 16000,
+        "bits_per_sample": 16,
+        "channels": 1,
+    }
+    assert [len(chunk) for chunk in writes] == [3200, 3200]
 
 
 def test_legacy_supabase_audio_settings_default_rate_until_schema_migration(monkeypatch):

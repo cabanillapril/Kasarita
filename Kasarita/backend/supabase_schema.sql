@@ -48,7 +48,7 @@ create table if not exists public.user_preferences (
         check (tts_rate in ('slow', 'normal', 'fast')),
     stt_provider text not null default 'local',
     stt_model text not null default 'base.en'
-        check (stt_model in ('sherpa', 'small.en', 'base.en')),
+        check (stt_model in ('azure', 'sherpa', 'small.en', 'base.en')),
     updated_at timestamptz not null default now()
 );
 
@@ -61,7 +61,7 @@ alter table public.user_preferences
     add column if not exists stt_provider text not null default 'local';
 alter table public.user_preferences
     add column if not exists stt_model text not null default 'base.en'
-        check (stt_model in ('sherpa', 'small.en', 'base.en'));
+        check (stt_model in ('azure', 'sherpa', 'small.en', 'base.en'));
 alter table public.user_preferences
     alter column stt_model set default 'base.en';
 

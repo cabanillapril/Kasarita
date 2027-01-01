@@ -551,7 +551,7 @@ export default function Settings() {
 
           <div className="settings-control-group">
             <h4>Voice Controls</h4>
-            <SettingRow label="Speech Recognition" desc="Choose the backend model for voice commands">
+            <SettingRow label="Speech Recognition" desc="Choose local or Azure Speech recognition for voice commands">
               <select
                 aria-label="Speech recognition model"
                 value={sttModel}
