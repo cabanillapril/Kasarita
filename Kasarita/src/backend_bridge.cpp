@@ -2,6 +2,11 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <WebSocketsClient.h>
+#ifdef KASARITA_AZURE_CLOUD
+#include <WiFiClientSecure.h>
+#include <time.h>
+#include "../include/azure_tls_root_ca.h"
+#endif
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
@@ -18,6 +23,16 @@
 
 constexpr char WIFI_SSID[] = "esp32";
 constexpr char WIFI_PASSWORD[] = "12345678";
+#ifdef KASARITA_AZURE_CLOUD
+constexpr char BACKEND_CHAT_URL[] = "https://azapiz35m2xi5wmnqa.wonderfulsmoke-3327b649.southeastasia.azurecontainerapps.io/chat";
+constexpr char BACKEND_AUDIO_URL[] = "https://azapiz35m2xi5wmnqa.wonderfulsmoke-3327b649.southeastasia.azurecontainerapps.io/audio";
+constexpr char BACKEND_TTS_URL[] = "https://azapiz35m2xi5wmnqa.wonderfulsmoke-3327b649.southeastasia.azurecontainerapps.io/tts";
+constexpr char BACKEND_WS_HOST[] = "azapiz35m2xi5wmnqa.wonderfulsmoke-3327b649.southeastasia.azurecontainerapps.io";
+constexpr uint16_t BACKEND_WS_PORT = 443;
+constexpr char BACKEND_WS_PATH[] = "/ws/voice";
+constexpr char BACKEND_CHIP_URL[] = "https://azapiz35m2xi5wmnqa.wonderfulsmoke-3327b649.southeastasia.azurecontainerapps.io/auth/chip/verify";
+constexpr char BACKEND_CHIP_SCAN_URL[] = "https://azapiz35m2xi5wmnqa.wonderfulsmoke-3327b649.southeastasia.azurecontainerapps.io/auth/chip/enroll/scan/report";
+#else
 constexpr char BACKEND_CHAT_URL[] = "http://192.168.137.1:8000/chat";
 constexpr char BACKEND_AUDIO_URL[] = "http://192.168.137.1:8000/audio";
 constexpr char BACKEND_TTS_URL[] = "http://192.168.137.1:8000/tts";
@@ -26,17 +41,46 @@ constexpr uint16_t BACKEND_WS_PORT = 8000;
 constexpr char BACKEND_WS_PATH[] = "/ws/voice";
 constexpr char BACKEND_CHIP_URL[] = "http://192.168.137.1:8000/auth/chip/verify";
 constexpr char BACKEND_CHIP_SCAN_URL[] = "http://192.168.137.1:8000/auth/chip/enroll/scan/report";
+#endif
 constexpr char DEVICE_ID[] = "esp32-s3";
 constexpr char DEVICE_TOKEN[] = KASARITA_DEVICE_TOKEN;
 constexpr uint32_t BACKEND_CHAT_TIMEOUT_MS = 60000;
 constexpr uint16_t BACKEND_AUDIO_TIMEOUT_MS = 60000;
+constexpr uint32_t TTS_DOWNLOAD_IDLE_TIMEOUT_MS = 10000;
 constexpr uint32_t SPEAKER_DMA_DRAIN_MS = (8UL * 1024UL * 1000UL) / 16000UL + 100UL;
+#ifdef KASARITA_AZURE_CLOUD
+constexpr uint32_t WEBSOCKET_CONNECT_TIMEOUT_MS = 20000;
+#else
 constexpr uint32_t WEBSOCKET_CONNECT_TIMEOUT_MS = 5000;
+#endif
 constexpr uint32_t WEBSOCKET_REQUEST_TIMEOUT_MS = 120000;
 constexpr size_t WEBSOCKET_AUDIO_CHUNK_BYTES = 4096;
 constexpr UBaseType_t AUDIO_CHUNK_QUEUE_LENGTH = 16;
 
 namespace {
+// HTTPClient must be destroyed before the TLS client it references.
+#ifdef KASARITA_AZURE_CLOUD
+class BackendHttpClient : private WiFiClientSecure, public HTTPClient
+#else
+class BackendHttpClient : public HTTPClient
+#endif
+{
+public:
+    using HTTPClient::connected;
+    using HTTPClient::setTimeout;
+
+    bool begin(const char* url)
+    {
+#ifdef KASARITA_AZURE_CLOUD
+        WiFiClientSecure& tlsClient = static_cast<WiFiClientSecure&>(*this);
+        tlsClient.setCACert(AZURE_TLS_ROOT_CA);
+        return HTTPClient::begin(tlsClient, String(url));
+#else
+        return HTTPClient::begin(String(url));
+#endif
+    }
+};
+
 struct AudioChunk
 {
     size_t size;
@@ -245,6 +289,20 @@ bool initNetwork()
         Serial.println();
         Serial.print("WiFi connected: ");
         Serial.println(WiFi.localIP());
+#ifdef KASARITA_AZURE_CLOUD
+        configTime(0, 0, "pool.ntp.org", "time.google.com");
+        const unsigned long ntpStartedAt = millis();
+        time_t currentTime = time(nullptr);
+        while (currentTime < 1704067200 && millis() - ntpStartedAt < 15000) {
+            delay(250);
+            currentTime = time(nullptr);
+        }
+        if (currentTime < 1704067200) {
+            Serial.println("NTP time sync failed; cannot validate Azure TLS certificates.");
+            return false;
+        }
+        Serial.println("Clock synchronized for Azure TLS.");
+#endif
         return true;
     }
 
@@ -260,7 +318,7 @@ bool sendCommandToBackend(const String& command, String& response)
         return false;
     }
 
-    HTTPClient http;
+    BackendHttpClient http;
     Serial.print("Sending to backend: ");
     Serial.println(BACKEND_CHAT_URL);
 
@@ -312,7 +370,7 @@ ChipScanResult scanChipWithBackend(const String& uid, String& userName)
         return ChipScanResult::UNAVAILABLE;
     }
 
-    HTTPClient scanHttp;
+    BackendHttpClient scanHttp;
     scanHttp.begin(BACKEND_CHIP_SCAN_URL);
     scanHttp.setTimeout(5000);
     scanHttp.addHeader("Content-Type", "application/json");
@@ -343,7 +401,7 @@ ChipScanResult scanChipWithBackend(const String& uid, String& userName)
         return ChipScanResult::UNAVAILABLE;
     }
 
-    HTTPClient http;
+    BackendHttpClient http;
     Serial.print("Verifying RFID UID at: ");
     Serial.println(BACKEND_CHIP_URL);
     http.begin(BACKEND_CHIP_URL);
@@ -458,7 +516,16 @@ VoiceStreamResult streamAudioToBackend(
     headers += DEVICE_ID;
     headers += "\r\n";
     voiceSocket.setExtraHeaders(headers.c_str());
+#ifdef KASARITA_AZURE_CLOUD
+    voiceSocket.beginSslWithCA(
+        BACKEND_WS_HOST,
+        BACKEND_WS_PORT,
+        BACKEND_WS_PATH,
+        AZURE_TLS_ROOT_CA
+    );
+#else
     voiceSocket.begin(BACKEND_WS_HOST, BACKEND_WS_PORT, BACKEND_WS_PATH);
+#endif
 
     const uint32_t connectStartedAt = millis();
     while (!context.connected.load(std::memory_order_acquire) &&
@@ -579,7 +646,7 @@ bool sendAudioToBackend(
         return false;
     }
 
-    HTTPClient http;
+    BackendHttpClient http;
     http.begin(BACKEND_AUDIO_URL);
     http.setTimeout(BACKEND_AUDIO_TIMEOUT_MS);
     http.addHeader("Content-Type", "audio/pcm");
@@ -646,7 +713,7 @@ bool speakTextWithBackend(
         return false;
     }
 
-    HTTPClient http;
+    BackendHttpClient http;
     const char* responseHeaders[] = {"Content-Type", "X-Audio-Sample-Rate"};
     http.collectHeaders(responseHeaders, 2);
     http.begin(BACKEND_TTS_URL);
@@ -688,7 +755,7 @@ bool speakTextWithBackend(
     }
 
     WiFiClient* stream = http.getStreamPtr();
-    stream->setTimeout(10000);
+    stream->setTimeout(TTS_DOWNLOAD_IDLE_TIMEOUT_MS);
     const size_t audioLength = static_cast<size_t>(contentLength);
     struct PcmBufferDeleter {
         void operator()(uint8_t* buffer) const
@@ -709,18 +776,36 @@ bool speakTextWithBackend(
     }
 
     size_t bytesReceived = 0;
+    uint32_t lastDataAt = millis();
     while (bytesReceived < audioLength) {
-        if (stream->available() <= 0 && !http.connected()) {
-            break;
+        const int availableBytes = stream->available();
+        if (availableBytes <= 0) {
+            if (!http.connected() ||
+                millis() - lastDataAt >= TTS_DOWNLOAD_IDLE_TIMEOUT_MS) {
+                break;
+            }
+            delay(2);
+            continue;
         }
-        const size_t count = stream->readBytes(
-            pcmBuffer.get() + bytesReceived,
+
+        const size_t chunkSize = min(
+            static_cast<size_t>(availableBytes),
             audioLength - bytesReceived
         );
-        if (count == 0) {
-            break;
+        const int count = stream->read(
+            pcmBuffer.get() + bytesReceived,
+            chunkSize
+        );
+        if (count <= 0) {
+            if (!http.connected() ||
+                millis() - lastDataAt >= TTS_DOWNLOAD_IDLE_TIMEOUT_MS) {
+                break;
+            }
+            delay(2);
+            continue;
         }
-        bytesReceived += count;
+        bytesReceived += static_cast<size_t>(count);
+        lastDataAt = millis();
     }
     if (bytesReceived != audioLength) {
         Serial.printf(

@@ -5,8 +5,69 @@ The existing local workflow remains unchanged:
 - Run the backend from `backend` with `python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000`.
 - Run the web app from `frontend` with `npm run dev`.
 - The local web app continues to use `http://localhost:8000` unless `VITE_API_URL` is set.
+- On Windows with Git Bash, run `bash run-lan.sh` from the repository root to start both services for phone access. It detects the PC's LAN IP and configures the frontend API URL for that session; open the printed phone URL on a device on the same Wi-Fi.
 
 The Docker Compose files live here. The app-specific Dockerfiles and `.dockerignore` files stay with their respective projects because Docker builds each component from that folder.
+
+## Azure pilot
+
+The temporary Azure pilot is available at:
+
+- Web app: <https://mango-meadow-0db7e0800.3.azurestaticapps.net>
+- API: <https://azapiz35m2xi5wmnqa.wonderfulsmoke-3327b649.southeastasia.azurecontainerapps.io>
+
+The frontend uses Free Azure Static Web Apps. The FastAPI backend runs in Azure Container Apps Consumption in Southeast Asia, with scale-to-zero and a maximum of one replica. [The backend image workflow](../.github/workflows/publish-backend-image.yml) is configured to publish images to a public GitHub Container Registry (GHCR) package. The active Azure pilot may still be using its existing Basic Azure Container Registry until the migration steps below are completed. Backend Supabase, Azure Speech, and Groq keys are stored in Key Vault and read through a managed identity. The existing Supabase project remains the application data store. The backend uses `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL` as compatible-client setting names, but the deployed base URL and model point to Groq. AI requests are therefore handled and billed by Groq, not OpenAI; Azure credits do not cover Groq usage. Large local speech models are not included in the cloud image.
+
+### Move the Azure API image to GHCR
+
+The workflow publishes `ghcr.io/<lowercase-owner>/<lowercase-repository>-backend` on pushes to `main` or `master` that change `backend/**`, or when manually run from the Actions tab. The image is intentionally public, so anyone can pull and inspect the backend image. GitHub currently lists Container registry image storage and bandwidth as free; confirm current terms in [GitHub Packages billing](https://docs.github.com/en/billing/concepts/product-billing/github-packages).
+
+1. Push this workflow to the GitHub repository and run it from **Actions** (or push a backend change).
+2. In the published package's GitHub settings, change **Package visibility** to **Public**. GHCR packages are private by default. Do not proceed until the image can be pulled without credentials.
+3. Switch the existing Container App to the published image:
+
+   ```powershell
+   az containerapp update --name <CONTAINER_APP_NAME> --resource-group rg-kasarita-pilot --image ghcr.io/<lowercase-owner>/<lowercase-repository>-backend:latest
+   ```
+
+   Find the app name with `az containerapp list --resource-group rg-kasarita-pilot --query "[].name" --output table`. Wait for the new revision to become healthy, then test the deployed API and the frontend before continuing.
+4. Find the old registry with `az acr list --resource-group rg-kasarita-pilot --query "[].name" --output table`, then delete that specific registry:
+
+   ```powershell
+   az acr delete --name <ACR_NAME> --resource-group rg-kasarita-pilot --yes
+   ```
+
+   Do not delete ACR before the Container App is successfully running from GHCR. Removing the registry from Bicep does not delete an existing registry from an incremental deployment.
+
+The Bicep template now accepts a public `containerImage` parameter and no longer provisions or configures ACR. It remains an initial-provisioning template, not a complete representation of the live pilot; do not redeploy it to the active pilot without restoring the real Key Vault references and public ingress. Supply `containerImage` when deploying the template.
+
+### Separate ESP32 Azure firmware
+
+The default PlatformIO target, `esp32-s3-n16r8`, still connects to the local backend. To build the separate HTTPS/WSS Azure target, make sure `backend/.env` contains the same private `KASARITA_DEVICE_TOKEN` configured for the Azure API, then run from the repository root:
+
+```powershell
+pio run -e esp32-s3-n16r8-azure
+```
+
+The build uses the existing Wi-Fi settings in `src/backend_bridge.cpp`; that network must have internet access. It waits for NTP time synchronization so Azure TLS certificates can be verified. Azure Container Apps may scale to zero, so the first cloud request can take longer. The device also needs a linked RFID card and suitable cloud speech selections (Azure Speech and Whisper).
+
+The Azure firmware binary contains the device-auth token. Do not share or commit it. Only upload it when you intentionally want to switch the connected board to the cloud API:
+
+```powershell
+pio run -e esp32-s3-n16r8-azure -t upload
+```
+
+To return the board to the local API, upload the original `esp32-s3-n16r8` target instead. Keep the local backend token and Azure Key Vault token in sync if you rotate the device token.
+
+The pilot resources are grouped in `rg-kasarita-pilot`. The Bicep template is for initial provisioning and requires a public GHCR `containerImage` parameter. It does not represent the active pilot's Key Vault references or public ingress; do not redeploy it to the active pilot as-is.
+
+Azure budget alerts are not a hard spending cap. Until the GHCR switch is complete, the existing Basic registry can still incur charges while idle; log ingestion may also incur charges. To remove the cloud pilot before the credits expire, run:
+
+```powershell
+az group delete --name rg-kasarita-pilot --yes --no-wait
+```
+
+This removes the Azure pilot only; it does not change the local Docker Compose or development setup below.
 
 ## Try the hosted profile locally
 
@@ -25,7 +86,16 @@ The Docker Compose files live here. The app-specific Dockerfiles and `.dockerign
 
 These steps install the web app and backend together on the computer that will host Kasarita.
 
-1. Install Docker Desktop and start it. On Linux, install Docker Engine and the Docker Compose plugin.
+### Apps to install first
+
+- **Docker Desktop** on Windows or macOS. It includes Docker Engine and Docker Compose; start it and wait until the engine is running. On Linux, install Docker Engine and the Docker Compose plugin instead.
+- **Git** if you plan to clone the repository. You can skip Git if you copy the complete repository or download it as a ZIP.
+- **A web browser** to open Kasarita at `http://localhost:8080`.
+- **`cloudflared` (optional)** on the Docker host if you want to use the Quick Tunnel instructions below to reach Kasarita from outside your local network. It is not needed for local or LAN-only use. See [Cloudflare Tunnel setup](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/).
+
+You do not need to install Python or Node.js on the host for the Docker setup; the images provide the backend and frontend runtimes.
+
+1. Start Docker Desktop. On Linux, make sure Docker Engine is running.
 2. Clone or copy the complete Kasarita repository onto that computer. The repository root must contain `backend`, `frontend`, and `deployment`.
 3. Open PowerShell in the repository root and create the environment files:
 
