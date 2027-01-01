@@ -75,3 +75,9 @@ To save a transcript, hold the ESP32 button and say **“Save this as a voice no
 Task and reminder commands accept spoken dates such as "today", "tomorrow", "on Thursday", or "due on November 10". Calendar dates are resolved using Asia/Manila and stored as `YYYY-MM-DD`; a month/day without a year uses the next occurrence, and a weekday always means the next occurrence (not today).
 
 For example, say "Add task: Finish the report due on November 10" or "Remind me to call Mom on Thursday". Task dates can also be normalized through `PATCH /tasks/{task_id}` by setting `due_date`.
+
+## Conversational task, reminder, and analytics queries
+
+The assistant can search tasks by subject, title or notes text, due date, status, priority, and overdue state, and can sort or limit results. Reminder requests can be narrowed by title, date, and pending/completed/overdue status; for example, ask "Which reminders do I have tomorrow?" or "Mark the water plants reminder done." If a reminder match is ambiguous, the assistant asks which one; deleting a reminder always requires confirmation.
+
+Voice-note requests can include words from the transcript or a date. Analytics answers stay scoped to the requested area: study-time questions use study-session statistics, task questions use task counts, and XP, streaks, quests, or achievements are only included when requested. Ask explicitly for an overall profile to receive the full overview. Spoken reminder dates and times use Asia/Manila and omit raw timezone offsets.

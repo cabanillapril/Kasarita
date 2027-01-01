@@ -117,6 +117,7 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 pending_task_deletions: dict[str, dict[str, Any]] = {}
+pending_reminder_actions: dict[str, dict[str, Any]] = {}
 pending_study_sessions: dict[str, dict[str, int]] = {}
 pending_voice_notes: set[str] = set()
 pending_http_voice_metrics: dict[str, dict[str, Any]] = {}
@@ -573,6 +574,7 @@ def clear_device_session(
 
     user_id = session["user"]["id"]
     pending_task_deletions.pop(user_id, None)
+    pending_reminder_actions.pop(user_id, None)
     pending_study_sessions.pop(user_id, None)
     pending_voice_notes.discard(user_id)
     return session
@@ -613,6 +615,7 @@ def active_device_user(
     if expired_session:
         user_id = expired_session["user"]["id"]
         pending_task_deletions.pop(user_id, None)
+        pending_reminder_actions.pop(user_id, None)
         pending_study_sessions.pop(user_id, None)
         pending_voice_notes.discard(user_id)
         return None
@@ -1106,13 +1109,14 @@ def _format_tool_result(tool_name: str, arguments: dict[str, Any], result: Any) 
         return "I saved that voice note. You can open Voice Notes in the web app."
     if tool_name == "get_voice_notes":
         if not result:
-            return "You do not have any saved voice notes yet."
+            return "I couldn't find any voice notes matching that request."
         notes = [
-            str(note.get("transcript") or "").strip()[:300]
-            for note in result
+            str(note.get("transcript") or "").strip()[:180]
+            for note in result[:3]
             if str(note.get("transcript") or "").strip()
         ]
-        return "Your recent voice notes are: " + "; ".join(notes) + "."
+        more = f" I found {len(result)} matching notes." if len(result) > len(notes) else ""
+        return "Your matching voice notes are: " + "; ".join(notes) + "." + more
     if tool_name == "get_top_priority_task":
         if not result:
             return "You have no incomplete tasks to prioritize."
@@ -1168,19 +1172,77 @@ def _format_tool_result(tool_name: str, arguments: dict[str, Any], result: Any) 
             + quest_text
             + session_text
         )
+    if tool_name == "get_progress_summary":
+        scope = result["scope"]
+        if scope == "level":
+            return f"You are Level {result['level']}."
+        if scope == "xp":
+            return f"You have {result['xp']} XP, and need {result['xp_to_next_level']} more to reach the next level."
+        if scope == "streak":
+            return f"Your study streak is {result['streak']} days."
+        if scope == "quests":
+            quests = result["quests"]
+            if not quests:
+                return "You don't have any active quests right now."
+            return "Your current quests are " + "; ".join(
+                f"{quest['title']}, {quest['progress']} of {quest['target']}"
+                for quest in quests[:3]
+            ) + "."
+        achievements = result["achievements"]
+        return (
+            "You've unlocked " + ", ".join(achievements[:3]) + "."
+            if achievements else "You haven't unlocked any achievements yet."
+        )
     if tool_name == "create_reminder":
         remind_at = format_calendar_date(result.get("remind_at"))
         return f"I created a reminder for {result['title']}" + (f" on {remind_at}." if remind_at else ".")
     if tool_name == "complete_reminder":
-        return "I marked that reminder as done."
+        return f"I marked {result.get('title', 'that reminder')} as done."
     if tool_name == "delete_reminder":
-        return "I deleted that reminder."
+        return f"I deleted {result.get('title', 'that reminder')}."
     if tool_name in {"get_tasks", "get_schedule"}:
         items = result if isinstance(result, list) else []
         if not items:
-            return "You do not have any saved items right now."
-        labels = [str(item.get("title", "Untitled")) for item in items[:5]]
-        return f"You have {len(items)} saved items: {', '.join(labels)}."
+            return "You don't have any reminders right now." if tool_name == "get_schedule" else "You don't have any tasks right now."
+        if tool_name == "get_schedule":
+            labels = []
+            for item in items[:5]:
+                title = str(item.get("title") or "Untitled reminder")
+                remind_at = mcp_module.format_calendar_datetime(item.get("remind_at"))
+                labels.append(f"{title}, {remind_at}" if remind_at else title)
+            more = f" I found {len(items)} reminders." if len(items) > len(labels) else ""
+            return "Your reminders are: " + "; ".join(labels) + "." + more
+        labels = [
+            f"{item.get('title', 'Untitled task')}"
+            + (
+                f", due {format_calendar_date(str(item['due_date'])[:10])}"
+                if item.get("due_date") else ""
+            )
+            for item in items[:5]
+        ]
+        more = f" I found {len(items)} tasks." if len(items) > len(labels) else ""
+        return "Your tasks are: " + "; ".join(labels) + "." + more
+    if tool_name == "search_reminders":
+        if not result:
+            filters = []
+            if arguments.get("query"):
+                filters.append(f"about {arguments['query']}")
+            if arguments.get("date_from") and arguments.get("date_to") == arguments.get("date_from"):
+                filters.append(f"for {mcp_module.format_calendar_datetime(arguments['date_from'])}")
+            elif arguments.get("date_from") or arguments.get("date_to"):
+                filters.append("in that date range")
+            status = arguments.get("status")
+            if status and status not in {"all", "pending"}:
+                filters.append(f"that are {status}")
+            qualifier = " " + " ".join(filters) if filters else ""
+            return f"I couldn't find any reminders{qualifier}."
+        labels = []
+        for item in result[:5]:
+            title = str(item.get("title") or "Untitled reminder")
+            remind_at = mcp_module.format_calendar_datetime(item.get("remind_at"))
+            labels.append(f"{title}, {remind_at}" if remind_at else title)
+        more = f" I found {len(result)} reminders." if len(result) > len(labels) else ""
+        return "Your matching reminders are: " + "; ".join(labels) + "." + more
     if tool_name == "search_tasks":
         if not result:
             filters = []
@@ -1204,7 +1266,7 @@ def _format_tool_result(tool_name: str, arguments: dict[str, Any], result: Any) 
             "completed": "completed",
         }
         labels = []
-        for task in result[:10]:
+        for task in result[:5]:
             details = [
                 f"{task.get('priority', 'medium')} priority",
                 status_labels.get(str(task.get("status", "pending")).casefold(), "to do"),
@@ -1230,9 +1292,24 @@ def _format_tool_result(tool_name: str, arguments: dict[str, Any], result: Any) 
         return "Tasks due soon: " + "; ".join(labels) + "."
     if tool_name == "get_study_stats":
         period_names = {"today": "today", "week": "this week", "all_time": "in total"}
+        subject_text = f" for {result['subject']}" if result.get("subject") else ""
         return (
             f"You studied {result['total_minutes']} minutes across "
-            f"{result['session_count']} completed sessions {period_names[result['period']]}."
+            f"{result['session_count']} completed sessions {period_names[result['period']]}{subject_text}."
+        )
+    if tool_name == "get_task_stats":
+        period_names = {"today": "today", "week": "this week", "all_time": "in total"}
+        subject_text = f" for {result['subject']}" if result.get("subject") else ""
+        if arguments.get("overdue_only"):
+            return f"You have {result['total']} overdue tasks{subject_text}."
+        status = arguments.get("status")
+        if status:
+            status_label = {"pending": "to-do", "in_progress": "in-progress"}.get(status, status)
+            return f"You have {result['total']} {status_label} tasks{subject_text} {period_names[result['period']]}."
+        return (
+            f"{result['total']} tasks{subject_text} {period_names[result['period']]}; "
+            f"{result['completed']} completed, {result['active']} active, and "
+            f"{result['overdue']} overdue."
         )
     if tool_name == "start_study_session":
         return f"I started a {result['duration_minutes']}-minute study session for {result['subject_name']}."
@@ -1292,6 +1369,7 @@ def _handle_tool_call(
     user_id: str,
     source: str,
     confirm_delete: bool = False,
+    confirm_delete_reminder: bool = False,
 ) -> dict[str, Any]:
     try:
         result = call_tool(
@@ -1299,6 +1377,7 @@ def _handle_tool_call(
             arguments,
             user_id,
             confirm_delete=confirm_delete,
+            confirm_delete_reminder=confirm_delete_reminder,
             source=source,
             strict_subject=True,
         )
@@ -1322,6 +1401,34 @@ def _handle_tool_call(
                 "task_ids": [task["id"] for task in error.candidates],
             }
         return {"status": "needs_clarification", "answer": str(error), "tool": tool_name}
+    except mcp_module.DeleteReminderConfirmationRequired as error:
+        reminder = error.reminder
+        pending_reminder_actions[user_id] = {
+            "mode": "confirm",
+            "action": "delete_reminder",
+            "reminder_id": reminder["id"],
+            "title": reminder.get("title", "this reminder"),
+        }
+        return {
+            "status": "needs_confirmation",
+            "answer": f"Are you sure you want to delete {reminder.get('title', 'this reminder')}? Please say yes or no.",
+            "tool": tool_name,
+        }
+    except mcp_module.AmbiguousReminderError as error:
+        pending_reminder_actions[user_id] = {
+            "mode": "choose",
+            "action": tool_name,
+            "reminder_ids": [reminder["id"] for reminder in error.candidates],
+        }
+        labels = ", ".join(
+            reminder.get("title", "Untitled reminder")
+            for reminder in error.candidates[:4]
+        )
+        return {
+            "status": "needs_clarification",
+            "answer": f"I found more than one matching reminder: {labels}. Which one do you mean?",
+            "tool": tool_name,
+        }
     except (TypeError, ValueError, sqlite3.Error) as error:
         if isinstance(error, sqlite3.Error):
             logger.error(
@@ -1359,6 +1466,67 @@ def _study_subject_clarification(user_id: str, duration_minutes: int) -> dict[st
     }
 
 
+def _run_reminder_action(
+    action: str,
+    reminder: dict[str, Any],
+    user_id: str,
+    source: str,
+    *,
+    confirm_delete: bool = False,
+) -> dict[str, Any]:
+    return _handle_tool_call(
+        action,
+        {"reminder_id": reminder["id"]},
+        user_id,
+        source,
+        confirm_delete_reminder=confirm_delete,
+    )
+
+
+def _resolve_reminder_action(
+    action: str,
+    target: str,
+    user_id: str,
+    source: str,
+) -> dict[str, Any]:
+    if not target:
+        pending_reminder_actions[user_id] = {"mode": "target", "action": action}
+        action_text = "mark as done" if action == "complete_reminder" else "delete"
+        return {
+            "status": "needs_clarification",
+            "answer": f"Which reminder should I {action_text}? Tell me its title.",
+            "tool": action,
+        }
+    candidates = mcp_module.resolve_reminder_candidates(
+        target,
+        user_id,
+        pending_only=action == "complete_reminder",
+    )
+    if len(candidates) == 1:
+        return _run_reminder_action(action, candidates[0], user_id, source)
+    if len(candidates) > 1:
+        pending_reminder_actions[user_id] = {
+            "mode": "choose",
+            "action": action,
+            "reminder_ids": [reminder["id"] for reminder in candidates],
+        }
+        labels = ", ".join(
+            reminder.get("title", "Untitled reminder")
+            for reminder in candidates[:4]
+        )
+        return {
+            "status": "needs_clarification",
+            "answer": f"I found more than one matching reminder: {labels}. Which one do you mean?",
+            "tool": action,
+        }
+    pending_reminder_actions[user_id] = {"mode": "target", "action": action}
+    return {
+        "status": "needs_clarification",
+        "answer": "I couldn't find that reminder. Tell me its title, or say cancel.",
+        "tool": action,
+    }
+
+
 async def route_conversation_message(
     text: str,
     user_id: str,
@@ -1367,6 +1535,72 @@ async def route_conversation_message(
     on_ai_text: Optional[Callable[[str], Awaitable[None]]] = None,
     timings: Optional[dict[str, int]] = None,
 ) -> dict[str, Any]:
+    pending_reminder = pending_reminder_actions.get(user_id)
+    if pending_reminder:
+        mode = pending_reminder.get("mode")
+        if mode == "confirm":
+            confirmation = _confirmation_value(text)
+            if confirmation is not None:
+                pending_reminder_actions.pop(user_id, None)
+                if not confirmation:
+                    return {"status": "cancelled", "answer": "Okay, I kept the reminder."}
+                return _handle_tool_call(
+                    "delete_reminder",
+                    {"reminder_id": pending_reminder["reminder_id"]},
+                    user_id,
+                    source,
+                    confirm_delete_reminder=True,
+                )
+            pending_reminder_actions.pop(user_id, None)
+        elif mode == "target":
+            normalized = text.strip().casefold().strip(".,!? ")
+            if normalized in {"cancel", "never mind", "nevermind", "no"}:
+                pending_reminder_actions.pop(user_id, None)
+                return {"status": "cancelled", "answer": "Okay, I won't change a reminder."}
+            target = text.strip()
+            parsed_action = mcp_module.parse_reminder_action_request(text)
+            action = pending_reminder["action"]
+            if parsed_action and parsed_action[1]:
+                action, target = parsed_action
+            pending_reminder_actions.pop(user_id, None)
+            return _resolve_reminder_action(action, target, user_id, source)
+        elif mode == "choose":
+            normalized = text.strip().casefold().strip(".,!? ")
+            if normalized in {"cancel", "never mind", "nevermind", "no"}:
+                pending_reminder_actions.pop(user_id, None)
+                return {"status": "cancelled", "answer": "Okay, I won't change a reminder."}
+            candidates = [
+                reminder
+                for reminder in mcp_module.resolve_reminder_candidates(text, user_id)
+                if reminder["id"] in pending_reminder["reminder_ids"]
+            ]
+            if normalized in {"first", "the first one", "number one", "one"}:
+                candidates = mcp_module.resolve_reminder_candidates(
+                    pending_reminder["reminder_ids"][0],
+                    user_id,
+                )
+            elif normalized in {"second", "the second one", "number two", "two"} and len(pending_reminder["reminder_ids"]) > 1:
+                candidates = mcp_module.resolve_reminder_candidates(
+                    pending_reminder["reminder_ids"][1],
+                    user_id,
+                )
+            if len(candidates) == 1:
+                pending_reminder_actions.pop(user_id, None)
+                return _run_reminder_action(
+                    pending_reminder["action"],
+                    candidates[0],
+                    user_id,
+                    source,
+                )
+            if candidates:
+                labels = ", ".join(item.get("title", "Untitled reminder") for item in candidates[:4])
+                return {
+                    "status": "needs_clarification",
+                    "answer": f"That still matches more than one reminder: {labels}. Please be more specific.",
+                    "tool": pending_reminder["action"],
+                }
+            pending_reminder_actions.pop(user_id, None)
+
     pending = pending_task_deletions.get(user_id)
     if pending and pending.get("mode") == "confirm":
         confirmation = _confirmation_value(text)
@@ -1447,6 +1681,13 @@ async def route_conversation_message(
                 "tool": "delete_task",
             }
         pending_task_deletions.pop(user_id, None)
+
+    reminder_action = mcp_module.parse_reminder_action_request(text)
+    if reminder_action is not None:
+        action, target = reminder_action
+        response = _resolve_reminder_action(action, target, user_id, source)
+        _remember_turn(session_id, user_id, text, response["answer"])
+        return response
 
     is_voice_note_request, voice_note_text = _parse_voice_note_request(text)
     if user_id in pending_voice_notes:
@@ -1569,6 +1810,12 @@ async def route_conversation_message(
         _remember_turn(session_id, user_id, text, response["answer"])
         return response
 
+    if mcp_module.is_general_analytics_request(text):
+        return {
+            "status": "needs_clarification",
+            "answer": "Which would you like to review: study time, tasks, XP, streaks, or quests?",
+        }
+
     api_key = os.getenv("OPENAI_API_KEY")
     if api_key:
         base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
@@ -1584,11 +1831,18 @@ async def route_conversation_message(
             "A task can be created only after an explicit request to add/create/schedule it; "
             "'I need to understand recursion' is not a task request. "
             "Use list_subjects to choose an existing subject; never create or guess subjects. "
-            "Use get_user_overview for questions about stored levels, XP, streaks, study summaries, or app-data context. "
-            "Use search_tasks when the user filters tasks by subject, date, overdue status, priority, or task status; "
+            "Use get_progress_summary for only the explicitly requested level, XP, streak, quests, or achievements. "
+            "Use get_user_overview only when the user explicitly asks for a full profile or complete overview. "
+            "For broad analytics or progress requests, ask whether they mean study time, tasks, XP, streaks, or quests. "
+            "Use get_study_stats only for study time and get_task_stats only for task counts; apply any requested period or subject filter. "
+            "Use search_tasks when the user filters tasks by subject, title or notes text, due-date range, overdue status, priority, or task status; "
             "never list all tasks when a filter was requested. "
             "Use get_top_priority_task when asked what task matters most or what to work on first. "
-            "Use get_voice_notes to retrieve saved notes. Save voice-note text only after an explicit save request. "
+            "Use get_voice_notes to search saved voice notes by requested words or date. "
+            "Use search_reminders for reminders filtered by title, date, or status; use get_schedule only for an explicit request to list all reminders. "
+            "Mark only one uniquely matched reminder as done. Always confirm with the user before deleting a reminder. "
+            "Use human-readable local dates and times, and do not read timezone offsets or raw timestamp strings aloud. "
+            "Save voice-note text only after an explicit save request. "
             "If a task search matches multiple tasks, ask which one. Never delete until the user confirms in a later turn."
         )
         messages = [{"role": "system", "content": instructions}]
@@ -2185,7 +2439,12 @@ def mark_reminder_done(reminder_id: str, request: Request):
 def remove_reminder(reminder_id: str, request: Request):
     user = current_user(request)
     try:
-        call_tool("delete_reminder", {"reminder_id": reminder_id}, user["id"])
+        call_tool(
+            "delete_reminder",
+            {"reminder_id": reminder_id},
+            user["id"],
+            confirm_delete_reminder=True,
+        )
     except (TypeError, ValueError) as error:
         return {"status": "error", "error": str(error)}
     return {"status": "ok", "reminder_id": reminder_id}
