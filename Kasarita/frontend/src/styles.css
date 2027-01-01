@@ -671,6 +671,7 @@ main.main-content {
 
 .xp-details {
   flex: 1;
+  min-width: 0;
 }
 
 .xp-header {
@@ -1496,6 +1497,7 @@ main.main-content {
 
 .settings-section {
   padding: 1.75rem;
+  min-width: 0;
 }
 
 .settings-controls-grid {
@@ -1559,8 +1561,17 @@ main.main-content {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 1rem;
   padding: 0.85rem 0;
   border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.setting-row > div:first-child {
+  min-width: 0;
+}
+
+.setting-row > div:last-child {
+  min-width: 0;
 }
 
 .setting-row:last-child {
@@ -2226,6 +2237,42 @@ main.main-content {
     padding: 1.25rem;
   }
 
+  .xp-banner .xp-details {
+    width: 100%;
+  }
+
+  .xp-banner .xp-header {
+    flex-wrap: wrap;
+    gap: 0.35rem 0.75rem;
+  }
+
+  .xp-banner-full {
+    min-width: 0;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 1.25rem;
+    padding: 1.25rem;
+  }
+
+  .xp-banner-full > div:nth-child(2) {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .xp-banner-full > div:nth-child(2) > div:nth-child(2) {
+    overflow-wrap: anywhere;
+  }
+
+  .xp-banner-stats {
+    flex-wrap: wrap;
+    gap: 0.9rem 1.25rem !important;
+  }
+
+  .xp-banner-stats > div {
+    flex: 1 1 76px;
+    min-width: 76px;
+  }
+
   .glass-card {
     padding: 1.15rem;
   }
@@ -2271,6 +2318,98 @@ main.main-content {
 
   .page-subtitle {
     font-size: 0.85rem;
+  }
+
+  .chat-page-actions {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .chat-page .page-header .chat-page-actions button {
+    width: auto;
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .chat-page .page-header [data-tour="chat-clear-memory"] {
+    white-space: nowrap;
+  }
+
+  .settings-section {
+    padding: 1rem;
+  }
+
+  .settings-section > h3 {
+    gap: 0.45rem;
+    margin-bottom: 1rem !important;
+    overflow-wrap: anywhere;
+  }
+
+  .settings-controls-grid {
+    gap: 1rem;
+  }
+
+  .settings-control-group .setting-row {
+    flex-wrap: wrap;
+  }
+
+  .settings-control-group .setting-row > div:first-child {
+    flex: 1 1 100%;
+  }
+
+  .settings-control-group .setting-row > div:last-child {
+    display: flex;
+    flex: 1 1 100%;
+    justify-content: flex-end;
+  }
+
+  .setting-row {
+    align-items: flex-start;
+    gap: 0.75rem;
+  }
+
+  .setting-row > div:first-child {
+    flex: 1 1 auto;
+  }
+
+  .setting-row > div:last-child {
+    flex: 0 1 46%;
+  }
+
+  .setting-row select {
+    max-width: 100%;
+  }
+
+  .profile-picture-setting {
+    align-items: flex-start;
+    gap: 0.85rem;
+  }
+
+  .settings-section [style*="font-family: monospace"] {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .settings-section form[style*="flex-wrap: wrap"] {
+    align-items: stretch;
+  }
+
+  .settings-section form[style*="flex-wrap: wrap"] .btn {
+    flex: 1 1 auto;
+  }
+
+  .settings-subject-form {
+    flex-wrap: wrap;
+  }
+
+  .settings-subject-form .chat-input {
+    flex: 1 1 170px;
+    min-width: 0;
+  }
+
+  .settings-about-tech {
+    flex-wrap: wrap;
+    gap: 0.5rem 1rem !important;
   }
 }
 
@@ -2860,6 +2999,16 @@ main.main-content {
 
   .walkthrough-navigation {
     justify-content: space-between;
+  }
+
+  .walkthrough-launcher.walkthrough-launcher-chat {
+    bottom: calc(5rem + env(safe-area-inset-bottom));
+  }
+}
+
+@media (max-width: 360px) {
+  .chat-container {
+    height: calc(100vh - 240px);
   }
 }
 

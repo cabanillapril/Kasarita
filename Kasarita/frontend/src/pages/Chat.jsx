@@ -35,7 +35,7 @@ export default function Chat() {
             Converse with Kasarita
           </p>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+        <div className="chat-page-actions" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
           <button
             type="button"
             onClick={() => setVoiceNotesOpen(true)}
@@ -114,7 +114,7 @@ export default function Chat() {
         <div className="chat-capability-note" role="note">
           <Info size={15} aria-hidden="true" />
           <span>
-            Kasarita generates text replies only. Image generation isn’t available.
+            Kasarita generates text replies only and may make mistakes because it’s an AI. Image generation isn’t available.
           </span>
         </div>
 

@@ -150,7 +150,11 @@ export default function App() {
         />
       )}
       {!tour && (
-        <button className="walkthrough-launcher" onClick={startPageTour} aria-label="Tour this page">
+        <button
+          className={`walkthrough-launcher${route === 'chat' ? ' walkthrough-launcher-chat' : ''}`}
+          onClick={startPageTour}
+          aria-label="Tour this page"
+        >
           <span className="walkthrough-launcher-icon" aria-hidden="true">?</span>
           <span className="walkthrough-launcher-label">Tour this page</span>
         </button>

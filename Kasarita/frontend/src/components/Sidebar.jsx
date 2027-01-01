@@ -1,4 +1,5 @@
 import React, { useState } from 'react'
+import { createPortal } from 'react-dom'
 import { LayoutDashboard, MessageSquare, CheckSquare, Timer, Award, BarChart3, Settings, LogOut, X } from 'lucide-react'
 import { useApp } from '../context/store.jsx'
 import Modal from './Modal.jsx'
@@ -95,13 +96,16 @@ export default function Sidebar({ open, onClose }) {
         </button>
       </div>
       {confirmLogout && (
-        <Modal title="Sign out?" onClose={() => setConfirmLogout(false)}>
-          <p className="confirm-copy">Are you sure you want to sign out of Kasarita?</p>
-          <div className="confirm-actions">
-            <button className="btn btn-ghost" onClick={() => setConfirmLogout(false)}>Cancel</button>
-            <button className="btn btn-accent" onClick={logout}>Sign out</button>
-          </div>
-        </Modal>
+        createPortal(
+          <Modal title="Sign out?" onClose={() => setConfirmLogout(false)}>
+            <p className="confirm-copy">Are you sure you want to sign out of Kasarita?</p>
+            <div className="confirm-actions">
+              <button className="btn btn-ghost" onClick={() => setConfirmLogout(false)}>Cancel</button>
+              <button className="btn btn-accent" onClick={logout}>Sign out</button>
+            </div>
+          </Modal>,
+          document.body
+        )
       )}
     </aside>
   )

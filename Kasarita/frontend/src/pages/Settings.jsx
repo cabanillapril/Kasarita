@@ -734,7 +734,7 @@ export default function Settings() {
             </div>
           ))}
         </div>
-        <form onSubmit={addSubject} style={{ display: 'flex', gap: '0.75rem', marginTop: '1rem' }}>
+        <form className="settings-subject-form" onSubmit={addSubject} style={{ display: 'flex', gap: '0.75rem', marginTop: '1rem' }}>
           <input
             className="chat-input"
             aria-label="New subject name"
@@ -829,7 +829,7 @@ export default function Settings() {
         <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>
           MCP-enabled ESP32-S3 voice-driven student productivity system.
         </div>
-        <div style={{ display: 'flex', justifyContent: 'center', gap: '1.5rem', marginTop: '1rem', fontSize: '0.8rem', color: 'var(--text-dim)' }}>
+        <div className="settings-about-tech" style={{ display: 'flex', justifyContent: 'center', gap: '1.5rem', marginTop: '1rem', fontSize: '0.8rem', color: 'var(--text-dim)' }}>
           <span>ESP32-S3 Firmware</span>
           <span>·</span>
           <span>FastAPI Backend</span>

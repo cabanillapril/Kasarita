@@ -105,7 +105,7 @@ export default function Progress() {
               style={{ width: `${(currentLevelXp / xpToNextLevel) * 100}%` }}
             />
           </div>
-          <div style={{ display: 'flex', gap: '2rem', marginTop: '1rem' }}>
+          <div className="xp-banner-stats" style={{ display: 'flex', gap: '2rem', marginTop: '1rem' }}>
             <div>
               <div style={{ fontWeight: '800', fontSize: '1.3rem', color: 'var(--accent-white)' }}>{streak}</div>
               <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Day Streak</div>
