@@ -689,7 +689,7 @@ def test_reminder_lists_hide_past_items_and_continue_in_three_item_pages(tmp_pat
     assert "Completed reminder" not in reply
     assert "one more" in reply
 
-    second_page = client.post("/chat", json={"text": "continue"})
+    second_page = client.post("/chat", json={"text": "yes"})
     assert second_page.status_code == 200
     assert reminders[3]["title"] in second_page.json()["reply"]
 
@@ -879,6 +879,86 @@ def test_task_creation_extracts_subject_suffix(tmp_path, monkeypatch):
     assert task["title"] == "Study machine learning"
     assert task["subject"] == "Math"
     assert task["due_date"] == (mcp.manila_today() + timedelta(days=1)).isoformat()
+
+
+def test_task_creation_extracts_subject_priority_and_named_title(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+    mcp.create_subject("student-1", "Intermediate Programming")
+
+    first = client.post(
+        "/chat",
+        json={
+            "text": (
+                "add task under intermediate programming due on sunday with low priority. "
+                "the name of the task is study recursion"
+            )
+        },
+    )
+    second = client.post(
+        "/chat",
+        json={
+            "text": (
+                "add task study recursion due on January 4 under the subject "
+                "intermediate programming with high priority"
+            )
+        },
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert "existing subject" not in first.json()["reply"].casefold()
+    assert "existing subject" not in second.json()["reply"].casefold()
+    tasks = mcp.get_tasks("student-1")
+    low_priority = next(task for task in tasks if task["priority"] == "low")
+    high_priority = next(task for task in tasks if task["priority"] == "high")
+    assert low_priority["title"] == "Study recursion"
+    assert low_priority["subject"] == "Intermediate Programming"
+    assert low_priority["due_date"] == mcp.resolve_calendar_date("sunday")
+    assert high_priority["title"] == "Study recursion"
+    assert high_priority["subject"] == "Intermediate Programming"
+    assert high_priority["due_date"] == mcp.resolve_calendar_date("January 4")
+
+
+def test_completed_task_and_reminder_lists_only_speak_titles_and_accept_yes(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+    today = mcp.manila_today()
+    for index in range(4):
+        mcp.create_task(
+            f"Completed task {index}",
+            due_date=(today + timedelta(days=index)).isoformat(),
+            status="completed",
+            user_id="student-1",
+        )
+
+    tasks = client.post("/chat", json={"text": "what are my completed tasks"})
+    assert tasks.status_code == 200
+    assert all(f"Completed task {index}" in tasks.json()["reply"] for index in range(3))
+    assert ", completed" not in tasks.json()["reply"]
+    assert "due " not in tasks.json()["reply"]
+    task_page_two = client.post("/chat", json={"text": "yes"})
+    assert task_page_two.status_code == 200
+    assert "Completed task 3" in task_page_two.json()["reply"]
+    assert "use the Kasarita web app" not in task_page_two.json()["reply"]
+
+    reminders = []
+    for index in range(4):
+        reminder = mcp.create_reminder(
+            f"Completed reminder {index}",
+            (today + timedelta(days=index)).isoformat(),
+            "student-1",
+        )
+        reminders.append(reminder)
+        mcp.complete_reminder(reminder["id"], "student-1")
+
+    listed = client.post("/chat", json={"text": "what are my done reminders"})
+    assert listed.status_code == 200
+    assert all(item["title"] in listed.json()["reply"] for item in reminders[:3])
+    assert "today" not in listed.json()["reply"].casefold()
+    assert "tomorrow" not in listed.json()["reply"].casefold()
+    reminder_page_two = client.post("/chat", json={"text": "yes"})
+    assert reminder_page_two.status_code == 200
+    assert reminders[3]["title"] in reminder_page_two.json()["reply"]
+    assert "use the Kasarita web app" not in reminder_page_two.json()["reply"]
 
 
 def test_analytics_followup_all_and_multiple_scopes(tmp_path, monkeypatch):

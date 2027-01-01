@@ -4223,16 +4223,43 @@ def interpret_command(text: str) -> Optional[tuple[str, dict[str, Any]]]:
         title = re.sub(r"^(?:a|the)\s+", "", title, flags=re.IGNORECASE)
         title = re.sub(r"^tasks?\s+(?:to\s+)?", "", title, flags=re.IGNORECASE)
         title, due_date = extract_calendar_date(title)
-        subject_match = re.search(r"\s+under\s+(.+)$", title, flags=re.IGNORECASE)
-        subject = None
-        if subject_match:
-            subject = subject_match.group(1).strip(" .,;:!? ")
+        subject_match = re.search(
+            r"\bunder\s+(?:(?:the\s+)?subject\s+)?(?P<subject>.+?)"
+            r"(?=\s+with\s+(?:low|medium|high)\s+priority\b|[.,;!?]|$)",
+            title,
+            flags=re.IGNORECASE,
+        )
+        subject = (
+            subject_match.group("subject").strip(" .,;:!? ")
+            if subject_match else None
+        )
+        named_title = re.search(
+            r"\bname\s+of\s+(?:the\s+)?task\s+is\s+(.+)$",
+            title,
+            flags=re.IGNORECASE,
+        )
+        if named_title:
+            title = named_title.group(1).strip(" .,;:!? ")
+        elif subject_match:
             title = title[:subject_match.start()].strip(" .,;:!? ")
+        priority_match = re.search(
+            r"\b(low|medium|high)[\s-]+priority\b",
+            normalized,
+        )
+        priority = priority_match.group(1) if priority_match else None
+        title = re.sub(
+            r"\b(?:low|medium|high)[\s-]+priority\b",
+            "",
+            title,
+            flags=re.IGNORECASE,
+        ).strip(" .,;:!? ")
         title = _clean_item_title(title)
         if title:
             arguments = {"title": title, "due_date": due_date}
             if subject:
                 arguments["subject"] = subject
+            if priority:
+                arguments["priority"] = priority
             return "create_task", arguments
 
     complete_pattern = (

@@ -1236,26 +1236,40 @@ def _format_tool_result(
             last_list_context[user_id] = {
                 "kind": "reminder" if tool_name == "get_schedule" else "task",
                 "items": items,
-                "offset": 3,
+                "offset": min(3, len(items)),
+                "tool": tool_name,
+                "arguments": dict(arguments),
+                "awaiting_continue": len(items) > 3,
             }
         if tool_name == "get_schedule":
+            completed_listing = arguments.get("status") == "completed"
             labels = []
             for item in items[:3]:
                 title = str(item.get("title") or "Untitled reminder")
-                remind_at = mcp_module.format_calendar_datetime(item.get("remind_at"))
+                remind_at = (
+                    None if completed_listing
+                    else mcp_module.format_calendar_datetime(item.get("remind_at"))
+                )
                 labels.append(f"{title}, {remind_at}" if remind_at else title)
             more = _more_items_text(len(items) - len(labels)) if len(items) > len(labels) else ""
-            return "Your reminders are " + "; ".join(labels) + "." + more
+            prefix = "Your completed reminders are " if completed_listing else "Your reminders are "
+            return prefix + "; ".join(labels) + "." + more
+        completed_listing = arguments.get("status") == "completed"
         labels = [
             f"{item.get('title', 'Untitled task')}"
             + (
-                f", due {format_calendar_date(str(item['due_date'])[:10])}"
-                if item.get("due_date") else ""
+                ""
+                if completed_listing
+                else (
+                    f", due {format_calendar_date(str(item['due_date'])[:10])}"
+                    if item.get("due_date") else ""
+                )
             )
             for item in items[:3]
         ]
         more = _more_items_text(len(items) - len(labels)) if len(items) > len(labels) else ""
-        return "Your tasks are " + "; ".join(labels) + "." + more
+        prefix = "Your completed tasks are " if completed_listing else "Your tasks are "
+        return prefix + "; ".join(labels) + "." + more
     if tool_name == "search_reminders":
         if not result:
             filters = []
@@ -1274,21 +1288,29 @@ def _format_tool_result(
             last_list_context[user_id] = {
                 "kind": "reminder",
                 "items": result,
-                "offset": 3,
+                "offset": min(3, len(result)),
+                "tool": tool_name,
+                "arguments": dict(arguments),
+                "awaiting_continue": len(result) > 3,
             }
         labels = []
+        completed_listing = arguments.get("status") == "completed"
         date_already_mentioned = bool(
             arguments.get("date_from")
             and arguments.get("date_from") == arguments.get("date_to")
         )
         for item in result[:3]:
             title = str(item.get("title") or "Untitled reminder")
-            remind_at = mcp_module.format_calendar_datetime(item.get("remind_at"))
+            remind_at = (
+                None if completed_listing
+                else mcp_module.format_calendar_datetime(item.get("remind_at"))
+            )
             if date_already_mentioned and remind_at:
                 remind_at = remind_at.split(" at ", 1)[1] if " at " in remind_at else None
             labels.append(f"{title}, {remind_at}" if remind_at else title)
         more = _more_items_text(len(result) - len(labels)) if len(result) > len(labels) else ""
-        return "Your reminders are " + "; ".join(labels) + "." + more
+        prefix = "Your completed reminders are " if completed_listing else "Your reminders are "
+        return prefix + "; ".join(labels) + "." + more
     if tool_name == "search_tasks":
         if not result:
             filters = []
@@ -1309,7 +1331,10 @@ def _format_tool_result(
             last_list_context[user_id] = {
                 "kind": "task",
                 "items": result,
-                "offset": 3,
+                "offset": min(3, len(result)),
+                "tool": tool_name,
+                "arguments": dict(arguments),
+                "awaiting_continue": len(result) > 3,
             }
         labels = []
         status_labels = {
@@ -1319,6 +1344,10 @@ def _format_tool_result(
         }
         for task in result[:3]:
             details = []
+            completed_listing = arguments.get("status") == "completed"
+            if completed_listing:
+                labels.append(str(task.get("title", "Untitled task")))
+                continue
             if arguments.get("priority"):
                 details.append(f"{task.get('priority', 'medium')} priority")
             if arguments.get("status"):
@@ -1351,7 +1380,12 @@ def _format_tool_result(
                 + (f", {', '.join(details)}" if details else "")
             )
         more = _more_items_text(len(result) - len(labels)) if len(result) > len(labels) else ""
-        return "Your tasks are " + "; ".join(labels) + "." + more
+        prefix = (
+            "Your completed tasks are "
+            if arguments.get("status") == "completed"
+            else "Your tasks are "
+        )
+        return prefix + "; ".join(labels) + "." + more
     if tool_name == "list_subjects":
         names = [item["name"] for item in result]
         return f"Your active subjects are {', '.join(names)}." if names else "You do not have any active subjects."
@@ -1548,6 +1582,8 @@ def _handle_tool_call(
     confirm_delete: bool = False,
     confirm_delete_reminder: bool = False,
 ) -> dict[str, Any]:
+    if tool_name in {"delete_task", "delete_reminder"}:
+        last_list_context.pop(user_id, None)
     try:
         result = call_tool(
             tool_name,
@@ -1887,10 +1923,20 @@ async def route_conversation_message(
         pending_item_type_choices.pop(user_id, None)
 
     list_context = last_list_context.get(user_id)
-    if list_context and normalized_text in {
+    continue_phrases = {
         "continue", "more", "give them to me", "give me the rest",
         "tell me the rest", "what are the rest", "show the rest",
-    }:
+    }
+    affirmative_continue = normalized_text in {
+        "yes", "yeah", "yep", "sure", "okay", "ok", "go ahead",
+    }
+    if list_context and (
+        normalized_text in continue_phrases
+        or (
+            affirmative_continue
+            and list_context.get("awaiting_continue")
+        )
+    ):
         items = list_context.get("items", [])
         start = int(list_context.get("offset", 0))
         page = items[start:start + 3]
@@ -1898,9 +1944,17 @@ async def route_conversation_message(
             last_list_context.pop(user_id, None)
             return {"status": "answered", "answer": "That's everything I found."}
         list_context["offset"] = start + len(page)
-        tool_name = "get_tasks" if list_context["kind"] == "task" else "search_reminders"
-        answer = _format_tool_result(tool_name, {}, page)
+        tool_name = str(
+            list_context.get("tool")
+            or ("get_tasks" if list_context["kind"] == "task" else "search_reminders")
+        )
+        answer = _format_tool_result(
+            tool_name,
+            list_context.get("arguments", {}),
+            page,
+        )
         if list_context["offset"] < len(items):
+            list_context["awaiting_continue"] = True
             answer += _more_items_text(len(items) - list_context["offset"])
         else:
             last_list_context.pop(user_id, None)
