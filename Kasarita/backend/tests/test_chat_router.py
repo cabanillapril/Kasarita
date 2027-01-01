@@ -23,6 +23,7 @@ def configure_local_database(tmp_path, monkeypatch):
     main.pending_reminder_actions.pop("student-1", None)
     main.pending_task_deletions.pop("student-1", None)
     main.pending_task_completions.pop("student-1", None)
+    main.pending_item_type_choices.pop("student-1", None)
     main.pending_study_sessions.pop("student-1", None)
     main.pending_voice_notes.discard("student-1")
     main.pending_analytics_questions.discard("student-1")
@@ -413,12 +414,12 @@ def test_chat_filters_tasks_by_subject_date_overdue_priority_and_status(tmp_path
         (
             f"What are my tasks for {tomorrow.strftime('%B %d')}?",
             ("Math worksheet", "Math practice"),
-            (f"due {tomorrow.strftime('%B')} {tomorrow.day}",),
+            ("in progress",),
         ),
         (
             "List my high priority tasks for Math due tomorrow.",
             ("Math worksheet",),
-            ("high priority", f"due {tomorrow.strftime('%B')} {tomorrow.day}"),
+            ("high priority",),
         ),
         ("Show my overdue tasks.", ("Biology overdue review",), ("overdue",)),
         ("List my high priority tasks.", ("Math worksheet", "Biology overdue review"), ("high priority",)),
@@ -715,6 +716,121 @@ def test_reminder_action_resolves_first_item_from_last_spoken_list(tmp_path, mon
         item for item in mcp.get_schedule("student-1")
         if item["id"] == first["id"]
     )["status"] == "completed"
+
+
+def test_three_item_lists_do_not_offer_an_empty_next_page(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+    today = mcp.manila_today()
+    for index in range(3):
+        mcp.create_reminder(
+            f"Reminder {index}",
+            (today + timedelta(days=index)).isoformat(),
+            "student-1",
+        )
+
+    listed = client.post("/chat", json={"text": "what are my reminders"})
+
+    assert listed.status_code == 200
+    assert "hear them" not in listed.json()["reply"]
+    continued = client.post("/chat", json={"text": "continue"})
+    assert continued.status_code == 200
+    assert continued.json()["reply"] == "That's everything I found."
+
+
+def test_same_title_task_and_reminder_requires_type_choice(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+    task = mcp.create_task("Submit application", user_id="student-1")
+    reminder = mcp.create_reminder(
+        "Submit application",
+        (mcp.manila_today() + timedelta(days=1)).isoformat(),
+        "student-1",
+    )
+
+    clarification = client.post(
+        "/chat",
+        json={"text": "mark Submit application as done"},
+    )
+    assert clarification.status_code == 200
+    assert "task or the reminder" in clarification.json()["reply"]
+
+    selected = client.post("/chat", json={"text": "reminder"})
+    assert selected.status_code == 200
+    assert selected.json()["reply"] == "I marked Submit application as done."
+    assert next(item for item in mcp.get_tasks("student-1") if item["id"] == task["id"])["status"] == "pending"
+    assert next(item for item in mcp.get_schedule("student-1") if item["id"] == reminder["id"])["status"] == "completed"
+
+
+def test_unqualified_completion_can_mark_a_unique_reminder_done(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+    reminder = mcp.create_reminder(
+        "Attend conference",
+        (mcp.manila_today() + timedelta(days=1)).isoformat(),
+        "student-1",
+    )
+
+    response = client.post(
+        "/chat",
+        json={"text": "I'm done with Attend conference"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["reply"] == "I marked Attend conference as done."
+    assert next(item for item in mcp.get_schedule("student-1") if item["id"] == reminder["id"])["status"] == "completed"
+
+
+def test_new_timer_request_clears_pending_reminder_target(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+    main.pending_reminder_actions["student-1"] = {
+        "mode": "target",
+        "action": "complete_reminder",
+    }
+
+    response = client.post("/chat", json={"text": "start a 25 minute timer"})
+
+    assert response.status_code == 200
+    assert "Which subject" in response.json()["reply"]
+    assert "reminder" not in response.json()["reply"].casefold()
+    assert "student-1" not in main.pending_reminder_actions
+    assert main.pending_study_sessions["student-1"]["duration_minutes"] == 25
+
+
+def test_unmatched_reminder_followup_does_not_reopen_target_prompt(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+    main.pending_reminder_actions["student-1"] = {
+        "mode": "target",
+        "action": "complete_reminder",
+    }
+
+    response = client.post("/chat", json={"text": "qwerty not a reminder title"})
+
+    assert response.status_code == 200
+    assert "manage reminders in the web app" in response.json()["reply"]
+    assert "student-1" not in main.pending_reminder_actions
+
+
+def test_unsupported_request_points_to_web_app_without_ai_unavailable_message(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+
+    response = client.post("/chat", json={"text": "do something unsupported"})
+
+    assert response.status_code == 200
+    assert "use the Kasarita web app" in response.json()["reply"]
+    assert "AI assistant is unavailable" not in response.json()["reply"]
+
+
+def test_date_filtered_task_and_reminder_lists_do_not_repeat_the_date(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+    tomorrow = mcp.manila_today() + timedelta(days=1)
+    mcp.create_task("Finish outline", due_date=tomorrow.isoformat(), user_id="student-1")
+    mcp.create_reminder("Attend meeting", tomorrow.isoformat(), "student-1")
+
+    task_reply = client.post("/chat", json={"text": "what are my tasks tomorrow"}).json()["reply"]
+    reminder_reply = client.post("/chat", json={"text": "what are my reminders tomorrow"}).json()["reply"]
+
+    assert "Finish outline" in task_reply
+    assert "tomorrow" not in task_reply.casefold()
+    assert "Attend meeting" in reminder_reply
+    assert "tomorrow" not in reminder_reply.casefold()
 
 
 def test_natural_task_completion_and_finished_task_listing(tmp_path, monkeypatch):

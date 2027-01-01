@@ -3759,7 +3759,7 @@ def _parse_start_study_session_command(text: str) -> Optional[tuple[str, dict[st
         return None
 
     details = match.group("details")
-    if not re.search(r"\bsession\b", details, flags=re.IGNORECASE):
+    if not re.search(r"\b(?:session|timer)\b", details, flags=re.IGNORECASE):
         return None
 
     duration_match = _STUDY_DURATION_PATTERN.search(details)
@@ -3901,6 +3901,11 @@ def parse_reminder_action_request(text: str) -> Optional[tuple[str, str]]:
             r"^(?:mark|complete|finish|check\s+off)\s+(?:(?:my|the)\s+)?reminder"
             r"(?:\s+(?:called|named|for|about)\s+)?(?P<target>.*?)"
             r"(?:\s+(?:as\s+)?(?:done|complete(?:d)?))?$",
+        ),
+        (
+            "complete_reminder",
+            r"^i(?:['’]m| am)\s+done\s+with\s+(?:(?:my|the)\s+)?reminder"
+            r"(?:\s+(?:called|named|for|about)\s+)?(?P<target>.+)$",
         ),
         (
             "delete_reminder",
