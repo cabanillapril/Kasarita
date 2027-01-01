@@ -22,8 +22,11 @@ def configure_local_database(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-1"})
     main.pending_reminder_actions.pop("student-1", None)
     main.pending_task_deletions.pop("student-1", None)
+    main.pending_task_completions.pop("student-1", None)
     main.pending_study_sessions.pop("student-1", None)
     main.pending_voice_notes.discard("student-1")
+    main.pending_analytics_questions.discard("student-1")
+    main.last_list_context.pop("student-1", None)
 
 
 def test_fallback_phrase_set_pass_rate(monkeypatch, capsys):
@@ -404,12 +407,12 @@ def test_chat_filters_tasks_by_subject_date_overdue_priority_and_status(tmp_path
     queries = (
         (
             "What are my tasks for Math?",
-            ("Math worksheet", "Math practice", "Completed Math notes"),
-            ("high priority", "in progress", "completed"),
+            ("Math worksheet", "Math practice"),
+            ("in progress",),
         ),
         (
             f"What are my tasks for {tomorrow.strftime('%B %d')}?",
-            ("Math worksheet", "Math practice", "Completed Math notes"),
+            ("Math worksheet", "Math practice"),
             (f"due {tomorrow.strftime('%B')} {tomorrow.day}",),
         ),
         (
@@ -417,7 +420,7 @@ def test_chat_filters_tasks_by_subject_date_overdue_priority_and_status(tmp_path
             ("Math worksheet",),
             ("high priority", f"due {tomorrow.strftime('%B')} {tomorrow.day}"),
         ),
-        ("Show my overdue tasks.", ("Biology overdue review",), ("high priority", "to do")),
+        ("Show my overdue tasks.", ("Biology overdue review",), ("overdue",)),
         ("List my high priority tasks.", ("Math worksheet", "Biology overdue review"), ("high priority",)),
         ("List my medium priority tasks.", ("Math practice",), ("medium priority",)),
         ("Show my to-do tasks.", ("Math worksheet", "Biology overdue review"), ("to do",)),
@@ -632,6 +635,169 @@ def test_general_analytics_request_asks_for_a_specific_scope(tmp_path, monkeypat
 
     assert response.status_code == 200
     assert "study time, tasks, XP, streaks, or quests" in response.json()["reply"]
+
+
+def test_task_lists_default_to_three_unfinished_items_and_continue(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+    today = mcp.manila_today()
+    tasks = [
+        mcp.create_task(
+            f"Task {index}",
+            due_date=(today + timedelta(days=index)).isoformat(),
+            user_id="student-1",
+        )
+        for index in range(1, 5)
+    ]
+    mcp.create_task("Completed task", status="completed", user_id="student-1")
+
+    first_page = client.post("/chat", json={"text": "what are my tasks"})
+    assert first_page.status_code == 200
+    reply = first_page.json()["reply"]
+    assert all(task["title"] in reply for task in tasks[:3])
+    assert tasks[3]["title"] not in reply
+    assert "Completed task" not in reply
+    assert "one more" in reply
+
+    second_page = client.post("/chat", json={"text": "give them to me"})
+    assert second_page.status_code == 200
+    assert tasks[3]["title"] in second_page.json()["reply"]
+    assert "Completed task" not in second_page.json()["reply"]
+
+
+def test_reminder_lists_hide_past_items_and_continue_in_three_item_pages(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+    today = mcp.manila_today()
+    mcp.create_reminder("Yesterday reminder", (today - timedelta(days=1)).isoformat(), "student-1")
+    reminders = [
+        mcp.create_reminder(
+            f"Upcoming {index}",
+            (today + timedelta(days=index)).isoformat(),
+            "student-1",
+        )
+        for index in range(4)
+    ]
+    completed = mcp.create_reminder("Completed reminder", today.isoformat(), "student-1")
+    mcp.complete_reminder(completed["id"], "student-1")
+
+    first_page = client.post("/chat", json={"text": "what are my reminders"})
+    assert first_page.status_code == 200
+    reply = first_page.json()["reply"]
+    assert all(item["title"] in reply for item in reminders[:3])
+    assert reminders[3]["title"] not in reply
+    assert "Yesterday reminder" not in reply
+    assert "Completed reminder" not in reply
+    assert "one more" in reply
+
+    second_page = client.post("/chat", json={"text": "continue"})
+    assert second_page.status_code == 200
+    assert reminders[3]["title"] in second_page.json()["reply"]
+
+
+def test_reminder_action_resolves_first_item_from_last_spoken_list(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+    today = mcp.manila_today()
+    first = mcp.create_reminder("Submit assignment", today.isoformat(), "student-1")
+    mcp.create_reminder(
+        "Prepare presentation",
+        (today + timedelta(days=1)).isoformat(),
+        "student-1",
+    )
+
+    listed = client.post("/chat", json={"text": "what are my reminders"})
+    assert listed.status_code == 200
+    assert "Submit assignment" in listed.json()["reply"]
+
+    completed = client.post("/chat", json={"text": "mark the first one done"})
+
+    assert completed.status_code == 200
+    assert completed.json()["reply"] == "I marked Submit assignment as done."
+    assert next(
+        item for item in mcp.get_schedule("student-1")
+        if item["id"] == first["id"]
+    )["status"] == "completed"
+
+
+def test_natural_task_completion_and_finished_task_listing(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+    target = mcp.create_task("Study mathematics", user_id="student-1")
+    finished = [
+        mcp.create_task(f"Finished {index}", status="completed", user_id="student-1")
+        for index in range(4)
+    ]
+
+    completed = client.post("/chat", json={"text": "mark study mathematics as done"})
+    assert completed.status_code == 200
+    assert completed.json()["reply"] == "I marked Study mathematics as done."
+    assert next(item for item in mcp.get_tasks("student-1") if item["id"] == target["id"])["status"] == "completed"
+
+    second_target = mcp.create_task("Read networking notes", user_id="student-1")
+    natural_completion = client.post(
+        "/chat",
+        json={"text": "I'm done with Read networking notes"},
+    )
+    assert natural_completion.status_code == 200
+    assert "Read networking notes as done" in natural_completion.json()["reply"]
+    assert next(
+        item for item in mcp.get_tasks("student-1")
+        if item["id"] == second_target["id"]
+    )["status"] == "completed"
+
+    listed = client.post("/chat", json={"text": "what are my finished tasks"})
+    assert listed.status_code == 200
+    assert all(item["title"] in listed.json()["reply"] for item in finished[:3])
+    assert finished[3]["title"] not in listed.json()["reply"]
+    assert "tasks in total" not in listed.json()["reply"]
+
+
+def test_task_creation_extracts_subject_suffix(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+
+    response = client.post(
+        "/chat",
+        json={"text": "create task study machine learning due tomorrow under math"},
+    )
+
+    assert response.status_code == 200
+    assert "Which existing subject" not in response.json()["reply"]
+    task = mcp.get_tasks("student-1")[0]
+    assert task["title"] == "Study machine learning"
+    assert task["subject"] == "Math"
+    assert task["due_date"] == (mcp.manila_today() + timedelta(days=1)).isoformat()
+
+
+def test_analytics_followup_all_and_multiple_scopes(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+    mcp._award_xp_event("student-1", "legacy", "combined-analytics", 250)
+    mcp._save_gamification_state(
+        "student-1",
+        {
+            "streak": 2,
+            "last_study_date": mcp.manila_today().isoformat(),
+            "achievements": mcp._default_gamification_state()["achievements"],
+            "quests": [
+                {"id": "q-test", "title": "Finish a lesson", "progress": 1, "target": 2},
+            ],
+        },
+    )
+
+    clarification = client.post("/chat", json={"text": "what are my stats"})
+    assert clarification.status_code == 200
+    assert "Which would you like to review" in clarification.json()["reply"]
+
+    all_stats = client.post("/chat", json={"text": "all"})
+    assert all_stats.status_code == 200
+    assert "studied" in all_stats.json()["reply"]
+    assert "tasks" in all_stats.json()["reply"]
+    assert "XP" in all_stats.json()["reply"]
+    assert "streak" in all_stats.json()["reply"]
+    assert "quest" in all_stats.json()["reply"]
+
+    multiple = client.post("/chat", json={"text": "streak and quests"})
+    assert multiple.status_code == 200
+    assert "streak" in multiple.json()["reply"]
+    assert "current quests are" in multiple.json()["reply"]
+    assert "Complete 2 tasks today" in multiple.json()["reply"]
+    assert "XP" not in multiple.json()["reply"]
 
 
 def test_study_stats_use_saved_manila_week_data(tmp_path, monkeypatch):

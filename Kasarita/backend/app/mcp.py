@@ -2027,13 +2027,15 @@ TOOL_SCHEMAS = [
         "priority": {"type": ["string", "null"], "enum": ["low", "medium", "high", None]},
         "notes": _NULLABLE_STRING,
     }, ["title", "subject", "due_date", "priority", "notes"]),
-    _tool_schema("get_tasks", "List the authenticated user's tasks.", {}, []),
+    _tool_schema("get_tasks", "List tasks, defaulting to unfinished tasks only. Use status all only when the user explicitly asks for all tasks.", {
+        "status": {"type": "string", "enum": ["active", "pending", "in_progress", "completed", "all"]},
+    }, ["status"]),
     _tool_schema("search_tasks", "Search tasks by subject, title or notes text, exact due date, due-date range, overdue state, priority, or status. Sort by due_date, priority, created_at, or title; return at most 50.", {
         "subject": _NULLABLE_STRING,
         "due_date": _NULLABLE_STRING,
         "overdue": {"type": ["boolean", "null"]},
         "priority": {"type": ["string", "null"], "enum": ["low", "medium", "high", None]},
-        "status": {"type": ["string", "null"], "enum": ["pending", "in_progress", "completed", None]},
+        "status": {"type": ["string", "null"], "enum": ["active", "pending", "in_progress", "completed", "all", None]},
         "query": _NULLABLE_STRING,
         "due_date_from": _NULLABLE_STRING,
         "due_date_to": _NULLABLE_STRING,
@@ -2066,12 +2068,12 @@ TOOL_SCHEMAS = [
         "title": {"type": "string"},
         "remind_at": _NULLABLE_STRING,
     }, ["title", "remind_at"]),
-    _tool_schema("get_schedule", "List all reminders only when the user explicitly asks to see all of them.", {}, []),
-    _tool_schema("search_reminders", "Find reminders by title, date range, or pending/completed/overdue status. Sort by remind_at, title, or created_at and limit results.", {
+    _tool_schema("get_schedule", "List upcoming reminders, excluding past and completed reminders.", {}, []),
+    _tool_schema("search_reminders", "Find reminders by title, date range, or status. Defaults to upcoming reminders and can include completed, overdue, or all reminders when explicitly requested.", {
         "query": _NULLABLE_STRING,
         "date_from": _NULLABLE_STRING,
         "date_to": _NULLABLE_STRING,
-        "status": {"type": ["string", "null"], "enum": ["pending", "completed", "overdue", "all", None]},
+        "status": {"type": ["string", "null"], "enum": ["upcoming", "pending", "completed", "overdue", "all", None]},
         "sort_by": {"type": "string", "enum": ["remind_at", "title", "created_at"]},
         "sort_order": {"type": "string", "enum": ["asc", "desc"]},
         "limit": {"type": "integer"},
@@ -2533,6 +2535,48 @@ def get_tasks(user_id: Optional[str] = None) -> list[dict[str, Any]]:
     return tasks
 
 
+def list_tasks_tool(
+    user_id: Optional[str] = None,
+    status: str = "active",
+) -> list[dict[str, Any]]:
+    if user_id is None and use_supabase():
+        raise ValueError("Sign in to access your saved tasks.")
+    if status not in {"active", "pending", "in_progress", "completed", "all"}:
+        raise ValueError("Task list status must be active, pending, in_progress, completed, or all.")
+    today = manila_today()
+    priority_rank = {"high": 0, "medium": 1, "low": 2}
+    tasks = []
+    for task in get_tasks(user_id):
+        task_status = normalize_task_status(str(task.get("status", "pending")))
+        if status == "active" and task_status == "completed":
+            continue
+        if status in {"pending", "in_progress", "completed"} and task_status != status:
+            continue
+        tasks.append(task)
+
+    def sort_key(task: dict[str, Any]) -> tuple[int, str, int, str]:
+        task_status = normalize_task_status(str(task.get("status", "pending")))
+        due_date = str(task.get("due_date") or "")[:10]
+        try:
+            parsed_due_date = date.fromisoformat(due_date)
+        except ValueError:
+            parsed_due_date = date.max
+        overdue_rank = (
+            0
+            if task_status != "completed" and parsed_due_date < today
+            else 1
+        )
+        return (
+            overdue_rank,
+            parsed_due_date.isoformat(),
+            priority_rank[normalize_task_priority(task.get("priority"))],
+            str(task.get("title") or "").casefold(),
+        )
+
+    tasks.sort(key=sort_key)
+    return tasks
+
+
 def get_top_priority_task(user_id: Optional[str] = None) -> Optional[dict[str, Any]]:
     if user_id is None and use_supabase():
         raise ValueError("Sign in to access your saved tasks.")
@@ -2595,7 +2639,11 @@ def search_tasks(
         normalized_priority = priority.strip().casefold()
         if normalized_priority not in TASK_PRIORITIES:
             raise ValueError("Task priority must be low, medium, or high.")
-    normalized_status = normalize_task_status(status) if status else None
+    normalized_status = None
+    if status:
+        normalized_status = status.strip().casefold()
+        if normalized_status not in {"active", "all"}:
+            normalized_status = normalize_task_status(normalized_status)
     subject_name = subject.strip().casefold() if subject else None
     text_query = query.strip().casefold() if query else None
     if sort_by not in {"due_date", "priority", "created_at", "title"}:
@@ -2625,7 +2673,9 @@ def search_tasks(
                 continue
         if normalized_priority and normalize_task_priority(task.get("priority")) != normalized_priority:
             continue
-        if normalized_status and task_status != normalized_status:
+        if normalized_status in {None, "active"} and task_status == "completed":
+            continue
+        if normalized_status not in {None, "active", "all"} and task_status != normalized_status:
             continue
         if text_query and text_query not in (
             f"{task.get('title', '')} {task.get('notes', '')}".casefold()
@@ -2655,6 +2705,10 @@ def search_tasks(
 
     matches.sort(key=sort_key, reverse=sort_order == "desc")
     return matches[:limit]
+
+
+def list_upcoming_reminders(user_id: Optional[str] = None) -> list[dict[str, Any]]:
+    return search_reminders(user_id=user_id, status="pending", limit=50)
 
 
 def get_user_overview(user_id: Optional[str] = None) -> dict[str, Any]:
@@ -3045,8 +3099,8 @@ def search_reminders(
     if first_date and last_date and first_date > last_date:
         raise ValueError("Start date must be on or before end date.")
     normalized_status = status.strip().casefold() if status else None
-    if normalized_status not in {None, "all", "pending", "completed", "overdue"}:
-        raise ValueError("Reminder status must be pending, completed, overdue, or all.")
+    if normalized_status not in {None, "all", "upcoming", "pending", "completed", "overdue"}:
+        raise ValueError("Reminder status must be upcoming, pending, completed, overdue, or all.")
     if sort_by not in {"remind_at", "title", "created_at"}:
         raise ValueError("Reminder sort field must be remind_at, title, or created_at.")
     if sort_order not in {"asc", "desc"}:
@@ -3070,12 +3124,15 @@ def search_reminders(
                     reminder_date = manila_today(_parse_timestamp(str(reminder_at)))
             except (TypeError, ValueError):
                 reminder_date = None
-        if normalized_status == "pending" and reminder_status == "completed":
+        if normalized_status in {"upcoming", "pending"} and reminder_status == "completed":
             continue
         if normalized_status == "completed" and reminder_status != "completed":
             continue
         if normalized_status == "overdue":
             if reminder_status == "completed" or reminder_date is None or reminder_date >= today:
+                continue
+        if normalized_status in {"upcoming", "pending"}:
+            if reminder_status == "completed" or reminder_date is None or reminder_date < today:
                 continue
         if text_query and text_query not in str(reminder.get("title") or "").casefold():
             continue
@@ -3315,7 +3372,7 @@ def resume_study_session_tool(user_id: str, source: str = "web") -> dict[str, An
 
 TOOL_HANDLERS = {
     "create_task": create_task,
-    "get_tasks": get_tasks,
+    "get_tasks": list_tasks_tool,
     "search_tasks": search_tasks,
     "get_top_priority_task": get_top_priority_task,
     "get_user_overview": get_user_overview,
@@ -3326,7 +3383,7 @@ TOOL_HANDLERS = {
     "update_task": update_task,
     "delete_task": delete_task,
     "create_reminder": create_reminder,
-    "get_schedule": get_schedule,
+    "get_schedule": list_upcoming_reminders,
     "search_reminders": search_reminders,
     "complete_reminder": complete_reminder,
     "delete_reminder": delete_reminder,
@@ -3539,6 +3596,7 @@ def call_tool(
             "sort_order": "asc",
             "limit": 20,
         },
+        "get_tasks": {"status": "active"},
         "search_reminders": {
             "query": None,
             "date_from": None,
@@ -3763,7 +3821,7 @@ def parse_task_search_request(text: str) -> Optional[dict[str, Any]]:
         "due_date": due_date,
         "overdue": True if re.search(r"\boverdue\b", normalized) else None,
         "priority": None,
-        "status": None,
+        "status": "all" if re.search(r"\ball\b", normalized) else None,
     }
     query_match = re.search(
         r"\b(?:tasks?\s+(?:about|mentioning|containing)|notes?\s+(?:about|mentioning|containing))\s+(.+)$",
@@ -3780,7 +3838,7 @@ def parse_task_search_request(text: str) -> Optional[dict[str, Any]]:
     status_patterns = (
         (r"\b(?:to[\s-]*do|todo|pending)\b", "pending"),
         (r"\bin[\s-]+progress\b", "in_progress"),
-        (r"\b(?:completed|done)\b", "completed"),
+        (r"\b(?:completed|done|finished)\b", "completed"),
     )
     for pattern, task_status in status_patterns:
         if re.search(pattern, normalized):
@@ -3803,6 +3861,24 @@ def parse_task_search_request(text: str) -> Optional[dict[str, Any]]:
             filters["subject"] = subject_text
 
     return filters if any(value is not None for value in filters.values()) else None
+
+
+def parse_task_completion_request(text: str) -> Optional[str]:
+    cleaned = text.strip().strip(".,;:!? ")
+    patterns = (
+        r"^(?:please\s+)?(?:mark|complete|finish|check\s+off)\s+"
+        r"(?:(?:my|the)\s+)?(?:task\s+)?(?P<target>.+?)"
+        r"(?:\s+(?:as\s+)?(?:done|complete(?:d)?|finished))?$",
+        r"^(?:i(?:['’]m| am)\s+done\s+with)\s+(?:(?:my|the)\s+)?"
+        r"(?:task\s+)?(?P<target>.+)$",
+    )
+    for pattern in patterns:
+        match = re.fullmatch(pattern, cleaned, flags=re.IGNORECASE)
+        if match:
+            target = match.group("target").strip(" .,;:!? ")
+            target = re.sub(r"\s+(?:as\s+)?(?:done|complete(?:d)?|finished)$", "", target, flags=re.IGNORECASE)
+            return target
+    return None
 
 
 def parse_reminder_action_request(text: str) -> Optional[tuple[str, str]]:
@@ -3886,7 +3962,7 @@ def parse_reminder_search_request(text: str) -> Optional[dict[str, Any]]:
         )
         if query_match:
             query = query_match.group(1).strip(" .,;:!? ")
-    if target_date is None and query is None and status in {"pending"} and "all" not in normalized:
+    if target_date is None and query is None and status == "pending":
         return None
 
     return {
@@ -3896,7 +3972,7 @@ def parse_reminder_search_request(text: str) -> Optional[dict[str, Any]]:
         "status": status,
         "sort_by": "remind_at",
         "sort_order": "asc",
-        "limit": 10,
+        "limit": 50,
     }
 
 
@@ -4020,6 +4096,10 @@ def interpret_command(text: str) -> Optional[tuple[str, dict[str, Any]]]:
     if reminder_search is not None:
         return "search_reminders", reminder_search
 
+    completion_target = parse_task_completion_request(cleaned)
+    if completion_target is not None:
+        return "complete_task", {"task_id": completion_target}
+
     task_search = parse_task_search_request(cleaned)
     if task_search is not None:
         return "search_tasks", task_search
@@ -4138,9 +4218,17 @@ def interpret_command(text: str) -> Optional[tuple[str, dict[str, Any]]]:
         title = re.sub(r"^(?:a|the)\s+", "", title, flags=re.IGNORECASE)
         title = re.sub(r"^tasks?\s+(?:to\s+)?", "", title, flags=re.IGNORECASE)
         title, due_date = extract_calendar_date(title)
+        subject_match = re.search(r"\s+under\s+(.+)$", title, flags=re.IGNORECASE)
+        subject = None
+        if subject_match:
+            subject = subject_match.group(1).strip(" .,;:!? ")
+            title = title[:subject_match.start()].strip(" .,;:!? ")
         title = _clean_item_title(title)
         if title:
-            return "create_task", {"title": title, "due_date": due_date}
+            arguments = {"title": title, "due_date": due_date}
+            if subject:
+                arguments["subject"] = subject
+            return "create_task", arguments
 
     complete_pattern = (
         r"^(can\s+you\s+|could\s+you\s+|please\s+)?"
@@ -4164,7 +4252,7 @@ def interpret_command(text: str) -> Optional[tuple[str, dict[str, Any]]]:
         return "get_tasks", {}
 
     if (
-        clean_no_punc in {"show my schedule", "show my reminders", "what is my schedule", "show schedule", "list schedule", "view schedule"}
+        clean_no_punc in {"show my schedule", "show my reminders", "what is my schedule", "what are my reminders", "show schedule", "list schedule", "view schedule"}
         or re.match(r"^(can\s+you\s+|could\s+you\s+|please\s+)?(show|list|view|check|get|display)\s+(my\s+)?(schedule|reminders)$", clean_no_punc)
     ):
         return "get_schedule", {}

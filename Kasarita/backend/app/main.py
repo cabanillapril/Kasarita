@@ -82,14 +82,14 @@ TTS_SAMPLE_RATE = 16000
 PIPER_LENGTH_SCALES = {"slow": 1.15, "fast": 0.85}
 
 SYSTEM_PROMPT = (
-    "You are Kasarita, a friendly, warm, and concise AI study companion and voice assistant for students. "
-    "Guidelines: "
-    "1. Speak naturally in conversational, friendly English. "
-    "2. Keep your answers brief and punchy, usually in 1 to 3 short sentences. Avoid long lectures or essays. "
-    "3. NEVER use markdown symbols, asterisks (*), hashtags (#), dashes (-), bullet points, numbered lists, backticks, or robotic formatting. "
-    "4. Your response will be read aloud by Text-To-Speech (TTS), so make every word sound natural when spoken out loud. "
-    "5. Maintain context from previous turns in our conversation. "
-    "6. Finish every response with complete sentences and natural punctuation; never stop mid-sentence."
+    "You are Kasarita, a friendly study companion on a small voice device. Your words are spoken aloud. "
+    "Be warm, natural, and brief, usually one to three sentences. Vary your wording. Use plain speech, "
+    "with no markdown, lists, symbols, or raw timestamps. Say dates naturally, such as today, tomorrow, "
+    "or January sixth. Use tools for all saved task, reminder, note, and statistics data; never invent it. "
+    "Default tasks to unfinished and reminders to upcoming. Mention no more than three matching items at a time, "
+    "then offer to continue. Resolve follow-ups from conversation context when unambiguous. Complete tasks when "
+    "the user says they are done, and ask which item only when multiple items match. Confirm before deleting. "
+    "Report success only after the tool succeeds, and explain tool failures plainly."
 )
 
 
@@ -117,7 +117,10 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 pending_task_deletions: dict[str, dict[str, Any]] = {}
+pending_task_completions: dict[str, dict[str, Any]] = {}
 pending_reminder_actions: dict[str, dict[str, Any]] = {}
+pending_analytics_questions: set[str] = set()
+last_list_context: dict[str, dict[str, Any]] = {}
 pending_study_sessions: dict[str, dict[str, int]] = {}
 pending_voice_notes: set[str] = set()
 pending_http_voice_metrics: dict[str, dict[str, Any]] = {}
@@ -574,7 +577,10 @@ def clear_device_session(
 
     user_id = session["user"]["id"]
     pending_task_deletions.pop(user_id, None)
+    pending_task_completions.pop(user_id, None)
     pending_reminder_actions.pop(user_id, None)
+    pending_analytics_questions.discard(user_id)
+    last_list_context.pop(user_id, None)
     pending_study_sessions.pop(user_id, None)
     pending_voice_notes.discard(user_id)
     return session
@@ -615,7 +621,10 @@ def active_device_user(
     if expired_session:
         user_id = expired_session["user"]["id"]
         pending_task_deletions.pop(user_id, None)
+        pending_task_completions.pop(user_id, None)
         pending_reminder_actions.pop(user_id, None)
+        pending_analytics_questions.discard(user_id)
+        last_list_context.pop(user_id, None)
         pending_study_sessions.pop(user_id, None)
         pending_voice_notes.discard(user_id)
         return None
@@ -1095,14 +1104,29 @@ async def text_to_speech(req: TTSRequest, request: Request):
         },
     )
 
-def _format_tool_result(tool_name: str, arguments: dict[str, Any], result: Any) -> str:
+def _more_items_text(count: int) -> str:
+    spoken_counts = {
+        1: "one", 2: "two", 3: "three", 4: "four", 5: "five",
+        6: "six", 7: "seven", 8: "eight", 9: "nine", 10: "ten",
+    }
+    count_text = spoken_counts.get(count, str(count))
+    verb = "is" if count == 1 else "are"
+    return f" There {verb} {count_text} more. Would you like to hear them?"
+
+
+def _format_tool_result(
+    tool_name: str,
+    arguments: dict[str, Any],
+    result: Any,
+    user_id: Optional[str] = None,
+) -> str:
     if tool_name == "create_task":
         title = result["title"]
         due_date = format_calendar_date(result.get("due_date"))
         due_text = f" due {due_date}" if due_date else ""
         return f"I added {title}{due_text} under {result['subject']}."
     if tool_name == "complete_task":
-        return "I marked that task as completed."
+        return f"I marked {result.get('title', 'that task')} as done."
     if tool_name == "delete_task":
         return "I deleted that task."
     if tool_name == "save_voice_note":
@@ -1204,24 +1228,30 @@ def _format_tool_result(tool_name: str, arguments: dict[str, Any], result: Any) 
         items = result if isinstance(result, list) else []
         if not items:
             return "You don't have any reminders right now." if tool_name == "get_schedule" else "You don't have any tasks right now."
+        if user_id:
+            last_list_context[user_id] = {
+                "kind": "reminder" if tool_name == "get_schedule" else "task",
+                "items": items,
+                "offset": 3,
+            }
         if tool_name == "get_schedule":
             labels = []
-            for item in items[:5]:
+            for item in items[:3]:
                 title = str(item.get("title") or "Untitled reminder")
                 remind_at = mcp_module.format_calendar_datetime(item.get("remind_at"))
                 labels.append(f"{title}, {remind_at}" if remind_at else title)
-            more = f" I found {len(items)} reminders." if len(items) > len(labels) else ""
-            return "Your reminders are: " + "; ".join(labels) + "." + more
+            more = _more_items_text(len(items) - len(labels)) if len(items) > len(labels) else ""
+            return "Your reminders are " + "; ".join(labels) + "." + more
         labels = [
             f"{item.get('title', 'Untitled task')}"
             + (
                 f", due {format_calendar_date(str(item['due_date'])[:10])}"
                 if item.get("due_date") else ""
             )
-            for item in items[:5]
+            for item in items[:3]
         ]
-        more = f" I found {len(items)} tasks." if len(items) > len(labels) else ""
-        return "Your tasks are: " + "; ".join(labels) + "." + more
+        more = _more_items_text(len(items) - len(labels)) if len(items) > len(labels) else ""
+        return "Your tasks are " + "; ".join(labels) + "." + more
     if tool_name == "search_reminders":
         if not result:
             filters = []
@@ -1236,13 +1266,19 @@ def _format_tool_result(tool_name: str, arguments: dict[str, Any], result: Any) 
                 filters.append(f"that are {status}")
             qualifier = " " + " ".join(filters) if filters else ""
             return f"I couldn't find any reminders{qualifier}."
+        if user_id:
+            last_list_context[user_id] = {
+                "kind": "reminder",
+                "items": result,
+                "offset": 3,
+            }
         labels = []
-        for item in result[:5]:
+        for item in result[:3]:
             title = str(item.get("title") or "Untitled reminder")
             remind_at = mcp_module.format_calendar_datetime(item.get("remind_at"))
             labels.append(f"{title}, {remind_at}" if remind_at else title)
-        more = f" I found {len(result)} reminders." if len(result) > len(labels) else ""
-        return "Your matching reminders are: " + "; ".join(labels) + "." + more
+        more = _more_items_text(len(result) - len(labels)) if len(result) > len(labels) else ""
+        return "Your reminders are " + "; ".join(labels) + "." + more
     if tool_name == "search_tasks":
         if not result:
             filters = []
@@ -1259,25 +1295,46 @@ def _format_tool_result(tool_name: str, arguments: dict[str, Any], result: Any) 
             qualifier = " " + " ".join(filters) if filters else ""
             return f"I couldn't find any tasks{qualifier}."
 
+        if user_id:
+            last_list_context[user_id] = {
+                "kind": "task",
+                "items": result,
+                "offset": 3,
+            }
+        labels = []
         status_labels = {
             "pending": "to do",
-            "to do": "to do",
             "in_progress": "in progress",
             "completed": "completed",
         }
-        labels = []
-        for task in result[:5]:
-            details = [
-                f"{task.get('priority', 'medium')} priority",
-                status_labels.get(str(task.get("status", "pending")).casefold(), "to do"),
-            ]
-            if task.get("subject"):
-                details.append(str(task["subject"]))
+        for task in result[:3]:
+            details = []
+            if arguments.get("priority"):
+                details.append(f"{task.get('priority', 'medium')} priority")
+            if arguments.get("status"):
+                details.append(
+                    status_labels.get(
+                        str(task.get("status", "pending")).casefold(),
+                        str(task.get("status", "pending")).replace("_", " "),
+                    )
+                )
+            elif str(task.get("status", "pending")).casefold() != "pending":
+                details.append(
+                    status_labels.get(
+                        str(task.get("status")).casefold(),
+                        str(task.get("status")).replace("_", " "),
+                    )
+                )
+            if arguments.get("overdue"):
+                details.append("overdue")
             if task.get("due_date"):
                 details.append(f"due {format_calendar_date(str(task['due_date'])[:10])}")
-            labels.append(f"{task.get('title', 'Untitled task')}, {', '.join(details)}")
-        more = f" And {len(result) - len(labels)} more." if len(result) > len(labels) else ""
-        return f"Found {len(result)} matching tasks: {'; '.join(labels)}.{more}"
+            labels.append(
+                f"{task.get('title', 'Untitled task')}"
+                + (f", {', '.join(details)}" if details else "")
+            )
+        more = _more_items_text(len(result) - len(labels)) if len(result) > len(labels) else ""
+        return "Your tasks are " + "; ".join(labels) + "." + more
     if tool_name == "list_subjects":
         names = [item["name"] for item in result]
         return f"Your active subjects are {', '.join(names)}." if names else "You do not have any active subjects."
@@ -1353,13 +1410,116 @@ def _remember_turn(session_id: str, user_id: str, text: str, answer: str) -> Non
         )
 
 
-def _make_tool_response(tool_name: str, arguments: dict[str, Any], result: Any) -> dict[str, Any]:
-    reply = clean_for_speech(_format_tool_result(tool_name, arguments, result))
+def _make_tool_response(
+    tool_name: str,
+    arguments: dict[str, Any],
+    result: Any,
+    user_id: str,
+) -> dict[str, Any]:
+    reply = clean_for_speech(_format_tool_result(tool_name, arguments, result, user_id))
+    if tool_name not in {"get_tasks", "get_schedule", "search_tasks", "search_reminders"}:
+        last_list_context.pop(user_id, None)
     return {
         "status": "action_completed",
         "answer": reply,
         "tool": tool_name,
         "action": {"tool": tool_name, "result": result},
+    }
+
+
+def _analytics_scopes(text: str, *, pending: bool = False) -> list[str]:
+    normalized = " ".join(text.casefold().split()).strip(".,;:!? ")
+    if not normalized:
+        return []
+    tokens = set(re.findall(r"[a-z]+", normalized))
+    if not pending and tokens & {
+        "create", "add", "mark", "complete", "delete", "finish", "remind",
+        "due", "tomorrow", "yesterday", "today", "under",
+    }:
+        return []
+    categories = {
+        "study_time": {"study", "time", "minutes"},
+        "tasks": {"task", "tasks"},
+        "xp": {"xp", "experience"},
+        "streak": {"streak", "streaks"},
+        "quests": {"quest", "quests"},
+    }
+    matches = [
+        scope for scope, words in categories.items()
+        if tokens & words
+    ]
+    if "all" in tokens and (pending or tokens & {"stats", "statistics", "analytics"}):
+        return list(categories)
+    if not matches:
+        return []
+    allowed = {
+        "study", "time", "minutes", "task", "tasks", "xp", "experience",
+        "streak", "streaks", "quest", "quests", "and", "all", "stats",
+        "statistics", "analytics", "my", "i", "mean", "the", "please",
+        "show", "what", "are", "is", "would", "like", "to", "review",
+        "or", "of",
+    }
+    if pending and not tokens.issubset(allowed):
+        return []
+    if not pending and len(matches) < 2 and not tokens & {"stats", "statistics", "analytics"}:
+        return []
+    return matches
+
+
+def _analytics_response(
+    text: str,
+    user_id: str,
+    source: str,
+    *,
+    pending: bool = False,
+) -> Optional[dict[str, Any]]:
+    scopes = _analytics_scopes(text, pending=pending)
+    if not scopes:
+        return None
+    details: dict[str, Any] = {}
+    for scope in scopes:
+        if scope == "study_time":
+            tool_name, arguments = "get_study_stats", {"period": "all_time"}
+        elif scope == "tasks":
+            tool_name, arguments = "get_task_stats", {"period": "all_time"}
+        elif scope in {"xp", "streak", "quests"}:
+            tool_name, arguments = "get_progress_summary", {"scope": scope}
+        else:
+            continue
+        response = _handle_tool_call(tool_name, arguments, user_id, source)
+        if response["status"] != "action_completed":
+            return response
+        details[scope] = response["action"]["result"]
+    parts = []
+    if "study_time" in details:
+        parts.append(f"You studied {details['study_time']['total_minutes']} minutes in total")
+    if "tasks" in details:
+        task_stats = details["tasks"]
+        parts.append(
+            f"you have {task_stats['total']} tasks, with {task_stats['completed']} completed, "
+            f"{task_stats['active']} active, and {task_stats['overdue']} overdue"
+        )
+    if "xp" in details:
+        parts.append(f"you have {details['xp']['xp']} XP")
+    if "streak" in details:
+        parts.append(f"your study streak is {details['streak']['streak']} days")
+    if "quests" in details:
+        quests = details["quests"]["quests"]
+        quest_text = "; ".join(
+            f"{quest['title']}, {quest['progress']} of {quest['target']}"
+            for quest in quests[:3]
+        )
+        parts.append(
+            f"your current quests are {quest_text}"
+            if quest_text else "you have no active quests"
+        )
+    answer = "; ".join(parts)
+    if answer:
+        answer = answer[0].upper() + answer[1:] + "."
+    return {
+        "status": "action_completed",
+        "answer": clean_for_speech(answer),
+        "tool": "analytics",
     }
 
 
@@ -1381,7 +1541,7 @@ def _handle_tool_call(
             source=source,
             strict_subject=True,
         )
-        return _make_tool_response(tool_name, arguments, result)
+        return _make_tool_response(tool_name, arguments, result, user_id)
     except mcp_module.DeleteConfirmationRequired as error:
         pending_task_deletions[user_id] = {
             "mode": "confirm",
@@ -1527,6 +1687,78 @@ def _resolve_reminder_action(
     }
 
 
+def _context_items_for_user(user_id: str) -> list[dict[str, Any]]:
+    context = last_list_context.get(user_id)
+    if not context or context.get("kind") != "task":
+        return []
+    items = context.get("items", [])
+    page_end = min(int(context.get("offset", 3)), len(items))
+    page_start = max(0, page_end - 3)
+    context["shown_start"] = page_start
+    return items[page_start:page_end]
+
+
+def _task_from_recent_list(user_id: str, selection: str) -> Optional[dict[str, Any]]:
+    items = _context_items_for_user(user_id)
+    normalized = " ".join(selection.casefold().split()).strip(".,!? ")
+    if normalized in {"first", "the first one", "number one", "one"}:
+        return items[0] if items else None
+    if normalized in {"second", "the second one", "number two", "two"}:
+        return items[1] if len(items) > 1 else None
+    if normalized in {"third", "the third one", "number three", "three"}:
+        return items[2] if len(items) > 2 else None
+    if normalized in {"it", "that", "this", "that one", "this one"} and len(items) == 1:
+        return items[0]
+    return None
+
+
+def _reminder_items_for_user(user_id: str) -> list[dict[str, Any]]:
+    context = last_list_context.get(user_id)
+    if not context or context.get("kind") != "reminder":
+        return []
+    items = context.get("items", [])
+    page_end = min(int(context.get("offset", 3)), len(items))
+    page_start = max(0, page_end - 3)
+    context["shown_start"] = page_start
+    return items[page_start:page_end]
+
+
+def _reminder_from_recent_list(user_id: str, selection: str) -> Optional[dict[str, Any]]:
+    items = _reminder_items_for_user(user_id)
+    normalized = " ".join(selection.casefold().split()).strip(".,!? ")
+    if normalized in {"first", "the first one", "number one", "one"}:
+        return items[0] if items else None
+    if normalized in {"second", "the second one", "number two", "two"}:
+        return items[1] if len(items) > 1 else None
+    if normalized in {"third", "the third one", "number three", "three"}:
+        return items[2] if len(items) > 2 else None
+    if normalized in {"it", "that", "this", "that one", "this one"} and len(items) == 1:
+        return items[0]
+    return None
+
+
+def _parse_recent_reminder_action(text: str) -> Optional[tuple[str, str]]:
+    cleaned = text.strip().strip(".,;:!? ").casefold()
+    patterns = (
+        (
+            "complete_reminder",
+            r"^(?:mark|complete|finish|check\s+off)\s+"
+            r"(?P<target>it|that|this|the\s+first\s+one|the\s+second\s+one|the\s+third\s+one)"
+            r"(?:\s+(?:as\s+)?(?:done|complete(?:d)?))?$",
+        ),
+        (
+            "delete_reminder",
+            r"^(?:delete|remove|cancel)\s+"
+            r"(?P<target>it|that|this|the\s+first\s+one|the\s+second\s+one|the\s+third\s+one)$",
+        ),
+    )
+    for action, pattern in patterns:
+        match = re.fullmatch(pattern, cleaned, flags=re.IGNORECASE)
+        if match:
+            return action, match.group("target")
+    return None
+
+
 async def route_conversation_message(
     text: str,
     user_id: str,
@@ -1535,6 +1767,36 @@ async def route_conversation_message(
     on_ai_text: Optional[Callable[[str], Awaitable[None]]] = None,
     timings: Optional[dict[str, int]] = None,
 ) -> dict[str, Any]:
+    normalized_text = " ".join(text.casefold().split()).strip(".,;:!? ")
+    list_context = last_list_context.get(user_id)
+    if list_context and normalized_text in {
+        "continue", "more", "give them to me", "give me the rest",
+        "tell me the rest", "what are the rest", "show the rest",
+    }:
+        items = list_context.get("items", [])
+        start = int(list_context.get("offset", 0))
+        page = items[start:start + 3]
+        if not page:
+            last_list_context.pop(user_id, None)
+            return {"status": "answered", "answer": "That's everything I found."}
+        list_context["offset"] = start + len(page)
+        tool_name = "get_tasks" if list_context["kind"] == "task" else "search_reminders"
+        answer = _format_tool_result(tool_name, {}, page)
+        if list_context["offset"] < len(items):
+            answer += _more_items_text(len(items) - list_context["offset"])
+        else:
+            last_list_context.pop(user_id, None)
+        response = {"status": "action_completed", "answer": clean_for_speech(answer), "tool": tool_name}
+        _remember_turn(session_id, user_id, text, response["answer"])
+        return response
+    if list_context and (
+        mcp_module.parse_task_completion_request(text) is None
+        and mcp_module.parse_task_delete_request(text) is None
+        and _parse_recent_reminder_action(text) is None
+        and mcp_module.parse_reminder_action_request(text) is None
+    ):
+        last_list_context.pop(user_id, None)
+
     pending_reminder = pending_reminder_actions.get(user_id)
     if pending_reminder:
         mode = pending_reminder.get("mode")
@@ -1682,12 +1944,122 @@ async def route_conversation_message(
             }
         pending_task_deletions.pop(user_id, None)
 
+    pending_completion = pending_task_completions.get(user_id)
+    if pending_completion:
+        normalized = normalized_text
+        if normalized in {"cancel", "never mind", "nevermind", "no"}:
+            pending_task_completions.pop(user_id, None)
+            return {"status": "cancelled", "answer": "Okay, I left the task unchanged."}
+        candidates = [
+            task for task in resolve_task_candidates(text, user_id)
+            if task["id"] in pending_completion["task_ids"]
+        ]
+        if normalized in {"first", "the first one", "number one", "one"}:
+            candidates = resolve_task_candidates(pending_completion["task_ids"][0], user_id)
+        elif normalized in {"second", "the second one", "number two", "two"} and len(pending_completion["task_ids"]) > 1:
+            candidates = resolve_task_candidates(pending_completion["task_ids"][1], user_id)
+        if len(candidates) == 1:
+            pending_task_completions.pop(user_id, None)
+            response = _handle_tool_call(
+                "complete_task",
+                {"task_id": candidates[0]["id"]},
+                user_id,
+                source,
+            )
+            _remember_turn(session_id, user_id, text, response["answer"])
+            return response
+        labels = ", ".join(
+            item.get("title", "Untitled task")
+            for item in pending_completion.get("candidates", [])[:3]
+        )
+        return {
+            "status": "needs_clarification",
+            "answer": f"Which task should I mark as done: {labels}?",
+            "tool": "complete_task",
+        }
+
     reminder_action = mcp_module.parse_reminder_action_request(text)
     if reminder_action is not None:
         action, target = reminder_action
         response = _resolve_reminder_action(action, target, user_id, source)
         _remember_turn(session_id, user_id, text, response["answer"])
         return response
+
+    recent_reminder_action = _parse_recent_reminder_action(text)
+    if recent_reminder_action is not None:
+        action, selection = recent_reminder_action
+        selected = _reminder_from_recent_list(user_id, selection)
+        if selected:
+            response = _run_reminder_action(action, selected, user_id, source)
+            _remember_turn(session_id, user_id, text, response["answer"])
+            return response
+        candidates = _reminder_items_for_user(user_id)
+        if candidates:
+            pending_reminder_actions[user_id] = {
+                "mode": "choose",
+                "action": action,
+                "reminder_ids": [item["id"] for item in candidates],
+            }
+            labels = ", ".join(item.get("title", "Untitled reminder") for item in candidates)
+            action_text = "mark as done" if action == "complete_reminder" else "delete"
+            response = {
+                "status": "needs_clarification",
+                "answer": f"Which reminder should I {action_text}: {labels}?",
+                "tool": action,
+            }
+            _remember_turn(session_id, user_id, text, response["answer"])
+            return response
+        return _resolve_reminder_action(action, "", user_id, source)
+
+    completion_target = mcp_module.parse_task_completion_request(text)
+    if completion_target is not None:
+        selected = _task_from_recent_list(user_id, completion_target)
+        if selected:
+            completion_target = str(selected["id"])
+        elif completion_target.casefold() in {
+            "", "it", "that", "this", "that one", "this one",
+            "them", "those", "the first one", "the second one",
+        }:
+            candidates = _context_items_for_user(user_id)
+            if candidates:
+                pending_task_completions[user_id] = {
+                    "task_ids": [item["id"] for item in candidates],
+                    "candidates": candidates,
+                }
+                titles = ", ".join(item.get("title", "Untitled task") for item in candidates)
+                response = {
+                    "status": "needs_clarification",
+                    "answer": f"Which task should I mark as done: {titles}?",
+                    "tool": "complete_task",
+                }
+                _remember_turn(session_id, user_id, text, response["answer"])
+                return response
+            return {
+                "status": "needs_clarification",
+                "answer": "Which task should I mark as done? Tell me its title.",
+                "tool": "complete_task",
+            }
+        response = _handle_tool_call(
+            "complete_task",
+            {"task_id": completion_target},
+            user_id,
+            source,
+        )
+        _remember_turn(session_id, user_id, text, response["answer"])
+        return response
+
+    if user_id in pending_analytics_questions:
+        response = _analytics_response(text, user_id, source, pending=True)
+        if response:
+            pending_analytics_questions.discard(user_id)
+            _remember_turn(session_id, user_id, text, response["answer"])
+            return response
+        pending_analytics_questions.discard(user_id)
+
+    combined_analytics = _analytics_response(text, user_id, source)
+    if combined_analytics:
+        _remember_turn(session_id, user_id, text, combined_analytics["answer"])
+        return combined_analytics
 
     is_voice_note_request, voice_note_text = _parse_voice_note_request(text)
     if user_id in pending_voice_notes:
@@ -1788,6 +2160,9 @@ async def route_conversation_message(
 
     delete_target = mcp_module.parse_task_delete_request(text)
     if delete_target is not None:
+        selected = _task_from_recent_list(user_id, delete_target)
+        if selected:
+            delete_target = str(selected["id"])
         if not delete_target:
             pending_task_deletions[user_id] = {"mode": "target"}
             return {
@@ -1811,6 +2186,7 @@ async def route_conversation_message(
         return response
 
     if mcp_module.is_general_analytics_request(text):
+        pending_analytics_questions.add(user_id)
         return {
             "status": "needs_clarification",
             "answer": "Which would you like to review: study time, tasks, XP, streaks, or quests?",
@@ -1839,7 +2215,11 @@ async def route_conversation_message(
             "never list all tasks when a filter was requested. "
             "Use get_top_priority_task when asked what task matters most or what to work on first. "
             "Use get_voice_notes to search saved voice notes by requested words or date. "
-            "Use search_reminders for reminders filtered by title, date, or status; use get_schedule only for an explicit request to list all reminders. "
+            "Use get_schedule for an ordinary upcoming-reminders list and search_reminders for title, date, or status filters; "
+            "use status all only when all reminders are explicitly requested. "
+            "Default task lists to unfinished tasks and reminder lists to upcoming items. "
+            "Keep spoken lists to three items, then offer to continue. "
+            "When the user asks for multiple analytics scopes, call each relevant statistics tool and combine the results. "
             "Mark only one uniquely matched reminder as done. Always confirm with the user before deleting a reminder. "
             "Use human-readable local dates and times, and do not read timezone offsets or raw timestamp strings aloud. "
             "Save voice-note text only after an explicit save request. "
