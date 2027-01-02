@@ -584,8 +584,12 @@ export default function Settings() {
   }
 
   function clearAllData() {
-    if (!window.confirm('This will clear all local data including tasks, messages, and XP. Are you sure?')) return
-    localStorage.clear()
+    if (!window.confirm(
+      'This clears Kasarita’s browser-local app state (including cached profile, tasks, messages, and study data), theme, and last visited page. Synced account data will not be deleted, and you will need to sign in again. Continue?'
+    )) return
+    localStorage.removeItem('kasarita_state_v3')
+    localStorage.removeItem('kasarita_theme')
+    localStorage.removeItem('kasarita_route')
     window.location.reload()
   }
 
@@ -624,7 +628,7 @@ export default function Settings() {
                 {savingProfileName ? 'Saving...' : 'Save'}
               </button>
             </form>
-            <div style={{ color: 'var(--text-muted)', fontSize: '0.9rem' }}>{user.email}</div>
+            <div className="profile-account-email">{user.email}</div>
             <div className="profile-picture-actions">
               <input
                 ref={profileImageInputRef}
@@ -642,15 +646,6 @@ export default function Settings() {
                 <User size={14} />
                 {processingProfileImage ? 'Processing...' : userData?.profileImage ? 'Change picture' : 'Add picture'}
               </button>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                id="logout-btn"
-                onClick={() => setConfirmLogout(true)}
-                style={{ fontSize: '0.85rem', color: 'var(--accent-rose)' }}
-              >
-                Sign Out
-              </button>
               {userData?.profileImage && (
                 <button
                   type="button"
@@ -664,6 +659,15 @@ export default function Settings() {
                   Remove picture
                 </button>
               )}
+              <button
+                type="button"
+                className="btn btn-ghost"
+                id="logout-btn"
+                onClick={() => setConfirmLogout(true)}
+                style={{ fontSize: '0.85rem', color: 'var(--accent-rose)' }}
+              >
+                Sign Out
+              </button>
             </div>
           </div>
         </div>
@@ -750,7 +754,6 @@ export default function Settings() {
                   id="push-notifications-toggle"
                   checked={pushEnabled}
                   disabled={pushUpdating}
-                  size="large"
                   onChange={(enabled) => (enabled ? enablePushNotifications() : disablePushNotifications())}
                 />
               </div>

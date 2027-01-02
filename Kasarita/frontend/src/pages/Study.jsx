@@ -104,6 +104,7 @@ export default function Study() {
     stopStudySession,
     cancelStudySession,
     subjects: subjectRecords,
+    studySessions,
     userData
   } = useApp()
 
@@ -217,6 +218,11 @@ export default function Study() {
 
   const subjectTime = userData?.gamification?.subjectTime || {}
   const totalMinutes = Object.values(subjectTime).reduce((a, b) => a + b, 0)
+  const completedPomodoroCount = studySessions.filter((session) =>
+    Boolean(session.pomodoro) &&
+    Number(session.duration_minutes) === POMODORO_FOCUS_MINUTES &&
+    Number(session.minutes) >= POMODORO_FOCUS_MINUTES
+  ).length
   const activeSubject = subjects.find((subject) =>
     subject.id === (isIdle ? selectedSubjectId : studyTimer.subjectId)
   ) || subjects[0]
@@ -253,7 +259,7 @@ export default function Study() {
       </div>
 
       {/* Stats Row */}
-      <div className="grid-4" data-tour="study-stats">
+      <div className="grid-4 study-stats-grid" data-tour="study-stats">
         <div className="glass-card stat-mini" style={{ borderColor: 'rgba(139,92,246,0.3)' }}>
           <TrendingUp size={20} color="var(--accent-violet)" />
           <div>
@@ -271,7 +277,7 @@ export default function Study() {
         <div className="glass-card stat-mini" style={{ borderColor: 'rgba(139,92,246,0.3)' }}>
           <Target size={20} color="var(--accent-violet)" />
           <div>
-            <div className="stat-val">{Math.floor(totalMinutes / 25)}</div>
+            <div className="stat-val">{completedPomodoroCount}</div>
             <div className="stat-lbl">Pomodoros Done</div>
           </div>
         </div>
@@ -286,7 +292,7 @@ export default function Study() {
 
       <div className="grid-2">
         {/* Timer Panel */}
-        <div className="glass-card" data-tour="study-timer" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '1.5rem', padding: '2.5rem 2rem' }}>
+        <div className="glass-card study-timer-panel" data-tour="study-timer">
           <CircleTimer
             secondsLeft={pomodoroBreak ? breakSecondsLeft : isIdle ? activeDuration * 60 : studyTimer.secondsLeft}
             totalSeconds={pomodoroBreak ? pomodoroBreak.minutes * 60 : (isIdle ? activeDuration : studyTimer.durationMinutes) * 60}
@@ -301,7 +307,7 @@ export default function Study() {
           />
 
           {/* Controls */}
-          <div style={{ display: 'flex', gap: '1rem', alignItems: 'center' }}>
+          <div className="study-timer-controls">
             {pomodoroBreak ? (
               <button
                 className="btn btn-emerald"
@@ -413,9 +419,9 @@ export default function Study() {
         </div>
 
         {/* Setup Panel */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+        <div className="study-setup-panel">
           {/* Subject Select */}
-          <div className="glass-card">
+          <div className="glass-card study-setup-card">
             <h3 style={{ marginBottom: '1rem', fontSize: '1rem' }}>Choose Subject</h3>
             <div className="subject-grid" data-tour="study-subjects">
               {subjects.map((sub) => (
@@ -435,7 +441,7 @@ export default function Study() {
           </div>
 
           {/* Duration Select */}
-          <div className="glass-card">
+          <div className="glass-card study-setup-card study-duration-card">
             <h3 style={{ marginBottom: '1rem', fontSize: '1rem' }}>Set Duration</h3>
             <div className="duration-grid" data-tour="study-duration">
               {DURATIONS.map((d) => (
@@ -537,14 +543,14 @@ export default function Study() {
             const mins = subjectTime[sub.name] || 0
             const pct = totalMinutes > 0 ? (mins / totalMinutes) * 100 : 0
             return (
-              <div key={sub.name} style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
-                <div style={{ width: '100px', display: 'flex', alignItems: 'center', gap: '0.4rem', color: sub.color, fontSize: '0.85rem', fontWeight: '600', flexShrink: 0 }}>
+              <div key={sub.name} className="study-subject-time-row">
+                <div className="study-subject-time-name" style={{ color: sub.color }}>
                   {sub.name}
                 </div>
-                <div className="xp-progress-bar" style={{ flex: 1, height: '8px' }}>
+                <div className="xp-progress-bar study-subject-time-track">
                   <div className="xp-progress-fill" style={{ width: `${pct}%`, background: sub.gradient }} />
                 </div>
-                <div style={{ width: '50px', textAlign: 'right', fontSize: '0.82rem', color: 'var(--text-muted)', flexShrink: 0 }}>
+                <div className="study-subject-time-value">
                   {mins}m
                 </div>
               </div>

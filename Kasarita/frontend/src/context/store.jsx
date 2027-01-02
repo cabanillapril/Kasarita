@@ -1421,7 +1421,7 @@ export function AppProvider({ children }) {
             }
           })
           if (studyTimerState.activeStudySession?.id === pendingSessionId) {
-            showToast(`Started ${minutes}-minute focus session for ${subject.name}.`)
+            showToast(`Started ${minutes}-minute ${pomodoro ? 'Pomodoro' : 'focus'} session for ${subject.name}.`)
           }
         }
         return true
@@ -1548,7 +1548,12 @@ export function AppProvider({ children }) {
         if (studyTimerState.lastCompletedSession?.id === sessionId) {
           setLastCompletedSession(payload.session)
         }
-        completeStudySession(payload.session.subject_name, payload.session.minutes, persistedId)
+        completeStudySession(
+          payload.session.subject_name,
+          payload.session.minutes,
+          persistedId,
+          Boolean(payload.session.pomodoro)
+        )
         void Promise.all([reloadStudySessions(), reloadProgress()])
         return true
       } catch (error) {
@@ -1601,15 +1606,19 @@ export function AppProvider({ children }) {
     })
   }
 
-  function completeStudySession(subject, minutes, sessionId) {
+  function completeStudySession(subject, minutes, sessionId, pomodoro = false) {
     if (!currentUser) return
     addNotification(
       'study',
-      'Study session complete',
+      pomodoro ? 'Pomodoro complete' : 'Study session complete',
       `${subject} · ${minutes} minutes`,
       sessionId ? `study-session-complete:${sessionId}` : null
     )
-    addMessage('assistant', `Awesome job! You completed a ${minutes}-minute ${subject} study session.`, 'web')
+    addMessage(
+      'assistant',
+      `Awesome job! You completed a ${minutes}-minute ${pomodoro ? 'Pomodoro' : 'study'} session for ${subject}.`,
+      'web'
+    )
   }
 
   async function addSubject(name) {

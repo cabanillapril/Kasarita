@@ -365,6 +365,7 @@ bool appendAudio(
 
 void handleScannedCard(const String& uid)
 {
+    displayNotification("Scanning card", 0);
     String userName;
     const ChipScanResult result = scanChipWithBackend(uid, userName);
     switch (result) {
@@ -400,10 +401,12 @@ void handleScannedCard(const String& uid)
             break;
         case ChipScanResult::UNAUTHORIZED:
             enterState(ERROR);
+            displayNotification("Card not registered", ERROR_STATE_MS);
             playErrorTone();
             break;
         case ChipScanResult::UNAVAILABLE:
             enterState(ERROR);
+            displayNotification("Connection error", ERROR_STATE_MS);
             playErrorTone();
             break;
     }
@@ -423,6 +426,7 @@ void stateMachineUpdate()
             const RfidReadStatus cardStatus = rfidReadUid(uid);
             if (cardStatus == RfidReadStatus::READ_FAILED) {
                 enterState(ERROR);
+                displayNotification("RFID error", ERROR_STATE_MS);
                 playErrorTone();
                 break;
             }

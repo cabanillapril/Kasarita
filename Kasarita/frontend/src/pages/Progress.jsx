@@ -45,12 +45,12 @@ function AchievementCard({ ach }) {
 function XpMilestone({ label, xp, current, color }) {
   const pct = Math.min(100, (current / xp) * 100)
   return (
-    <div className="xp-milestone-row" style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
-      <div style={{ width: '100px', fontSize: '0.82rem', color, fontWeight: '600', flexShrink: 0 }}>{label}</div>
-      <div className="xp-progress-bar xp-milestone-bar" style={{ flex: 1, height: '8px' }}>
+    <div className="xp-milestone-row">
+      <div className="xp-milestone-label" style={{ color }}>{label}</div>
+      <div className="xp-progress-bar xp-milestone-bar">
         <div className="xp-progress-fill" style={{ width: `${pct}%`, background: color }} />
       </div>
-      <div className="xp-milestone-count" style={{ width: '96px', textAlign: 'right', fontSize: '0.8rem', color: 'var(--text-muted)', flexShrink: 0 }}>
+      <div className="xp-milestone-count">
         {current} / {xp}
       </div>
     </div>
@@ -159,7 +159,7 @@ export default function Progress() {
         </div>
 
         {/* Study Analytics */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+        <div className="progress-analytics-stack">
           {/* Subject Breakdown */}
           <div className="glass-card" data-tour="progress-subject-time">
             <h3 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '1.25rem' }}>
@@ -220,13 +220,13 @@ export default function Progress() {
                   <div className={`task-checkbox ${q.completed ? 'checked' : ''}`}>
                     {q.completed && <Check size={16} strokeWidth={3} />}
                   </div>
-                  <div style={{ flex: 1 }}>
+                  <div className="quest-details">
                     <div style={{ fontSize: '0.9rem', color: 'var(--text-main)' }}>{q.title}</div>
                     <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
                       {q.period} · {q.progress}/{q.target}
                     </div>
                   </div>
-                  <span style={{ fontSize: '0.8rem', fontWeight: '700', color: 'var(--accent-violet)' }}>
+                  <span className="quest-reward">
                     +{q.xpReward} XP
                   </span>
                 </div>

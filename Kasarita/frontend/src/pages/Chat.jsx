@@ -122,15 +122,11 @@ export default function Chat() {
                   </div>
                   <button
                     type="button"
-                    className="btn btn-ghost"
+                    className="chat-message-delete"
                     onClick={() => handleDeleteMessage(msg)}
                     disabled={deletingMessageId === msg.id}
                     aria-label={`Delete ${msg.role === 'assistant' ? 'Kasarita' : 'your'} message`}
                     title="Delete message"
-                    style={{
-                      padding: '0.25rem',
-                      color: msg.role === 'user' ? '#fff' : 'var(--text-muted)'
-                    }}
                   >
                     <Trash2 size={14} />
                   </button>
@@ -145,7 +141,7 @@ export default function Chat() {
         <div className="chat-capability-note" role="note">
           <Info size={15} aria-hidden="true" />
           <span>
-            Kasarita generates text replies only and may make mistakes because it’s an AI. Image generation isn’t available.
+            It can make mistakes. Kasarita generates text only and cannot generate images.
           </span>
         </div>
 

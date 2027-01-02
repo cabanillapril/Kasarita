@@ -161,8 +161,13 @@ export default function Dashboard() {
             <h3 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
               <BookOpen size={20} color="var(--accent-indigo)" /> Today's Priority Tasks
             </h3>
-            <button className="btn btn-ghost" style={{ padding: '0.4rem 0.8rem', fontSize: '0.8rem' }} onClick={() => openModal('task')}>
-              + Add Task
+            <button
+              className="icon-btn"
+              onClick={() => openModal('task')}
+              aria-label="Add task"
+              title="Add task"
+            >
+              <Plus size={16} />
             </button>
           </div>
 
