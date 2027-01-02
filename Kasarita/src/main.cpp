@@ -20,9 +20,6 @@ void setup()
     microphoneInit();
     if (!microphoneReady()) {
         setEyeAnimation(EyeAnimation::ERROR);
-        displayNotification("Microphone unavailable", 1800);
-    } else if (!wakeWordDetectionReady()) {
-        displayNotification("Use button to record", 1800);
     }
     rfidInit();
     if (speakerInit()) {
@@ -30,12 +27,19 @@ void setup()
         playTone(880, 180);
     } else {
         setEyeAnimation(EyeAnimation::ERROR);
-        displayNotification("Speaker unavailable", 1800);
     }
 
-    if (initNetwork()) {
+    displayNotification("Connecting", 0);
+
+    bool connected = false;
+    for (int attempt = 1; attempt <= 3 && !connected; ++attempt) {
+        Serial.printf("Connection attempt %d of 3\n", attempt);
+        if (!initNetwork()) {
+            continue;
+        }
         String response;
         if (sendCommandToBackend("boot", response)) {
+            connected = true;
             setEyeAnimation(EyeAnimation::SUCCESS);
             Serial.print("Backend reply: ");
             Serial.println(response);
@@ -43,6 +47,13 @@ void setup()
             Serial.print("Backend error: ");
             Serial.println(response);
         }
+    }
+
+    if (connected) {
+        setIdleStatusText("Tap your card");
+    } else {
+        setEyeAnimation(EyeAnimation::ERROR);
+        displayNotification("Please check your connection", 1500);
     }
 }
 

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react'
-import { BookOpen, Download, FileText, ListTodo, Trash2 } from 'lucide-react'
+import { BookOpen, Download, FileText, ListTodo, Pencil, Save, Trash2, X } from 'lucide-react'
 import { useApp } from '../context/store.jsx'
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000'
@@ -28,6 +28,8 @@ export default function VoiceNotes() {
   const [busy, setBusy] = useState({})
   const [taskSuggestions, setTaskSuggestions] = useState({})
   const [reviewers, setReviewers] = useState({})
+  const [editingNotes, setEditingNotes] = useState({})
+  const [transcriptDrafts, setTranscriptDrafts] = useState({})
 
   const loadNotes = useCallback(async () => {
     setLoading(true)
@@ -107,6 +109,58 @@ export default function VoiceNotes() {
     }
   }
 
+  function startEditingNote(note) {
+    setTranscriptDrafts((current) => ({ ...current, [note.id]: note.transcript }))
+    setEditingNotes((current) => ({ ...current, [note.id]: true }))
+  }
+
+  function cancelEditingNote(note) {
+    setEditingNotes((current) => ({ ...current, [note.id]: false }))
+    setTranscriptDrafts((current) => {
+      const next = { ...current }
+      delete next[note.id]
+      return next
+    })
+  }
+
+  async function saveTranscript(note) {
+    const transcript = String(transcriptDrafts[note.id] || '').trim()
+    if (!transcript) {
+      showToast('A voice note transcript cannot be empty.')
+      return
+    }
+
+    setBusy((current) => ({ ...current, [note.id]: 'save' }))
+    try {
+      const response = await authFetch(`${API_BASE}/voice-notes/${note.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transcript })
+      })
+      const payload = await response.json()
+      if (!response.ok) throw new Error(payload.detail || 'Could not update the voice note.')
+      setNotes((current) => current.map((item) => (
+        item.id === note.id ? payload.note : item
+      )))
+      setTaskSuggestions((current) => {
+        const next = { ...current }
+        delete next[note.id]
+        return next
+      })
+      setReviewers((current) => {
+        const next = { ...current }
+        delete next[note.id]
+        return next
+      })
+      cancelEditingNote(note)
+      showToast('Voice note updated.')
+    } catch (error) {
+      showToast(error.message || 'Could not update the voice note.')
+    } finally {
+      setBusy((current) => ({ ...current, [note.id]: '' }))
+    }
+  }
+
   return (
     <section className="voice-notes-section">
       {loading ? (
@@ -150,20 +204,60 @@ export default function VoiceNotes() {
 
               <details style={{ marginTop: '0.85rem' }} open>
                 <summary style={{ cursor: 'pointer', fontWeight: 600 }}>Transcript</summary>
-                <p style={{ whiteSpace: 'pre-wrap', lineHeight: 1.6 }}>{note.transcript}</p>
+                {editingNotes[note.id] ? (
+                  <div>
+                    <textarea
+                      aria-label="Edit voice note transcript"
+                      value={transcriptDrafts[note.id] || ''}
+                      onChange={(event) => setTranscriptDrafts((current) => ({
+                        ...current,
+                        [note.id]: event.target.value
+                      }))}
+                      rows={6}
+                      style={{ width: '100%', marginTop: '0.75rem', resize: 'vertical' }}
+                    />
+                    <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.5rem' }}>
+                      <button
+                        className="btn btn-primary"
+                        disabled={Boolean(busy[note.id])}
+                        onClick={() => saveTranscript(note)}
+                      >
+                        <Save size={15} /> Save
+                      </button>
+                      <button
+                        className="btn btn-secondary"
+                        disabled={Boolean(busy[note.id])}
+                        onClick={() => cancelEditingNote(note)}
+                      >
+                        <X size={15} /> Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <p style={{ whiteSpace: 'pre-wrap', lineHeight: 1.6 }}>{note.transcript}</p>
+                    <button
+                      className="btn btn-secondary"
+                      disabled={Boolean(busy[note.id])}
+                      onClick={() => startEditingNote(note)}
+                    >
+                      <Pencil size={15} /> Edit transcript
+                    </button>
+                  </>
+                )}
               </details>
 
               <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap', marginTop: '0.75rem' }}>
                 <button
                   className="btn btn-secondary"
-                  disabled={Boolean(busy[note.id])}
+                  disabled={Boolean(busy[note.id]) || Boolean(editingNotes[note.id])}
                   onClick={() => generateTasks(note)}
                 >
                   <ListTodo size={15} /> {busy[note.id] === 'tasks' ? 'Finding tasks...' : 'Extract tasks'}
                 </button>
                 <button
                   className="btn btn-secondary"
-                  disabled={Boolean(busy[note.id])}
+                  disabled={Boolean(busy[note.id]) || Boolean(editingNotes[note.id])}
                   onClick={() => generateReviewer(note)}
                 >
                   <BookOpen size={15} /> {busy[note.id] === 'reviewer' ? 'Making reviewer...' : 'Generate reviewer'}

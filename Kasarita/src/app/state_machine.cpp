@@ -24,7 +24,7 @@ bool handsFreeCapture = false;
 bool deviceSignedIn = false;
 String deviceUserName;
 
-constexpr uint32_t LISTENING_STATE_MS = 600;
+constexpr uint32_t LISTENING_STATE_MS = 0;
 constexpr uint32_t SPEAKING_STATE_MS = 350;
 constexpr uint32_t ERROR_STATE_MS = 1900;
 
@@ -268,7 +268,6 @@ void enterState(State state)
             break;
         case SENDING:
             setEyeAnimation(EyeAnimation::SENDING);
-            displayNotification("Sending...", 1200);
             break;
         case SPEAKING:
             setEyeAnimation(EyeAnimation::SPEAKING);
@@ -303,9 +302,9 @@ void handleVoiceTaskEvents()
             pendingVoiceTask = VoiceTaskKind::SEND_AUDIO;
             enterState(SENDING);
         } else if (voiceTaskResult.kind == VoiceTaskKind::SEND_AUDIO) {
+            setIdleStatusText("");
             if (!voiceTaskResult.uploadSucceeded) {
                 enterState(ERROR);
-                displayNotification("Could not send audio", 1000);
                 Serial.printf(
                     "Voice request failed at step=%s\n",
                     voiceTaskResult.errorStep.isEmpty()
@@ -316,17 +315,10 @@ void handleVoiceTaskEvents()
             } else if (voiceTaskResult.hasAnswer &&
                        !voiceTaskResult.speechSucceeded) {
                 enterState(ERROR);
-                displayNotification("Speech failed", 1000);
                 Serial.print("TTS playback failed: ");
                 Serial.println(voiceTaskResult.error);
                 playErrorTone();
             } else if (!voiceTaskResult.hasAnswer) {
-                displayNotification(
-                    voiceTaskResult.response.isEmpty()
-                        ? "No speech heard"
-                        : voiceTaskResult.response,
-                    1800
-                );
                 playErrorTone();
                 enterState(IDLE);
             } else {
@@ -395,7 +387,8 @@ void handleScannedCard(const String& uid)
             if (current != IDLE) {
                 enterState(IDLE);
             }
-            setEyeAnimation(EyeAnimation::SUCCESS);
+            setEyeAnimation(EyeAnimation::IDLE);
+            displayNotification("Logged out", 1500);
             playCardAcceptedTone();
             break;
         case ChipScanResult::ENROLLMENT_CAPTURED:
@@ -407,12 +400,10 @@ void handleScannedCard(const String& uid)
             break;
         case ChipScanResult::UNAUTHORIZED:
             enterState(ERROR);
-            displayNotification("Card not linked", 1000);
             playErrorTone();
             break;
         case ChipScanResult::UNAVAILABLE:
             enterState(ERROR);
-            displayNotification("Device unavailable", 1000);
             playErrorTone();
             break;
     }
@@ -432,7 +423,6 @@ void stateMachineUpdate()
             const RfidReadStatus cardStatus = rfidReadUid(uid);
             if (cardStatus == RfidReadStatus::READ_FAILED) {
                 enterState(ERROR);
-                displayNotification("Card read failed", 900);
                 playErrorTone();
                 break;
             }
@@ -447,17 +437,14 @@ void stateMachineUpdate()
                 Serial.println("Wake word detected; starting hands-free capture.");
                 if (!beginAudioCapture(true)) {
                     enterState(ERROR);
-                    displayNotification("Recording unavailable", 1000);
                     Serial.println("Could not start hands-free audio capture.");
                     break;
                 }
                 handsFreeCapture = true;
                 enterState(WAKE_DETECTED);
-                displayNotification("Listening...", 1400);
             } else if (buttonIsDown()) {
                 if (!microphoneReady()) {
                     enterState(ERROR);
-                    displayNotification("Microphone unavailable", 1000);
                     break;
                 }
                 consumeWakeWordDetection();
@@ -468,7 +455,7 @@ void stateMachineUpdate()
         }
 
         case WAKE_DETECTED:
-            if (millis() - stateEnteredAt >= 250) {
+            if (millis() - stateEnteredAt >= 0) {
                 enterState(LISTENING);
             }
             break;
@@ -477,7 +464,6 @@ void stateMachineUpdate()
             if (millis() - stateEnteredAt >= LISTENING_STATE_MS) {
                 if (!handsFreeCapture && !beginAudioCapture(false)) {
                     enterState(ERROR);
-                    displayNotification("Recording unavailable", 1000);
                     Serial.println("Could not start push-to-talk audio capture.");
                     break;
                 }
@@ -501,7 +487,6 @@ void stateMachineUpdate()
                 releaseRecordedAudio();
                 Serial.println("Audio capture failed or ended without audio.");
                 enterState(ERROR);
-                displayNotification("Recording failed", 1000);
                 break;
             }
             Serial.printf("Audio capture complete: %u bytes%s\n",
@@ -522,8 +507,6 @@ void stateMachineUpdate()
                 limitReached &&
                 !handsFreeCapture &&
                 buttonIsDown()) {
-                displayNotification("10s limit reached", 900);
-                delay(300);
                 if (buttonIsDown() && !beginAudioCapture(false)) {
                     Serial.println("Could not start another push-to-talk capture segment.");
                     bufferFull = true;
@@ -535,12 +518,10 @@ void stateMachineUpdate()
             if (recordedAudio == nullptr || recordedAudioBytes == 0) {
                 Serial.println("Audio capture failed");
                 enterState(ERROR);
-                displayNotification("Recording failed", 1000);
                 break;
             }
 
             if (bufferFull) {
-                displayNotification("Audio buffer full", 900);
                 pendingVoiceTask = VoiceTaskKind::BUFFER_WARNING;
             } else {
                 pendingVoiceTask = VoiceTaskKind::SEND_AUDIO;
@@ -556,7 +537,6 @@ void stateMachineUpdate()
                 if (task == VoiceTaskKind::NONE) {
                     releaseRecordedAudio();
                     enterState(ERROR);
-                    displayNotification("Voice task unavailable", 1000);
                     Serial.println("Cannot start voice task: no pending operation.");
                     break;
                 }
@@ -569,7 +549,6 @@ void stateMachineUpdate()
                         releaseRecordedAudio();
                         pendingVoiceTask = VoiceTaskKind::NONE;
                         enterState(ERROR);
-                        displayNotification("Voice task unavailable", 1000);
                         Serial.println("Could not start the audio send task.");
                     }
                     break;
@@ -588,6 +567,9 @@ void stateMachineUpdate()
 
         case ERROR:
             if (millis() - stateEnteredAt >= ERROR_STATE_MS) {
+                if (deviceSignedIn) {
+                    setIdleStatusText("");
+                }
                 enterState(IDLE);
             }
             break;

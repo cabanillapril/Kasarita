@@ -15,7 +15,6 @@ client = TestClient(app)
 @pytest.fixture(autouse=True)
 def disable_external_ai_by_default(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setenv("KASARITA_DEVICE_IDLE_TIMEOUT_SECONDS", "300")
 
 
 @pytest.mark.parametrize("model_name", ["small.en", "base.en"])
@@ -263,7 +262,7 @@ def test_running_web_study_session_does_not_block_card_switch(
     mcp.cancel_study_session("student-a", session["id"])
 
 
-def test_device_idle_timeout_expires_independent_of_study_session(
+def test_device_session_persists_until_card_tap(
     tmp_path,
     monkeypatch,
 ):
@@ -273,7 +272,6 @@ def test_device_idle_timeout_expires_independent_of_study_session(
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "device-idle.db"))
     monkeypatch.setenv("KASARITA_DEVICE_TOKEN", "test-device-token")
-    monkeypatch.setenv("KASARITA_DEVICE_IDLE_TIMEOUT_SECONDS", "5")
     monkeypatch.setattr(main, "device_sessions", {})
     mcp.initialize_database()
     subject = mcp.create_subject("student-a", "Math")
@@ -288,11 +286,11 @@ def test_device_idle_timeout_expires_independent_of_study_session(
         "last_activity_at": main.time.time() - 10,
     }
 
-    expired_device = client.get("/study-sessions/open", headers=headers)
+    persisted_device = client.get("/study-sessions/open", headers=headers)
 
-    assert expired_device.status_code == 200
-    assert expired_device.json() == {"session": None, "device_user": None}
-    assert "esp32-s3" not in main.device_sessions
+    assert persisted_device.status_code == 200
+    assert persisted_device.json()["device_user"]["name"] == "Student A"
+    assert "esp32-s3" in main.device_sessions
     assert mcp.get_open_study_session("student-a")["id"] == session["id"]
     mcp.cancel_study_session("student-a", session["id"])
 
@@ -1259,18 +1257,98 @@ def test_voice_note_reviewer_is_generated_from_saved_transcript(tmp_path, monkey
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "voice-note-reviewer.db"))
-    note = save_voice_note("student-1", "Plant cells contain chloroplasts.")
+    note = save_voice_note("student-1", "What is artificial intelligence?")
     monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-1"})
 
-    async def fake_reviewer(saved_note):
-        assert saved_note["transcript"] == note["transcript"]
-        return "Plant Cell Reviewer\nKey idea: Chloroplasts support photosynthesis."
+    async def fake_completion(system_prompt, transcript, max_tokens=1200):
+        assert transcript == note["transcript"]
+        assert "direct question" in system_prompt
+        return "```markdown\n## . Plant Cell Reviewer\n\n- **Key idea:** Chloroplasts support photosynthesis.\n```"
 
-    monkeypatch.setattr(main, "generate_voice_note_reviewer", fake_reviewer)
+    monkeypatch.setattr(main, "_generate_voice_note_content", fake_completion)
     response = client.post(f"/voice-notes/{note['id']}/reviewer")
 
     assert response.status_code == 200
-    assert response.json()["reviewer"].startswith("Plant Cell Reviewer")
+    reviewer = response.json()["reviewer"]
+    assert reviewer.startswith("Plant Cell Reviewer")
+    assert "##" not in reviewer
+    assert "**" not in reviewer
+    assert "```" not in reviewer
+
+
+def test_voice_note_transcript_update_is_user_scoped(tmp_path, monkeypatch):
+    import app.main as main
+    from app.mcp import get_voice_note, save_voice_note
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "voice-note-update.db"))
+    note = save_voice_note("student-1", "Original transcript")
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-1"})
+
+    updated = client.patch(
+        f"/voice-notes/{note['id']}",
+        json={"transcript": "  Updated transcript  "},
+    )
+
+    assert updated.status_code == 200
+    assert updated.json()["note"]["transcript"] == "Updated transcript"
+    assert get_voice_note("student-1", note["id"])["transcript"] == "Updated transcript"
+
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-2"})
+    denied = client.patch(
+        f"/voice-notes/{note['id']}",
+        json={"transcript": "Not allowed"},
+    )
+
+    assert denied.status_code == 404
+
+
+def test_individual_memory_message_delete_is_session_and_user_scoped(tmp_path, monkeypatch):
+    import app.main as main
+    from app.mcp import add_memory_message, get_memory_messages
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "memory-message-delete.db"))
+    message = add_memory_message("student-1", "assistant", "A saved reply", user_id="student-1")
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-1"})
+
+    deleted = client.delete(
+        f"/memory/{message['id']}",
+        params={"session_id": "student-1"},
+    )
+
+    assert deleted.status_code == 200
+    assert get_memory_messages("student-1", user_id="student-1") == []
+
+    other_user_message = add_memory_message(
+        "student-1",
+        "user",
+        "Private question",
+        user_id="student-1",
+    )
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-2"})
+    denied = client.delete(
+        f"/memory/{other_user_message['id']}",
+        params={"session_id": "student-1"},
+    )
+    assert denied.status_code == 404
+    assert len(get_memory_messages("student-1", user_id="student-1")) == 1
+
+    local_message = add_memory_message("local-session", "assistant", "Local reply")
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "local-user"})
+    wrong_session = client.delete(
+        f"/memory/{local_message['id']}",
+        params={"session_id": "another-session"},
+    )
+    assert wrong_session.status_code == 404
+
+    deleted_local_message = client.delete(
+        f"/memory/{local_message['id']}",
+        params={"session_id": "local-session"},
+    )
+    assert deleted_local_message.status_code == 200
 
 def test_audio_endpoint_returns_ai_answer(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")

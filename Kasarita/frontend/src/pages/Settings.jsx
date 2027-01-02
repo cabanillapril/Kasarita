@@ -126,7 +126,6 @@ export default function Settings() {
   const [speakerVolumeError, setSpeakerVolumeError] = useState('')
   const [pushEnabled, setPushEnabled] = useState(false)
   const [pushUpdating, setPushUpdating] = useState(false)
-  const [sendingPushTest, setSendingPushTest] = useState(false)
   const [pushStatus, setPushStatus] = useState('')
   const [ttsVoice, setTtsVoice] = useState('en_US-hfc_female-medium.onnx')
   const [ttsRate, setTtsRate] = useState('normal')
@@ -584,36 +583,6 @@ export default function Settings() {
     }
   }
 
-  async function sendPushTest() {
-    setSendingPushTest(true)
-    setPushStatus('Sending a test notification...')
-    try {
-      const response = await authFetch(`${API_BASE}/notifications/push`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          type: 'reward',
-          title: 'Kasarita push test',
-          message: 'Push notifications are connected to this device.',
-          source_key: `push-test:${Date.now()}`
-        })
-      })
-      const payload = await response.json()
-      if (!response.ok) {
-        throw new Error(payload.detail || `Test notification failed (HTTP ${response.status}).`)
-      }
-      if (!payload.delivered) {
-        throw new Error('No push was delivered. Check the reward notification toggle, browser permission, and device subscription.')
-      }
-      setPushStatus('Test push sent. Check this device’s notification settings if it did not appear.')
-    } catch (error) {
-      setPushStatus(error.message || 'Could not send a test notification.')
-      showToast(error.message || 'Could not send a test notification.')
-    } finally {
-      setSendingPushTest(false)
-    }
-  }
-
   function clearAllData() {
     if (!window.confirm('This will clear all local data including tasks, messages, and XP. Are you sure?')) return
     localStorage.clear()
@@ -777,17 +746,6 @@ export default function Settings() {
             </SettingRow>
             <SettingRow label="Push notifications" desc="Study and reminder alerts on this device">
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-                {pushEnabled && (
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    onClick={sendPushTest}
-                    disabled={sendingPushTest}
-                    style={{ padding: '0.35rem 0.6rem', fontSize: '0.75rem' }}
-                  >
-                    {sendingPushTest ? 'Sending...' : 'Send test'}
-                  </button>
-                )}
                 <Toggle
                   id="push-notifications-toggle"
                   checked={pushEnabled}

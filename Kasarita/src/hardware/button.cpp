@@ -20,10 +20,5 @@ bool buttonIsDown()
 
 bool buttonPressed()
 {
-    if (digitalRead(BUTTON_PIN) == LOW)
-    {
-        delay(30);
-        return digitalRead(BUTTON_PIN) == LOW;
-    }
-    return false;
+    return buttonIsDown();
 }

@@ -5,9 +5,16 @@ import Modal from '../components/Modal.jsx'
 import VoiceNotes from './VoiceNotes.jsx'
 
 export default function Chat() {
-  const { currentUser, userData, sendWebChatMessage, clearChatMemory } = useApp()
+  const {
+    currentUser,
+    userData,
+    sendWebChatMessage,
+    clearChatMemory,
+    deleteChatMessage
+  } = useApp()
   const [input, setInput] = useState('')
   const [voiceNotesOpen, setVoiceNotesOpen] = useState(false)
+  const [deletingMessageId, setDeletingMessageId] = useState('')
   const messagesEndRef = useRef(null)
 
   const messages = userData?.messages || []
@@ -21,6 +28,16 @@ export default function Chat() {
     if (!input.trim()) return
     sendWebChatMessage(input)
     setInput('')
+  }
+
+  async function handleDeleteMessage(message) {
+    if (!window.confirm('Delete this chat message?')) return
+    setDeletingMessageId(message.id)
+    try {
+      await deleteChatMessage(message)
+    } finally {
+      setDeletingMessageId('')
+    }
   }
 
   return (
@@ -103,6 +120,20 @@ export default function Chat() {
                       {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                     </span>
                   </div>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => handleDeleteMessage(msg)}
+                    disabled={deletingMessageId === msg.id}
+                    aria-label={`Delete ${msg.role === 'assistant' ? 'Kasarita' : 'your'} message`}
+                    title="Delete message"
+                    style={{
+                      padding: '0.25rem',
+                      color: msg.role === 'user' ? '#fff' : 'var(--text-muted)'
+                    }}
+                  >
+                    <Trash2 size={14} />
+                  </button>
                 </div>
                 <div>{msg.content}</div>
               </div>

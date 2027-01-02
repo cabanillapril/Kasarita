@@ -454,7 +454,6 @@ def test_device_timer_is_visible_and_scoped_to_the_signed_in_user(tmp_path, monk
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "device-timer.db"))
-    monkeypatch.setenv("KASARITA_DEVICE_IDLE_TIMEOUT_SECONDS", "300")
     token = "shared-device-secret"
     monkeypatch.setenv("KASARITA_DEVICE_TOKEN", token)
     monkeypatch.setattr(

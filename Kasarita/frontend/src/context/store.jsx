@@ -505,68 +505,68 @@ export function AppProvider({ children }) {
     })
   }, [userData.appAccentColor])
 
+  async function refreshConversationHistory(userId) {
+    const response = await authFetch(
+      `${API_BASE}/memory?session_id=${encodeURIComponent(userId)}&limit=${MAX_CACHED_MESSAGES}`
+    )
+    const payload = await response.json()
+    if (!response.ok || !Array.isArray(payload.messages)) {
+      throw new Error(payload.detail || `Conversation history load failed (HTTP ${response.status}).`)
+    }
+
+    const history = payload.messages
+      .filter((message) => (
+        ['user', 'assistant'].includes(message.role) &&
+        typeof message.content === 'string' &&
+        message.content.length > 0
+      ))
+      .map((message) => ({
+        id: String(message.id || uid()),
+        memoryId: String(message.id || ''),
+        role: message.role,
+        content: message.content,
+        source: 'history',
+        timestamp: message.created_at || new Date().toISOString()
+      }))
+
+    setState((currentState) => {
+      const existing = currentState.data[userId] || defaultUserData()
+      const localMessages = [...(existing.messages || [])]
+      const matchedLocal = new Set()
+      const messages = history.map((savedMessage) => {
+        const matchIndex = localMessages.findIndex((localMessage, index) => (
+          !matchedLocal.has(index) &&
+          localMessage.role === savedMessage.role &&
+          localMessage.content === savedMessage.content
+        ))
+        if (matchIndex < 0) return savedMessage
+        matchedLocal.add(matchIndex)
+        return { ...localMessages[matchIndex], memoryId: savedMessage.memoryId }
+      })
+      localMessages.forEach((message, index) => {
+        if (!matchedLocal.has(index)) messages.push(message)
+      })
+      messages.sort((left, right) => (
+        Date.parse(left.timestamp || 0) - Date.parse(right.timestamp || 0)
+      ))
+      return {
+        ...currentState,
+        data: {
+          ...currentState.data,
+          [userId]: { ...existing, messages: messages.slice(-MAX_CACHED_MESSAGES) }
+        }
+      }
+    })
+  }
+
   useEffect(() => {
     const userId = currentUser?.id
     if (!userId) return
 
     let active = true
-    authFetch(`${API_BASE}/memory?limit=100`)
-      .then(async (response) => {
-        const payload = await response.json()
-        if (!response.ok || !Array.isArray(payload.messages)) {
-          throw new Error(payload.detail || `Conversation history load failed (HTTP ${response.status}).`)
-        }
-        return payload.messages
-      })
-      .then((savedMessages) => {
-        if (!active) return
-        const history = savedMessages
-          .filter((message) => (
-            ['user', 'assistant'].includes(message.role) &&
-            typeof message.content === 'string' &&
-            message.content.length > 0
-          ))
-          .map((message) => ({
-            id: String(message.id || uid()),
-            role: message.role,
-            content: message.content,
-            source: 'history',
-            timestamp: message.created_at || new Date().toISOString()
-          }))
-
-        setState((currentState) => {
-          const existing = currentState.data[userId] || defaultUserData()
-          const localMessages = [...(existing.messages || [])]
-          const matchedLocal = new Set()
-          const messages = history.map((savedMessage) => {
-            const matchIndex = localMessages.findIndex((localMessage, index) => (
-              !matchedLocal.has(index) &&
-              localMessage.role === savedMessage.role &&
-              localMessage.content === savedMessage.content
-            ))
-            if (matchIndex < 0) return savedMessage
-            matchedLocal.add(matchIndex)
-            return localMessages[matchIndex]
-          })
-          localMessages.forEach((message, index) => {
-            if (!matchedLocal.has(index)) messages.push(message)
-          })
-          messages.sort((left, right) => (
-            Date.parse(left.timestamp || 0) - Date.parse(right.timestamp || 0)
-          ))
-
-          return {
-            ...currentState,
-            data: {
-              ...currentState.data,
-              [userId]: { ...existing, messages: messages.slice(-MAX_CACHED_MESSAGES) }
-            }
-          }
-        })
-      })
-      .catch((error) => {
-        if (active) console.warn('Kasarita: could not load saved conversation history.', error)
-      })
+    refreshConversationHistory(userId).catch((error) => {
+      if (active) console.warn('Kasarita: could not load saved conversation history.', error)
+    })
 
     return () => {
       active = false
@@ -1999,6 +1999,9 @@ export function AppProvider({ children }) {
         throw new Error(data.detail || `Chat request failed with status ${response.status}`)
       }
       if (data.reply) addMessage('assistant', data.reply, 'web')
+      refreshConversationHistory(currentUser.id).catch((error) => {
+        console.warn('Kasarita: could not refresh saved conversation IDs.', error)
+      })
       if (data.status === 'ok' && data.intent === 'command') {
         reloadTasks()
         reloadReminders()
@@ -2009,14 +2012,74 @@ export function AppProvider({ children }) {
     }
   }
 
-  function clearChatMemory() {
+  async function clearChatMemory() {
     if (!currentUser) return
-    authFetch(`${API_BASE}/memory`, { method: 'DELETE' }).catch(() => {})
-    mutateUserData(currentUser.id, (d) => {
-      d.messages = []
-      return d
-    })
-    showToast('Conversation memory cleared.')
+    try {
+      const response = await authFetch(
+        `${API_BASE}/memory?session_id=${encodeURIComponent(currentUser.id)}`,
+        { method: 'DELETE' }
+      )
+      const payload = await response.json()
+      if (!response.ok || payload.status !== 'ok') {
+        throw new Error(payload.detail || `Conversation clear failed (HTTP ${response.status}).`)
+      }
+      mutateUserData(currentUser.id, (data) => ({ ...data, messages: [] }))
+      showToast('Conversation memory cleared.')
+    } catch (error) {
+      console.warn('Kasarita: could not clear conversation history.', error)
+      showToast(error.message || 'Could not clear conversation history.')
+    }
+  }
+
+  async function deleteChatMessage(message) {
+    const user = currentUserRef.current
+    if (!user || !message?.id) return
+
+    try {
+      let memoryId = message.memoryId
+      if (!memoryId) {
+        const response = await authFetch(
+          `${API_BASE}/memory?session_id=${encodeURIComponent(user.id)}&limit=${MAX_CACHED_MESSAGES}`
+        )
+        const payload = await response.json()
+        if (!response.ok || !Array.isArray(payload.messages)) {
+          throw new Error(payload.detail || `Conversation history load failed (HTTP ${response.status}).`)
+        }
+        const matches = payload.messages.filter((savedMessage) => (
+          savedMessage.role === message.role &&
+          savedMessage.content === message.content &&
+          savedMessage.id
+        ))
+        if (matches.length) {
+          const timestamp = Date.parse(message.timestamp || '')
+          matches.sort((left, right) => (
+            Math.abs(Date.parse(left.created_at || '') - timestamp) -
+            Math.abs(Date.parse(right.created_at || '') - timestamp)
+          ))
+          memoryId = String(matches[0].id)
+        }
+      }
+
+      if (memoryId) {
+        const response = await authFetch(
+          `${API_BASE}/memory/${encodeURIComponent(memoryId)}?session_id=${encodeURIComponent(user.id)}`,
+          { method: 'DELETE' }
+        )
+        const payload = await response.json()
+        if (!response.ok || payload.status !== 'ok') {
+          throw new Error(payload.detail || `Message deletion failed (HTTP ${response.status}).`)
+        }
+      }
+
+      mutateUserData(user.id, (data) => ({
+        ...data,
+        messages: data.messages.filter((item) => item.id !== message.id)
+      }))
+      showToast('Message deleted.')
+    } catch (error) {
+      console.warn('Kasarita: could not delete conversation message.', error)
+      showToast(error.message || 'Could not delete the message.')
+    }
   }
 
 
@@ -2176,6 +2239,7 @@ export function AppProvider({ children }) {
     deleteEvent,
     sendWebChatMessage,
     clearChatMemory,
+    deleteChatMessage,
     register,
     login,
     enrollChip,

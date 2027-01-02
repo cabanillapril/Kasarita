@@ -46,6 +46,7 @@ from .mcp import (
     add_memory_message,
     get_memory_messages,
     clear_memory,
+    delete_memory_message,
     enroll_chip,
     get_enrolled_chip,
     normalize_chip_uid,
@@ -75,6 +76,7 @@ from .mcp import (
     get_voice_notes,
     get_voice_note,
     delete_voice_note,
+    update_voice_note,
 )
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
@@ -207,6 +209,10 @@ class ReminderRequest(BaseModel):
 class ReminderUpdateRequest(BaseModel):
     title: str = Field(min_length=1, max_length=500)
     remind_at: Optional[str] = None
+
+
+class VoiceNoteUpdateRequest(BaseModel):
+    transcript: str = Field(min_length=1, max_length=100000)
 
 
 class PushSubscriptionRequest(BaseModel):
@@ -433,7 +439,12 @@ def _parse_voice_note_request(transcript: str) -> tuple[bool, str]:
     )
     if not match:
         return False, ""
-    content = re.sub(r"^(?:about|that says|saying)\s+", "", match.group(1).strip(), flags=re.IGNORECASE)
+    content = re.sub(
+        r"^(?:about|that says|saying)\s+",
+        "",
+        match.group(1).strip().lstrip(".,;:!?- \t"),
+        flags=re.IGNORECASE,
+    )
     return True, content
 
 
@@ -487,11 +498,43 @@ async def generate_voice_note_task_suggestions(note: dict[str, Any]) -> list[dic
 
 async def generate_voice_note_reviewer(note: dict[str, Any]) -> str:
     system_prompt = (
-        "Create a clear study reviewer using only the supplied student voice note. "
-        "Organize it with a title, key ideas, brief explanations, and a short self-test with answers. "
-        "Do not invent facts; identify unclear or incomplete source details as such."
+        "Create a clear, student-friendly study reviewer from the supplied voice note. "
+        "Use a clean title on the first line, followed by plain-text section headings, short explanations, "
+        "and a short self-test with answers. Do not use Markdown: no # headings, asterisks, bullets, "
+        "backticks, or horizontal rules. Do not start the title with punctuation. "
+        "If the note is a direct question or only names a topic, answer that question or explain the topic "
+        "using accurate general knowledge instead of refusing or asking for another source. "
+        "For notes containing specific source facts, preserve their meaning and do not invent source-specific details."
     )
-    return await _generate_voice_note_content(system_prompt, note["transcript"], max_tokens=1800)
+    reviewer = await _generate_voice_note_content(
+        system_prompt,
+        note["transcript"],
+        max_tokens=1800,
+    )
+    return _clean_voice_note_reviewer(reviewer)
+
+
+def _clean_voice_note_reviewer(reviewer: str) -> str:
+    text = re.sub(r"^\s*```[^\n]*\n|\n?```\s*$", "", reviewer.strip())
+    cleaned_lines = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or re.fullmatch(r"[-*_]{3,}", line):
+            continue
+        line = re.sub(r"^#{1,6}\s*", "", line)
+        line = re.sub(r"^(?:[-*+]\s+|\d+[.)]\s*)", "", line)
+        line = re.sub(r"^>\s?", "", line)
+        line = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line)
+        line = re.sub(r"(\*\*|__|~~)(.*?)\1", r"\2", line)
+        line = re.sub(r"[*_~`#]", "", line)
+        line = re.sub(r"^[\s.,;:!?|—–-]+", "", line)
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            cleaned_lines.append(line)
+
+    if cleaned_lines:
+        cleaned_lines[0] = re.sub(r"^[\W_]+", "", cleaned_lines[0]).strip()
+    return "\n".join(cleaned_lines)
 
 
 @app.get("/health")
@@ -604,21 +647,6 @@ def update_audio_settings(req: AudioSettingsRequest, request: Request):
     return {key: settings[key] for key in updates}
 
 
-def device_idle_timeout_seconds() -> int:
-    configured = os.getenv("KASARITA_DEVICE_IDLE_TIMEOUT_SECONDS", "300")
-    try:
-        timeout = int(configured)
-    except ValueError as error:
-        raise RuntimeError(
-            "KASARITA_DEVICE_IDLE_TIMEOUT_SECONDS must be a positive integer."
-        ) from error
-    if timeout <= 0:
-        raise RuntimeError(
-            "KASARITA_DEVICE_IDLE_TIMEOUT_SECONDS must be a positive integer."
-        )
-    return timeout
-
-
 def _has_device_identity(request: Request) -> bool:
     return bool(
         request.headers.get("x-device-token")
@@ -701,29 +729,10 @@ def active_device_user(
     if session is None:
         return None
 
-    now = time.time()
-    timeout = device_idle_timeout_seconds()
-
-    expired_session = None
-    with device_sessions_lock:
-        if device_sessions.get(device_id) is not session:
-            return None
-        latest_activity = float(session.get("last_activity_at", now))
-        if now - latest_activity >= timeout:
-            expired_session = device_sessions.pop(device_id)
-        elif record_activity:
-            session["last_activity_at"] = now
-    if expired_session:
-        user_id = expired_session["user"]["id"]
-        pending_task_deletions.pop(user_id, None)
-        pending_task_completions.pop(user_id, None)
-        pending_reminder_actions.pop(user_id, None)
-        pending_item_type_choices.pop(user_id, None)
-        pending_analytics_questions.discard(user_id)
-        last_list_context.pop(user_id, None)
-        pending_study_sessions.pop(user_id, None)
-        pending_voice_notes.discard(user_id)
-        return None
+    if record_activity:
+        with device_sessions_lock:
+            if device_sessions.get(device_id) is session:
+                session["last_activity_at"] = time.time()
     return session["user"]
 
 
@@ -3699,6 +3708,26 @@ def delete_voice_note_endpoint(note_id: str, request: Request):
         raise HTTPException(status_code=404, detail="Voice note not found.")
     return {"status": "ok", "note_id": note_id}
 
+
+@app.patch("/voice-notes/{note_id}")
+def update_voice_note_endpoint(
+    note_id: str,
+    req: VoiceNoteUpdateRequest,
+    request: Request,
+):
+    user = current_user(request)
+    transcript = req.transcript.strip()
+    if not transcript:
+        raise HTTPException(status_code=422, detail="Voice note transcript cannot be empty.")
+    try:
+        note = update_voice_note(user["id"], note_id, transcript)
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    if not note:
+        raise HTTPException(status_code=404, detail="Voice note not found.")
+    return {"status": "ok", "note": note}
+
+
 @app.post("/voice-notes/{note_id}/tasks")
 async def suggest_voice_note_tasks_endpoint(note_id: str, request: Request):
     user = current_user(request)
@@ -4135,6 +4164,24 @@ def clear_memory_endpoint(request: Request, session_id: str = "default"):
     target_session = session_id if user["id"] == "local-user" else user["id"]
     clear_memory(target_session, user_id=None if user["id"] == "local-user" else user["id"])
     return {"status": "ok", "message": f"Cleared memory for {target_session}"}
+
+
+@app.delete("/memory/{message_id}")
+def delete_memory_message_endpoint(
+    message_id: str,
+    request: Request,
+    session_id: str = "default",
+):
+    user = current_user(request)
+    target_session = session_id if user["id"] == "local-user" else user["id"]
+    deleted = delete_memory_message(
+        message_id,
+        target_session,
+        user_id=None if user["id"] == "local-user" else user["id"],
+    )
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Conversation message not found.")
+    return {"status": "ok", "message_id": message_id}
 
 
 @lru_cache(maxsize=2)

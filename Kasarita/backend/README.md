@@ -55,16 +55,20 @@ The command above preloads `small.en`; replace it with `base.en` to preload that
 
 PlatformIO reads `KASARITA_DEVICE_TOKEN` from the build environment or `backend/.env` and includes it with the ESP32 device ID in requests. The backend requires this token and keeps each device's active RFID user separate. Build and upload the firmware once after configuring the token; keep the firmware binary private because it contains the token. Web sign-in remains email/password. Link or unlink an RFID card in web Settings; scanning a card there only captures its UID and does not sign in or sign out the device.
 
-The ESP32 signs out after five minutes without user activity. Timer polling does not reset this timeout, and a running study session prevents timeout or card switching. Override the duration with the positive integer `KASARITA_DEVICE_IDLE_TIMEOUT_SECONDS` (default `300`). A paused session remains saved when its user signs out or switches cards.
+The ESP32 remains signed in until the same card is tapped again to sign out or another enrolled card is tapped to switch users. A paused session remains saved when its user signs out or switches cards.
 
 ## ESP32 voice notes
 
-To save a transcript, hold the ESP32 button and say **“Save this as a voice note”** followed by the text. Ordinary voice commands are not archived, and the backend saves the transcript rather than the original audio. In the AI Companion, click the Voice Notes icon at the top to review or download the `.txt` transcript, extract suggested tasks (each task must be approved before it is added), or generate and download a study reviewer. Task extraction and reviewer generation require `OPENAI_API_KEY`. For Supabase, run the updated `supabase_schema.sql` to create the account-scoped `voice_notes` table and row-level security policy.
+To save a transcript, hold the ESP32 button and say **“Save this as a voice note”** followed by the text. Ordinary voice commands are not archived, and the backend saves the transcript rather than the original audio. In the AI Companion, click the Voice Notes icon at the top to review, edit, or download the `.txt` transcript, extract suggested tasks (each task must be approved before it is added), or generate and download a study reviewer. Editing a transcript clears any reviewer and task suggestions generated from its previous text. Chat history also supports deleting individual user and assistant messages. Task extraction and reviewer generation require `OPENAI_API_KEY`. For Supabase, run the updated `supabase_schema.sql` to create the account-scoped `voice_notes` table and row-level security policy.
 
 - GET /health
 - POST /chat
 - POST /ask
+- GET /memory
+- DELETE /memory
+- DELETE /memory/{message_id}
 - GET /voice-notes
+- PATCH /voice-notes/{note_id}
 - DELETE /voice-notes/{note_id}
 - POST /voice-notes/{note_id}/tasks
 - POST /voice-notes/{note_id}/reviewer

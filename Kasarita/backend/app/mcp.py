@@ -1840,6 +1840,9 @@ def cancel_study_session(user_id: str, session_id: str) -> None:
 
 
 def save_voice_note(user_id: str, transcript: str) -> dict[str, Any]:
+    transcript = re.sub(r"^[\s.,;:!?-]+", "", transcript).strip()
+    if not transcript:
+        raise ValueError("Voice note transcript cannot be empty.")
     note = {
         "id": str(uuid4()),
         "user_id": user_id,
@@ -1900,6 +1903,40 @@ def get_voice_note(user_id: str, note_id: str) -> dict[str, Any] | None:
 
     initialize_database()
     with connect() as connection:
+        row = connection.execute(
+            "SELECT id, transcript, created_at FROM voice_notes WHERE user_id = ? AND id = ?",
+            (user_id, note_id),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def update_voice_note(user_id: str, note_id: str, transcript: str) -> dict[str, Any] | None:
+    transcript = transcript.strip()
+    if not transcript:
+        raise ValueError("Voice note transcript cannot be empty.")
+    if use_supabase():
+        if not user_id or user_id == "local-user":
+            return None
+        result = supabase_request(
+            "PATCH",
+            "voice_notes",
+            params={
+                "user_id": f"eq.{user_id}",
+                "id": f"eq.{note_id}",
+                "select": "id,transcript,created_at",
+            },
+            json={"transcript": transcript},
+        )
+        return result[0] if result else None
+
+    initialize_database()
+    with connect() as connection:
+        cursor = connection.execute(
+            "UPDATE voice_notes SET transcript = ? WHERE user_id = ? AND id = ?",
+            (transcript, user_id, note_id),
+        )
+        if cursor.rowcount == 0:
+            return None
         row = connection.execute(
             "SELECT id, transcript, created_at FROM voice_notes WHERE user_id = ? AND id = ?",
             (user_id, note_id),
@@ -2019,6 +2056,31 @@ def clear_memory(session_id: str, user_id: Optional[str] = None) -> None:
     with connect() as connection:
         connection.execute("DELETE FROM conversation_memory WHERE session_id = ?" + (" AND user_id = ?" if user_id else ""), (session, user_id) if user_id else (session,))
 
+
+def delete_memory_message(
+    message_id: str,
+    session_id: str,
+    user_id: Optional[str] = None,
+) -> bool:
+    session = session_id or "default"
+    if use_supabase():
+        params = {
+            "id": f"eq.{message_id}",
+            "session_id": f"eq.{session}",
+            "select": "id",
+        }
+        if user_id:
+            params["user_id"] = f"eq.{user_id}"
+        return bool(supabase_request("DELETE", "conversation_memory", params=params))
+
+    initialize_database()
+    with connect() as connection:
+        cursor = connection.execute(
+            "DELETE FROM conversation_memory WHERE id = ? AND session_id = ?" +
+            (" AND user_id = ?" if user_id else ""),
+            (message_id, session, user_id) if user_id else (message_id, session),
+        )
+    return cursor.rowcount > 0
 
 
 def row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
