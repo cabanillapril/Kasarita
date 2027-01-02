@@ -1,19 +1,29 @@
 import React from 'react'
 import { useApp } from '../context/store.jsx'
 import {
-  Trophy, Zap, Flame, Star, TrendingUp, Award, BarChart3, Check
+  Trophy, Zap, Flame, Star, TrendingUp, Award, BarChart3, Check,
+  GraduationCap, Brain, Target, LockKeyhole
 } from 'lucide-react'
 import { getLevelTitle, XP_MILESTONES } from '../levelTitles.js'
-import { getSubjectColors } from '../subjectConfig.js'
+import { DEFAULT_SUBJECT_ACCENT_COLOR, getSubjectColors } from '../subjectConfig.js'
+
+const ACHIEVEMENT_ICONS = {
+  ach_1: GraduationCap,
+  ach_2: Zap,
+  ach_3: Brain,
+  ach_4: Flame,
+  ach_5: Target
+}
 
 function AchievementCard({ ach }) {
+  const Icon = ach.unlocked ? ACHIEVEMENT_ICONS[ach.id] || Award : LockKeyhole
   return (
     <div
       className={`achievement-card ${ach.unlocked ? 'unlocked' : 'locked'}`}
       title={ach.description}
     >
       <div className="achievement-icon">
-        {ach.unlocked ? ach.icon : '🔒'}
+        <Icon size={22} color="var(--accent-violet)" aria-hidden="true" />
       </div>
       <div className="achievement-info">
         <div style={{ fontWeight: '700', fontSize: '0.9rem', color: ach.unlocked ? 'var(--text-main)' : 'var(--text-dim)' }}>
@@ -23,7 +33,7 @@ function AchievementCard({ ach }) {
           {ach.description}
         </div>
         {ach.unlocked && (
-          <div style={{ fontSize: '0.75rem', color: 'var(--accent-amber)', fontWeight: '700', marginTop: '0.4rem' }}>
+          <div style={{ fontSize: '0.75rem', color: 'var(--accent-violet)', fontWeight: '700', marginTop: '0.4rem' }}>
             +{ach.xpReward} XP Earned ✓
           </div>
         )}
@@ -64,7 +74,8 @@ export default function Progress() {
   const historicalSubjects = Object.keys(subjectTime)
     .filter((subject) => !configuredSubjects.includes(subject))
     .sort((a, b) => a.localeCompare(b))
-  const subjectColors = getSubjectColors([...configuredSubjects, ...historicalSubjects])
+  const accentColor = userData?.appAccentColor || userData?.subjectAccentColor || DEFAULT_SUBJECT_ACCENT_COLOR
+  const subjectColors = getSubjectColors([...configuredSubjects, ...historicalSubjects], accentColor)
 
   const totalMinutes = Object.values(subjectTime).reduce((a, b) => a + b, 0)
   const unlockedCount = achievements.filter((a) => a.unlocked).length
@@ -78,7 +89,7 @@ export default function Progress() {
       <div className="page-header" style={{ marginBottom: 0 }}>
         <div className="page-title-group">
           <h1 style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-            <Trophy color="var(--accent-amber)" /> Progress & Achievements
+            <Trophy color="var(--accent-violet)" /> Progress & Achievements
           </h1>
           <p className="page-subtitle">Track your academic journey, XP milestones, and unlocked achievements.</p>
         </div>
@@ -134,7 +145,7 @@ export default function Progress() {
         {/* Achievements */}
         <div className="glass-card" data-tour="progress-achievements">
           <h3 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '1.25rem' }}>
-            <Award size={20} color="var(--accent-amber)" />
+            <Award size={20} color="var(--accent-violet)" />
             Achievements
             <span style={{ marginLeft: 'auto', fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: '400' }}>
               {unlockedCount}/{achievements.length} unlocked
@@ -159,7 +170,7 @@ export default function Progress() {
               {Object.entries(subjectTime)
                 .sort(([, a], [, b]) => b - a)
                 .map(([subject, mins]) => {
-                  const meta = subjectColors[subject] || { color: 'var(--accent-violet)', gradient: 'var(--gradient-xp)' }
+                  const meta = subjectColors[subject] || { color: accentColor, gradient: accentColor }
                   const pct = totalMinutes > 0 ? (mins / totalMinutes) * 100 : 0
                   return (
                     <div key={subject}>
@@ -200,7 +211,7 @@ export default function Progress() {
           {/* Daily and weekly quests */}
           <div className="glass-card" data-tour="progress-quests">
             <h3 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '1.25rem' }}>
-              <Star size={20} color="var(--accent-amber)" />
+              <Star size={20} color="var(--accent-violet)" />
               Quest Log
             </h3>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
@@ -215,7 +226,7 @@ export default function Progress() {
                       {q.period} · {q.progress}/{q.target}
                     </div>
                   </div>
-                  <span style={{ fontSize: '0.8rem', fontWeight: '700', color: 'var(--accent-pink)' }}>
+                  <span style={{ fontSize: '0.8rem', fontWeight: '700', color: 'var(--accent-violet)' }}>
                     +{q.xpReward} XP
                   </span>
                 </div>

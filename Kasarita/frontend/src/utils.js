@@ -37,10 +37,10 @@ export function fmtDateTime(iso) {
 }
 
 export function manilaDateTimeParts(value) {
-  if (typeof value !== 'string' || !value) return { date: todayISO(), time: '09:00' }
-  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return { date: value, time: '09:00' }
+  if (typeof value !== 'string' || !value) return { date: todayISO(), time: '' }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return { date: value, time: '' }
   const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return { date: todayISO(), time: '09:00' }
+  if (Number.isNaN(date.getTime())) return { date: todayISO(), time: '' }
   return {
     date: dateKeyInManila(date),
     time: date.toLocaleTimeString('en-GB', {

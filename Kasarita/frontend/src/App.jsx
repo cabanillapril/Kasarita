@@ -28,7 +28,7 @@ const PAGES = {
 }
 
 export default function App() {
-  const { currentUser, route, setRoute, modal, closeModal, toast } = useApp()
+  const { currentUser, userData, route, setRoute, modal, closeModal, toast } = useApp()
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [tour, setTour] = useState(null)
 
@@ -109,7 +109,11 @@ export default function App() {
         </div>
 
         <div className="mobile-user-badge" onClick={() => setRoute('settings')}>
-          <div className="user-avatar-sm">{initials}</div>
+          <div className="user-avatar-sm">
+            {userData?.profileImage
+              ? <img className="user-avatar-image" src={userData.profileImage} alt="" />
+              : initials}
+          </div>
         </div>
       </header>
 

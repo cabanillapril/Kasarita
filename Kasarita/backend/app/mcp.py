@@ -2092,7 +2092,7 @@ TOOL_SCHEMAS = [
     _tool_schema("delete_task", "Request deletion of one uniquely matched task; always confirm with the user first.", {
         "task_id": {"type": "string"},
     }, ["task_id"]),
-    _tool_schema("create_reminder", "Create a reminder.", {
+    _tool_schema("create_reminder", "Create a reminder. If only a time is given, schedule it for today; if no time is given, schedule it by date.", {
         "title": {"type": "string"},
         "remind_at": _NULLABLE_STRING,
     }, ["title", "remind_at"]),
@@ -2243,6 +2243,16 @@ _DATE_PHRASE = re.compile(
     rf"(?P<date>{_DATE_TOKEN})(?!\w)",
     re.IGNORECASE,
 )
+_TIME_VALUE_PATTERN = (
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2})(?::(?P<second>\d{2}))?)?"
+    r"(?:\s*(?P<period>a\.?m\.?|p\.?m\.?))?"
+)
+_TIME_ONLY = re.compile(rf"^{_TIME_VALUE_PATTERN}$", re.IGNORECASE)
+_TIME_PHRASE = re.compile(
+    rf"(?<!\w)(?:(?P<connector>at|around|by|this)\s+)?"
+    rf"(?P<time>{_TIME_VALUE_PATTERN})(?!\w)",
+    re.IGNORECASE,
+)
 
 
 def _day_number(day_text: str) -> int:
@@ -2325,6 +2335,46 @@ def extract_calendar_date(text: str, today: Optional[date] = None) -> tuple[str,
     title = f"{text[:match.start()]} {text[match.end():]}".strip(" .,;:!?")
     title = re.sub(r"\s+", " ", title)
     return title, resolved
+
+
+def _parse_reminder_time(value: str) -> Optional[str]:
+    match = _TIME_ONLY.fullmatch(value.strip())
+    if match is None:
+        return None
+
+    hour = int(match.group("hour"))
+    minute = int(match.group("minute") or 0)
+    second = int(match.group("second") or 0)
+    period = (match.group("period") or "").casefold().replace(".", "")
+    if minute > 59 or second > 59:
+        return None
+    if period:
+        if not 1 <= hour <= 12:
+            return None
+        hour %= 12
+        if period.startswith("p"):
+            hour += 12
+    elif hour > 23:
+        return None
+    return f"{hour:02d}:{minute:02d}:{second:02d}"
+
+
+def extract_reminder_time(text: str) -> tuple[str, Optional[str]]:
+    for match in _TIME_PHRASE.finditer(text):
+        time_text = match.group("time")
+        connector = (match.group("connector") or "").casefold()
+        if not connector and not match.group("period"):
+            continue
+        if connector == "this" and ":" not in time_text and not match.group("period"):
+            continue
+
+        reminder_time = _parse_reminder_time(time_text)
+        if reminder_time is None:
+            continue
+        title = f"{text[:match.start()]} {text[match.end():]}".strip(" .,;:!?")
+        title = re.sub(r"\s+", " ", title)
+        return title, reminder_time
+    return text.strip(" .,;:!?"), None
 
 
 def _normalize_date_value(value: Optional[str]) -> Optional[str]:
@@ -3002,11 +3052,41 @@ def list_voice_notes_tool(
 
 def create_reminder(title: str, remind_at: Optional[str] = None, user_id: Optional[str] = None) -> dict[str, Any]:
     title, extracted_date = extract_calendar_date(title)
+    title, extracted_time = extract_reminder_time(title)
     title = _clean_item_title(title)
+    supplied_date = None
+    supplied_time = _parse_reminder_time(remind_at) if isinstance(remind_at, str) else None
+    supplied_value = remind_at
+    if supplied_time is not None:
+        supplied_value = None
+    elif remind_at is not None:
+        date_time_text, supplied_date = extract_calendar_date(str(remind_at))
+        date_time_text, supplied_time = extract_reminder_time(date_time_text)
+        if supplied_date or supplied_time:
+            supplied_value = None
+
+    reminder_date = supplied_date or extracted_date
+    reminder_time = supplied_time or extracted_time
+    if supplied_value is not None:
+        normalized_remind_at = _normalize_date_value(supplied_value)
+        if (
+            normalized_remind_at
+            and re.fullmatch(r"\d{4}-\d{2}-\d{2}", normalized_remind_at)
+            and reminder_time
+        ):
+            normalized_remind_at = _normalize_date_value(
+                f"{normalized_remind_at}T{reminder_time}"
+            )
+    elif reminder_time:
+        reminder_date = reminder_date or manila_today().isoformat()
+        normalized_remind_at = _normalize_date_value(f"{reminder_date}T{reminder_time}")
+    else:
+        normalized_remind_at = reminder_date
+
     reminder = {
         "id": str(uuid4()),
         "title": title,
-        "remind_at": _normalize_date_value(remind_at) if remind_at is not None else extracted_date,
+        "remind_at": normalized_remind_at,
         "status": "pending",
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -4270,6 +4350,10 @@ def interpret_command(text: str) -> Optional[tuple[str, dict[str, Any]]]:
         title = re.sub(reminder_pattern, "", cleaned, flags=re.IGNORECASE).strip(".,;:!? ")
         title = re.sub(r"^(?:to|for)\s+", "", title, flags=re.IGNORECASE)
         title, remind_at = extract_calendar_date(title)
+        title, reminder_time = extract_reminder_time(title)
+        if reminder_time:
+            remind_date = remind_at or manila_today().isoformat()
+            remind_at = f"{remind_date}T{reminder_time}"
         title = _clean_item_title(title)
         if title:
             return "create_reminder", {"title": title, "remind_at": remind_at}

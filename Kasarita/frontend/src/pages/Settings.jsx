@@ -3,7 +3,7 @@ import { useApp } from '../context/store.jsx'
 import {
   Settings as SettingsIcon, User, Bell, Wifi, Cpu, Moon,
   Shield, Trash2, RefreshCw, ExternalLink, CheckCircle2,
-  BookOpen, Pencil, Plus, Check, X
+  BookOpen, Pencil, Plus, Check, X, GraduationCap
 } from 'lucide-react'
 import Modal from '../components/Modal.jsx'
 
@@ -34,9 +34,9 @@ function SettingRow({ label, desc, children }) {
   )
 }
 
-function Toggle({ checked, onChange, id, disabled = false }) {
+function Toggle({ checked, onChange, id, disabled = false, size = 'normal' }) {
   return (
-    <label className={`toggle-switch${disabled ? ' is-disabled' : ''}`} htmlFor={id}>
+    <label className={`toggle-switch${size === 'large' ? ' toggle-switch-large' : ''}${disabled ? ' is-disabled' : ''}`} htmlFor={id}>
       <input id={id} type="checkbox" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
       <span className="toggle-slider" />
     </label>
@@ -93,6 +93,8 @@ export default function Settings() {
     logout,
     showToast,
     setProfileImage,
+    setAppAccentColor,
+    updateProfileName,
     theme,
     setTheme,
     addSubject: createSubject,
@@ -117,11 +119,14 @@ export default function Settings() {
   const [confirmLogout, setConfirmLogout] = useState(false)
   const [confirmUnlinkChip, setConfirmUnlinkChip] = useState(false)
   const [processingProfileImage, setProcessingProfileImage] = useState(false)
+  const [profileName, setProfileName] = useState(currentUser?.name || '')
+  const [savingProfileName, setSavingProfileName] = useState(false)
   const [speakerVolume, setSpeakerVolume] = useState(100)
   const [speakerVolumeStatus, setSpeakerVolumeStatus] = useState('Loading...')
   const [speakerVolumeError, setSpeakerVolumeError] = useState('')
   const [pushEnabled, setPushEnabled] = useState(false)
   const [pushUpdating, setPushUpdating] = useState(false)
+  const [sendingPushTest, setSendingPushTest] = useState(false)
   const [pushStatus, setPushStatus] = useState('')
   const [ttsVoice, setTtsVoice] = useState('en_US-hfc_female-medium.onnx')
   const [ttsRate, setTtsRate] = useState('normal')
@@ -135,6 +140,10 @@ export default function Settings() {
 
   const user = currentUser || { name: 'Student', email: 'student@email.com' }
   const subjects = subjectRecords.filter((subject) => !subject.archived_at)
+
+  useEffect(() => {
+    setProfileName(currentUser?.name || '')
+  }, [currentUser?.id, currentUser?.name])
 
   useEffect(() => {
     if (!currentUser) return undefined
@@ -324,6 +333,20 @@ export default function Settings() {
       showToast('Could not load that picture. Choose a valid JPG, PNG, or WebP image.')
     } finally {
       setProcessingProfileImage(false)
+    }
+  }
+
+  async function saveProfileName(event) {
+    event.preventDefault()
+    setSavingProfileName(true)
+    try {
+      const savedName = await updateProfileName(profileName)
+      setProfileName(savedName)
+      showToast('Profile name updated.')
+    } catch (error) {
+      showToast(error.message || 'Could not update your profile name.')
+    } finally {
+      setSavingProfileName(false)
     }
   }
 
@@ -561,6 +584,36 @@ export default function Settings() {
     }
   }
 
+  async function sendPushTest() {
+    setSendingPushTest(true)
+    setPushStatus('Sending a test notification...')
+    try {
+      const response = await authFetch(`${API_BASE}/notifications/push`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'reward',
+          title: 'Kasarita push test',
+          message: 'Push notifications are connected to this device.',
+          source_key: `push-test:${Date.now()}`
+        })
+      })
+      const payload = await response.json()
+      if (!response.ok) {
+        throw new Error(payload.detail || `Test notification failed (HTTP ${response.status}).`)
+      }
+      if (!payload.delivered) {
+        throw new Error('No push was delivered. Check the reward notification toggle, browser permission, and device subscription.')
+      }
+      setPushStatus('Test push sent. Check this device’s notification settings if it did not appear.')
+    } catch (error) {
+      setPushStatus(error.message || 'Could not send a test notification.')
+      showToast(error.message || 'Could not send a test notification.')
+    } finally {
+      setSendingPushTest(false)
+    }
+  }
+
   function clearAllData() {
     if (!window.confirm('This will clear all local data including tasks, messages, and XP. Are you sure?')) return
     localStorage.clear()
@@ -588,9 +641,21 @@ export default function Settings() {
               : user.name?.charAt(0).toUpperCase()}
           </div>
           <div className="profile-picture-details">
-            <div style={{ fontWeight: '700', fontSize: '1.2rem' }}>{user.name}</div>
+            <form className="profile-name-form" onSubmit={saveProfileName}>
+              <input
+                aria-label="Profile name"
+                className="form-input profile-name-input"
+                value={profileName}
+                onChange={(event) => setProfileName(event.target.value)}
+                maxLength={60}
+                required
+              />
+              <button type="submit" className="btn btn-ghost profile-name-save" disabled={savingProfileName || profileName.trim() === user.name}>
+                <Check size={14} />
+                {savingProfileName ? 'Saving...' : 'Save'}
+              </button>
+            </form>
             <div style={{ color: 'var(--text-muted)', fontSize: '0.9rem' }}>{user.email}</div>
-            <div style={{ color: 'var(--accent-amber)', fontSize: '0.8rem', fontWeight: '600', marginTop: '0.2rem' }}>🎓 Student Account</div>
             <div className="profile-picture-actions">
               <input
                 ref={profileImageInputRef}
@@ -608,6 +673,15 @@ export default function Settings() {
                 <User size={14} />
                 {processingProfileImage ? 'Processing...' : userData?.profileImage ? 'Change picture' : 'Add picture'}
               </button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                id="logout-btn"
+                onClick={() => setConfirmLogout(true)}
+                style={{ fontSize: '0.85rem', color: 'var(--accent-rose)' }}
+              >
+                Sign Out
+              </button>
               {userData?.profileImage && (
                 <button
                   type="button"
@@ -623,11 +697,6 @@ export default function Settings() {
               )}
             </div>
           </div>
-        </div>
-        <div style={{ display: 'flex', gap: '0.75rem' }}>
-          <button className="btn btn-ghost" id="logout-btn" onClick={() => setConfirmLogout(true)} style={{ fontSize: '0.85rem', color: 'var(--accent-rose)' }}>
-            Sign Out
-          </button>
         </div>
       </Section>
       {confirmLogout && (
@@ -706,12 +775,35 @@ export default function Settings() {
                 onChange={(enabled) => setNotificationPreference('enabled', enabled)}
               />
             </SettingRow>
-            <SettingRow label="Push notifications" desc="Deliver due reminders when Kasarita is closed">
-              <Toggle
-                id="push-notifications-toggle"
-                checked={pushEnabled}
-                disabled={pushUpdating}
-                onChange={(enabled) => (enabled ? enablePushNotifications() : disablePushNotifications())}
+            <SettingRow label="Push notifications" desc="Study and reminder alerts on this device">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+                {pushEnabled && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={sendPushTest}
+                    disabled={sendingPushTest}
+                    style={{ padding: '0.35rem 0.6rem', fontSize: '0.75rem' }}
+                  >
+                    {sendingPushTest ? 'Sending...' : 'Send test'}
+                  </button>
+                )}
+                <Toggle
+                  id="push-notifications-toggle"
+                  checked={pushEnabled}
+                  disabled={pushUpdating}
+                  size="large"
+                  onChange={(enabled) => (enabled ? enablePushNotifications() : disablePushNotifications())}
+                />
+              </div>
+            </SettingRow>
+            <SettingRow label="App accent color" desc="Apply across Kasarita">
+              <input
+                type="color"
+                aria-label="App accent color"
+                value={userData?.appAccentColor || userData?.subjectAccentColor || '#8b5cf6'}
+                onChange={(event) => setAppAccentColor(event.target.value)}
+                style={{ width: '2.75rem', height: '2.25rem', padding: '0.2rem', border: '1px solid var(--border-card)', borderRadius: 'var(--radius-sm)', background: 'var(--bg-card)', cursor: 'pointer' }}
               />
             </SettingRow>
             <div role="status" aria-live="polite" style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
@@ -743,24 +835,7 @@ export default function Settings() {
                 ))}
               </select>
             </SettingRow>
-            <SettingRow label="Voice Volume" desc="Set the spoken reply volume on your ESP32 speaker">
-              <div className="speaker-volume-control">
-                <input
-                  aria-label="ESP32 speaker volume"
-                  id="speaker-volume"
-                  type="range"
-                  min="0"
-                  max="100"
-                  step="5"
-                  value={speakerVolume}
-                  disabled={speakerVolumeStatus === 'Loading...' || speakerVolumeStatus === 'Unavailable'}
-                  onChange={(event) => changeSpeakerVolume(event.target.value)}
-                  style={{ '--range-progress': `${speakerVolume}%` }}
-                />
-                <span style={{ minWidth: '3rem', fontVariantNumeric: 'tabular-nums' }}>{speakerVolume}%</span>
-              </div>
-            </SettingRow>
-            <SettingRow label="Assistant Voice">
+            <SettingRow label="Assistant Voice" desc="Choose the voice for spoken replies">
               <select
                 aria-label="Assistant voice"
                 value={ttsVoice}
@@ -800,6 +875,23 @@ export default function Settings() {
                 <option value="normal">Normal</option>
                 <option value="fast">Fast</option>
               </select>
+            </SettingRow>
+            <SettingRow label="Voice Volume" desc="Set the spoken reply volume on your ESP32 speaker">
+              <div className="speaker-volume-control">
+                <input
+                  aria-label="ESP32 speaker volume"
+                  id="speaker-volume"
+                  type="range"
+                  min="0"
+                  max="100"
+                  step="5"
+                  value={speakerVolume}
+                  disabled={speakerVolumeStatus === 'Loading...' || speakerVolumeStatus === 'Unavailable'}
+                  onChange={(event) => changeSpeakerVolume(event.target.value)}
+                  style={{ '--range-progress': `${speakerVolume}%` }}
+                />
+                <span style={{ minWidth: '3rem', fontVariantNumeric: 'tabular-nums' }}>{speakerVolume}%</span>
+              </div>
             </SettingRow>
             <div aria-live="polite" style={{ minHeight: '1.2rem', fontSize: '0.78rem', color: speakerVolumeError ? 'var(--accent-rose)' : 'var(--text-muted)' }}>
               {speakerVolumeError || speakerVolumeStatus}
@@ -992,7 +1084,7 @@ export default function Settings() {
 
       {/* About Card */}
       <div className="glass-card" style={{ textAlign: 'center', padding: '2rem' }}>
-        <div style={{ fontSize: '2rem', marginBottom: '0.5rem' }}>🎓</div>
+        <GraduationCap size={30} color="var(--accent-violet)" style={{ marginBottom: '0.5rem' }} />
         <div style={{ fontWeight: '700', fontSize: '1.1rem', marginBottom: '0.25rem' }}>Kasarita v1.0</div>
         <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>
           MCP-enabled ESP32-S3 voice-driven student productivity system.

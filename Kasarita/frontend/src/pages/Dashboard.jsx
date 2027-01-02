@@ -1,33 +1,34 @@
 import React, { useState, useEffect } from 'react'
 import { useApp } from '../context/store.jsx'
-import { Sparkles, Check, CheckCircle2, Flame, Timer, ArrowRight, Trophy, BookOpen, ChevronLeft, ChevronRight, Lightbulb, Bell, Trash2 } from 'lucide-react'
+import { Sparkles, Check, CheckCircle2, Flame, Timer, ArrowRight, Trophy, BookOpen, ChevronLeft, ChevronRight, Lightbulb, Bell, Plus, Pencil, Trash2 } from 'lucide-react'
 import { fmtDate, fmtDateTime, sortTasksByPriorityAndDueDate } from '../utils.js'
 import { getLevelTitle } from '../levelTitles.js'
 
-const CS_FACTS = [
-  { emoji: '🧮', fact: 'The first computer bug was an actual bug — a moth found trapped in a relay of the Harvard Mark II computer in 1947 by Grace Hopper.' },
-  { emoji: '💾', fact: 'The first hard disk drive, the IBM 350, was introduced in 1956 and could store just 3.75 MB — about the size of one MP3 song today.' },
-  { emoji: '🌐', fact: 'The internet was invented in 1969 as ARPANET, a US military project. The first message ever sent was "lo" — the system crashed before "login" could finish.' },
-  { emoji: '🐍', fact: 'Python was named after the British comedy group Monty Python, not the snake. Its creator, Guido van Rossum, was reading Monty Python\'s scripts when he designed it.' },
-  { emoji: '⚡', fact: 'A modern CPU can execute billions of instructions per second. If a human performed one operation per second, it would take 31 years to match what a CPU does in 1 second.' },
-  { emoji: '🔢', fact: 'All data in a computer is ultimately stored as binary (0s and 1s). A single "bit" is the smallest unit of data — short for "binary digit".' },
-  { emoji: '🎮', fact: 'The first video game ever created was "Tennis for Two" in 1958, displayed on an oscilloscope screen. Pong came 14 years later in 1972.' },
-  { logo: true, fact: 'The term "Artificial Intelligence" was coined by John McCarthy in 1956 at the Dartmouth Conference — the same year the first AI program was written.' },
-  { emoji: '📱', fact: 'There are more mobile phones on Earth than toothbrushes. As of 2024, over 6.9 billion people own a smartphone.' },
-  { emoji: '🔐', fact: 'Modern encryption uses 256-bit keys. Breaking one would take longer than the current age of the universe, even with the fastest supercomputer.' },
-  { emoji: '☁️', fact: 'The "cloud" is just someone else\'s computer — millions of physical servers in massive data centers around the world.' },
-  { emoji: '🔗', fact: 'The World Wide Web and the Internet are NOT the same thing. The Internet is the network; the Web is just one service that runs on it.' },
-  { emoji: '🌍', fact: 'Google processes over 8.5 billion searches per day — about 99,000 every single second.' },
-  { emoji: '🧬', fact: 'DNA can store data too! Scientists have encoded entire movies, books, and operating systems into synthetic DNA strands.' },
-  { emoji: '🖥️', fact: 'The Apollo 11 spacecraft that landed on the moon had less computing power than a modern USB flash drive.' },
-  { emoji: '♾️', fact: 'There are only 10 types of people in the world: those who understand binary, and those who don\'t.' },
-  { emoji: '📡', fact: 'Wi-Fi stands for nothing — it was created as a marketing brand name. The "Fi" doesn\'t stand for "fidelity"; the inventor made it rhyme with Hi-Fi.' },
-  { emoji: '🧩', fact: 'The Linux kernel, which powers Android phones, servers, and supercomputers, started as a hobby project by a Finnish student named Linus Torvalds in 1991.' },
-  { emoji: '🚀', fact: 'SpaceX rockets run on Linux. NASA, Tesla, and most of the world\'s top 500 supercomputers also use Linux-based operating systems.' },
-  { emoji: '🪲', fact: 'On average, professional software has 15–50 bugs per 1,000 lines of code. Space Shuttle software had less than 1 bug per 420,000 lines — the most reliable code ever written.' },
-  { emoji: '🌟', fact: 'The first programmer in history was Ada Lovelace — a mathematician who wrote the first algorithm intended to be processed by Charles Babbage\'s Analytical Engine in 1843.' },
-  { emoji: '📟', fact: 'Bluetooth is named after Harald Bluetooth, a 10th-century Danish king who unified dissonant Danish tribes — just like the protocol unifies different communication protocols.' },
-  { emoji: '🔋', fact: 'If a car improved as fast as computer chips have since 1971, it would now travel at 300,000 mph, cost $0.004, and get 2 million miles per gallon.' }
+const STUDENT_FACTS = [
+  { emoji: '🔁', fact: 'Study tip: close your notes and try to recall the key ideas before checking what you missed.' },
+  { emoji: '📅', fact: 'Study tip: reviewing material across several days helps you remember it longer than cramming it all at once.' },
+  { emoji: '🗣️', fact: 'Study tip: explain a new idea in your own words. If you get stuck, you have found a useful point to review.' },
+  { emoji: '🎯', fact: 'Study tip: set a specific goal for each study block, such as solving three practice problems.' },
+  { emoji: '🔀', fact: 'Study tip: mix related problem types during practice so you learn when to use each method.' },
+  { emoji: '💤', fact: 'Sleep helps the brain organize and strengthen memories formed while learning.' },
+  { emoji: '✍️', fact: 'Study tip: after reading a section, write a short summary from memory, then compare it with your notes.' },
+  { emoji: '⏱️', fact: 'Study tip: try a focused work block followed by a short break, and adjust the timing to what helps you focus.' },
+  { emoji: '✅', fact: 'Study tip: when checking an answer, explain why it is correct instead of only memorizing the result.' },
+  { emoji: '📵', fact: 'Study tip: silencing nonessential notifications can reduce interruptions during a focus block.' },
+  { emoji: '🧩', fact: 'Study tip: break a large assignment into small actions, then choose the next action you can finish.' },
+  { emoji: '🔎', fact: 'Study tip: when you get stuck, name the exact step or idea that is confusing before searching for help.' },
+  { emoji: '🌙', fact: 'A day on Venus lasts about 243 Earth days, while a year there lasts about 225 Earth days.' },
+  { emoji: '🐙', fact: 'An octopus has three hearts: two move blood to the gills, and one moves it to the rest of the body.' },
+  { emoji: '❄️', fact: 'Liquid water is densest at about 4°C, which is why colder water and ice behave differently in lakes.' },
+  { emoji: '🦇', fact: 'Bats are the only mammals capable of sustained powered flight.' },
+  { emoji: '🌊', fact: 'The Pacific Ocean covers more area than all of Earth’s land combined.' },
+  { emoji: '☀️', fact: 'Sunlight takes about eight minutes and twenty seconds to travel from the Sun to Earth.' },
+  { emoji: '🌍', fact: 'At the equator, Earth’s rotation carries the surface at roughly 1,670 kilometers per hour.' },
+  { emoji: '🏜️', fact: 'Antarctica is the world’s largest desert because deserts are defined by very low precipitation.' },
+  { emoji: '🍓', fact: 'Botanically, bananas are berries, while strawberries are not classified as true berries.' },
+  { emoji: '🐝', fact: 'Honeybees use a “waggle dance” to share information about the direction and distance of food.' },
+  { emoji: '🌩️', fact: 'A lightning channel can heat nearby air to temperatures several times hotter than the Sun’s surface.' },
+  { emoji: '📖', fact: 'The first modern Olympic Games were held in Athens in 1896.' }
 ]
 
 export default function Dashboard() {
@@ -49,7 +50,7 @@ export default function Dashboard() {
     openModal
   } = useApp()
 
-  const [factIndex, setFactIndex] = useState(() => Math.floor(Math.random() * CS_FACTS.length))
+  const [factIndex, setFactIndex] = useState(() => Math.floor(Math.random() * STUDENT_FACTS.length))
   const [factFading, setFactFading] = useState(false)
 
   useEffect(() => {
@@ -60,7 +61,7 @@ export default function Dashboard() {
   function rotateFact(dir) {
     setFactFading(true)
     setTimeout(() => {
-      setFactIndex((i) => (i + dir + CS_FACTS.length) % CS_FACTS.length)
+      setFactIndex((i) => (i + dir + STUDENT_FACTS.length) % STUDENT_FACTS.length)
       setFactFading(false)
     }, 250)
   }
@@ -113,9 +114,9 @@ export default function Dashboard() {
           <div className="xp-details">
             <div className="xp-header">
               <span style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', color: 'var(--text-main)' }}>
-                <Trophy size={16} color="var(--accent-amber)" /> Level {level} · {getLevelTitle(level)}
+                <Trophy size={16} color="var(--accent-violet)" /> Level {level} · {getLevelTitle(level)}
               </span>
-              <span style={{ color: 'var(--accent-pink)' }}>{currentLevelXp} / {xpToNextLevel} XP</span>
+              <span style={{ color: 'var(--accent-violet)' }}>{currentLevelXp} / {xpToNextLevel} XP</span>
             </div>
             <div className="xp-progress-bar">
               <div
@@ -132,9 +133,9 @@ export default function Dashboard() {
         {/* Streak & Today's Progress Card */}
         <div className="glass-card streak-card" data-tour="dashboard-streak" style={{ flexDirection: 'column', alignItems: 'flex-start', justifyContent: 'center' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-            <span className="flame-icon">🔥</span>
+            <Flame className="flame-icon" size={36} color="var(--accent-violet)" />
             <div>
-              <div style={{ fontSize: '1.5rem', fontWeight: '800', color: 'var(--accent-amber)' }}>
+              <div style={{ fontSize: '1.5rem', fontWeight: '800', color: 'var(--accent-violet)' }}>
                 {userData?.gamification?.streak || 0} Days
               </div>
               <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>Study Streak Active</div>
@@ -143,7 +144,7 @@ export default function Dashboard() {
           <div style={{ width: '100%', marginTop: '1rem', paddingTop: '0.75rem', borderTop: '1px solid var(--border-card)' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.85rem', marginBottom: '0.3rem' }}>
               <span>Today's Task Progress</span>
-              <span style={{ fontWeight: '700', color: 'var(--accent-emerald)' }}>{completionRate}%</span>
+              <span style={{ fontWeight: '700', color: 'var(--accent-violet)' }}>{completionRate}%</span>
             </div>
             <div className="xp-progress-bar" style={{ height: '8px' }}>
               <div className="xp-progress-fill" style={{ width: `${completionRate}%` }} />
@@ -167,7 +168,7 @@ export default function Dashboard() {
 
           {todayTasks.length === 0 ? (
             <div style={{ textAlign: 'center', padding: '2rem 1rem', color: 'var(--text-muted)' }}>
-              <CheckCircle2 size={36} color="var(--accent-emerald)" style={{ margin: '0 auto 0.5rem', display: 'block' }} />
+              <CheckCircle2 size={36} color="var(--accent-violet)" style={{ margin: '0 auto 0.5rem', display: 'block' }} />
               All caught up! All tasks completed today.
             </div>
           ) : (
@@ -213,9 +214,9 @@ export default function Dashboard() {
         <div className="glass-card" data-tour="dashboard-quests">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem' }}>
             <h3 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <Sparkles size={20} color="var(--accent-amber)" /> Quests
+              <Sparkles size={20} color="var(--accent-violet)" /> Quests
             </h3>
-            <span style={{ fontSize: '0.8rem', color: 'var(--accent-amber)', fontWeight: '700' }}>
+            <span style={{ fontSize: '0.8rem', color: 'var(--accent-violet)', fontWeight: '700' }}>
               Bonus XP Available
             </span>
           </div>
@@ -228,8 +229,8 @@ export default function Dashboard() {
                 style={{
                   padding: '0.85rem 1rem',
                   borderRadius: 'var(--radius-md)',
-                  background: quest.completed ? 'rgba(16, 185, 129, 0.1)' : 'rgba(15, 23, 42, 0.6)',
-                  border: quest.completed ? '1px solid rgba(16, 185, 129, 0.3)' : '1px solid var(--border-card)',
+                  background: quest.completed ? 'rgba(139, 92, 246, 0.12)' : 'rgba(15, 23, 42, 0.6)',
+                  border: quest.completed ? '1px solid rgba(139, 92, 246, 0.35)' : '1px solid var(--border-card)',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between'
@@ -246,7 +247,7 @@ export default function Dashboard() {
                     </div>
                   </div>
                 </div>
-                <span style={{ fontSize: '0.8rem', fontWeight: '700', color: 'var(--accent-pink)' }}>
+                <span style={{ fontSize: '0.8rem', fontWeight: '700', color: 'var(--accent-violet)' }}>
                   +{quest.xpReward} XP
                 </span>
               </div>
@@ -256,9 +257,19 @@ export default function Dashboard() {
       </div>
 
       <section className="glass-card" data-tour="dashboard-reminders" aria-labelledby="dashboard-reminders-title">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', marginBottom: '1rem' }}>
-          <Bell size={18} color="var(--accent-amber)" />
-          <h2 id="dashboard-reminders-title" style={{ margin: 0, fontSize: '1.1rem' }}>Reminders</h2>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '1rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+            <Bell size={18} color="var(--accent-violet)" />
+            <h2 id="dashboard-reminders-title" style={{ margin: 0, fontSize: '1.1rem' }}>Reminders</h2>
+          </div>
+          <button
+            className="icon-btn"
+            onClick={() => openModal('reminder')}
+            aria-label="Add reminder"
+            title="Add reminder"
+          >
+            <Plus size={16} />
+          </button>
         </div>
         {remindersLoadError ? (
           <p style={{ color: 'var(--text-muted)', margin: 0 }}>Reminders could not be loaded. Please try again later.</p>
@@ -282,6 +293,14 @@ export default function Dashboard() {
                   </span>
                 </div>
                 <div className="dashboard-reminder-actions">
+                  <button
+                    className="icon-btn"
+                    onClick={() => openModal('reminder', reminder)}
+                    aria-label={`Edit ${sentenceCase(reminder.title)}`}
+                    title="Edit reminder"
+                  >
+                    <Pencil size={15} />
+                  </button>
                   {reminder.status === 'completed' ? (
                     <span className="dashboard-reminder-done">
                       <CheckCircle2 size={16} aria-hidden="true" /> Done
@@ -311,15 +330,15 @@ export default function Dashboard() {
         )}
       </section>
 
-      {/* CS Fun Fact Card (Did You Know?) */}
+      {/* Student tips and trivia */}
       <div className="funfact-card" data-tour="dashboard-funfact">
         <div className="funfact-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <Lightbulb size={17} color="var(--accent-amber)" />
+            <Lightbulb size={17} color="var(--accent-violet)" />
             <span className="funfact-label">Did You Know?</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <span className="funfact-counter">{factIndex + 1} / {CS_FACTS.length}</span>
+            <span className="funfact-counter">{factIndex + 1} / {STUDENT_FACTS.length}</span>
             <button className="funfact-nav-btn" onClick={() => rotateFact(-1)} title="Previous fact">
               <ChevronLeft size={16} />
             </button>
@@ -330,14 +349,12 @@ export default function Dashboard() {
         </div>
 
         <div className={`funfact-body ${factFading ? 'fading' : ''}`}>
-          {CS_FACTS[factIndex].logo
-            ? <img className="funfact-logo" src="/kasarita_icon.png" alt="" aria-hidden="true" />
-            : <span className="funfact-emoji">{CS_FACTS[factIndex].emoji}</span>}
-          <p className="funfact-text">{CS_FACTS[factIndex].fact}</p>
+          <span className="funfact-emoji">{STUDENT_FACTS[factIndex].emoji}</span>
+          <p className="funfact-text">{STUDENT_FACTS[factIndex].fact}</p>
         </div>
 
         <div className="funfact-dots">
-          {CS_FACTS.map((_, i) => (
+          {STUDENT_FACTS.map((_, i) => (
             <button
               key={i}
               className={`funfact-dot ${i === factIndex ? 'active' : ''}`}

@@ -1,9 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useApp, useStudyTimer } from '../context/store.jsx'
 import {
-  Timer, Play, Pause, RotateCcw, CheckCircle2, Target, TrendingUp, Square
+  Timer, Play, Pause, RotateCcw, CheckCircle2, Target, TrendingUp, Square, Flame
 } from 'lucide-react'
-import { getSubjectColors } from '../subjectConfig.js'
+import { DEFAULT_SUBJECT_ACCENT_COLOR, getSubjectColors } from '../subjectConfig.js'
 
 const DURATIONS = [
   { label: '10 min', minutes: 10, desc: 'Rest & Review' },
@@ -85,7 +85,7 @@ function CircleTimer({
         </div>
         <div className="timer-digits">{fmt(displayedSecondsLeft)}</div>
         <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
-          {pct === 0 ? '🎉 Done!' : 'remaining'}
+          {pct === 0 ? 'Done' : 'remaining'}
         </div>
         <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
           {durationMinutes} min{durationInfo ? ` · ${durationInfo.desc}` : ' session'}
@@ -109,12 +109,13 @@ export default function Study() {
 
   const subjects = useMemo(() => {
     const activeSubjects = subjectRecords.filter((subject) => !subject.archived_at)
-    const colors = getSubjectColors(activeSubjects.map((subject) => subject.name))
+    const accentColor = userData?.appAccentColor || userData?.subjectAccentColor || DEFAULT_SUBJECT_ACCENT_COLOR
+    const colors = getSubjectColors(activeSubjects.map((subject) => subject.name), accentColor)
     return activeSubjects.map((subject) => ({
       ...subject,
       ...colors[subject.name]
     }))
-  }, [subjectRecords])
+  }, [subjectRecords, userData?.appAccentColor, userData?.subjectAccentColor])
   const completedTaskCount = useMemo(
     () => userData?.tasks?.filter((task) => task.status === 'Done').length || 0,
     [userData?.tasks]
@@ -245,7 +246,7 @@ export default function Study() {
       <div className="page-header" style={{ marginBottom: 0 }}>
         <div className="page-title-group">
           <h1 style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-            <Timer color="var(--accent-emerald)" /> Study Focus Timer
+            <Timer color="var(--accent-violet)" /> Study Focus Timer
           </h1>
           <p className="page-subtitle">Use focused study sessions to earn XP and build your streak.</p>
         </div>
@@ -253,15 +254,15 @@ export default function Study() {
 
       {/* Stats Row */}
       <div className="grid-4" data-tour="study-stats">
-        <div className="glass-card stat-mini" style={{ borderColor: 'rgba(16,185,129,0.3)' }}>
-          <TrendingUp size={20} color="var(--accent-emerald)" />
+        <div className="glass-card stat-mini" style={{ borderColor: 'rgba(139,92,246,0.3)' }}>
+          <TrendingUp size={20} color="var(--accent-violet)" />
           <div>
             <div className="stat-val">{totalMinutes}m</div>
             <div className="stat-lbl">Total Studied</div>
           </div>
         </div>
-        <div className="glass-card stat-mini" style={{ borderColor: 'rgba(245,158,11,0.3)' }}>
-          <span style={{ fontSize: '1.4rem' }}>🔥</span>
+        <div className="glass-card stat-mini" style={{ borderColor: 'rgba(139,92,246,0.3)' }}>
+          <Flame size={20} color="var(--accent-violet)" />
           <div>
             <div className="stat-val">{userData?.gamification?.streak || 0} days</div>
             <div className="stat-lbl">Study Streak</div>
@@ -274,8 +275,8 @@ export default function Study() {
             <div className="stat-lbl">Pomodoros Done</div>
           </div>
         </div>
-        <div className="glass-card stat-mini" style={{ borderColor: 'rgba(6,182,212,0.3)' }}>
-          <CheckCircle2 size={20} color="var(--accent-cyan)" />
+        <div className="glass-card stat-mini" style={{ borderColor: 'rgba(139,92,246,0.3)' }}>
+          <CheckCircle2 size={20} color="var(--accent-violet)" />
           <div>
             <div className="stat-val">{completedTaskCount}</div>
             <div className="stat-lbl">Tasks Completed</div>
@@ -292,7 +293,7 @@ export default function Study() {
             subject={pomodoroBreak
               ? pomodoroBreak.minutes === POMODORO_LONG_BREAK_MINUTES ? 'Long break' : 'Short break'
               : isIdle ? activeSubject?.name || 'Choose a subject' : studyTimer.subject}
-            subjectColor={activeSubject?.color || 'var(--accent-emerald)'}
+            subjectColor={activeSubject?.color || userData?.appAccentColor || userData?.subjectAccentColor || DEFAULT_SUBJECT_ACCENT_COLOR}
             durationMinutes={pomodoroBreak ? pomodoroBreak.minutes : isIdle ? activeDuration : studyTimer.durationMinutes}
             isRunning={Boolean(pomodoroBreak || (!isIdle && studyTimer.isRunning))}
             startedAt={studyTimer.started_at}
@@ -403,9 +404,9 @@ export default function Study() {
                 : 'Take a short break, then your next focus session will start.'}
             </div>
           ) : isFinished && (
-            <div style={{ textAlign: 'center', padding: '1rem', background: 'rgba(16,185,129,0.1)', borderRadius: 'var(--radius-md)', border: '1px solid rgba(16,185,129,0.3)', width: '100%' }}>
-              <div style={{ fontSize: '1.5rem', marginBottom: '0.25rem' }}>🎉</div>
-              <div style={{ fontWeight: '700', color: 'var(--accent-emerald)' }}>Session Complete!</div>
+            <div style={{ textAlign: 'center', padding: '1rem', background: 'rgba(139,92,246,0.1)', borderRadius: 'var(--radius-md)', border: '1px solid rgba(139,92,246,0.3)', width: '100%' }}>
+              <CheckCircle2 size={24} color="var(--accent-violet)" style={{ marginBottom: '0.25rem' }} />
+              <div style={{ fontWeight: '700', color: 'var(--accent-violet)' }}>Session Complete!</div>
               <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>Your session has been saved to your progress.</div>
             </div>
           )}

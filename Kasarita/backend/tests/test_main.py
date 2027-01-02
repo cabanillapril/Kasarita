@@ -1537,6 +1537,12 @@ def test_reminders_rest_endpoint(tmp_path, monkeypatch):
     assert delete_response.json()["status"] == "ok"
     assert client.get("/reminders").json()["reminders"] == []
 
+    date_only_response = client.post(
+        "/reminders",
+        json={"title": "Review notes", "remind_at": "2030-11-12"},
+    )
+    assert date_only_response.json()["reminder"]["remind_at"] == "2030-11-12"
+
 
 def test_device_status_only_reports_an_active_rfid_user_for_the_current_account(monkeypatch):
     from app import main
@@ -1570,7 +1576,13 @@ def test_browser_push_subscription_sends_once_and_honors_preferences(tmp_path, m
     monkeypatch.setenv("VAPID_PRIVATE_KEY", "test-private-key")
     monkeypatch.setattr(main, "current_user", lambda request: {"id": "push-user"})
     delivered = []
-    monkeypatch.setattr(main, "webpush", lambda **kwargs: delivered.append(json.loads(kwargs["data"])))
+    vapid_claims = []
+
+    def fake_webpush(**kwargs):
+        delivered.append(json.loads(kwargs["data"]))
+        vapid_claims.append(kwargs["vapid_claims"])
+
+    monkeypatch.setattr(main, "webpush", fake_webpush)
 
     subscription = {
         "endpoint": "https://fcm.googleapis.com/fcm/send/test-subscription",
@@ -1593,6 +1605,7 @@ def test_browser_push_subscription_sends_once_and_honors_preferences(tmp_path, m
     assert first.json()["delivered"] == 1
     assert duplicate.json()["delivered"] == 0
     assert len(delivered) == 1
+    assert vapid_claims[0]["aud"] == "https://fcm.googleapis.com"
 
     preferences = client.put(
         "/notifications/preferences",
@@ -1602,6 +1615,100 @@ def test_browser_push_subscription_sends_once_and_honors_preferences(tmp_path, m
     notification["source_key"] = "study-session-2"
     disabled = client.post("/notifications/push", json=notification)
     assert disabled.json()["delivered"] == 0
+
+
+def test_reminder_due_check_respects_optional_time():
+    from datetime import date, datetime, timezone
+    from app.main import _push_value_is_due
+
+    before_due_time = datetime(2030, 11, 10, 1, 29, 59, tzinfo=timezone.utc)
+    at_due_time = datetime(2030, 11, 10, 1, 30, tzinfo=timezone.utc)
+    today = date(2030, 11, 10)
+
+    assert not _push_value_is_due("2030-11-10T09:30:00+08:00", before_due_time, today)
+    assert not _push_value_is_due("2030-11-10T09:30:00", before_due_time, today)
+    assert _push_value_is_due("2030-11-10T09:30:00+08:00", at_due_time, today)
+    assert _push_value_is_due("2030-11-10", before_due_time, today)
+    assert not _push_value_is_due("2030-11-11", before_due_time, today)
+
+
+def test_supabase_push_delivery_unwraps_subscription_record(monkeypatch):
+    from app import main
+
+    user_id = "12345678-1234-1234-1234-123456789abc"
+    subscription = {
+        "endpoint": "https://fcm.googleapis.com/fcm/send/supabase-subscription",
+        "keys": {"p256dh": "public-key", "auth": "auth-secret"},
+    }
+    monkeypatch.setattr(main, "use_supabase", lambda: True)
+    monkeypatch.setenv("VAPID_PRIVATE_KEY", "test-private-key")
+    requests = []
+
+    def fake_supabase_request(method, table, **kwargs):
+        requests.append((method, table))
+        if table == "push_preferences":
+            return []
+        if table == "push_subscriptions":
+            return [{"subscription": subscription}]
+        if table == "push_notification_deliveries" and method == "GET":
+            return []
+        if table == "push_notification_deliveries" and method == "POST":
+            return []
+        raise AssertionError(f"Unexpected Supabase request: {method} {table}")
+
+    monkeypatch.setattr(main.mcp_module, "supabase_request", fake_supabase_request)
+    delivered = []
+    monkeypatch.setattr(main, "webpush", lambda **kwargs: delivered.append(kwargs["subscription_info"]))
+
+    result = main._deliver_push_notification(
+        user_id,
+        {"type": "study", "title": "Session complete", "message": "Test"},
+        "study-session-test",
+    )
+
+    assert result == (1, 0)
+    assert delivered == [subscription]
+    assert requests == [
+        ("GET", "push_preferences"),
+        ("GET", "push_subscriptions"),
+        ("GET", "push_notification_deliveries"),
+        ("POST", "push_notification_deliveries"),
+    ]
+
+
+def test_background_push_skips_unowned_supabase_reminders_and_tasks(monkeypatch):
+    from app import main
+
+    monkeypatch.setattr(main, "use_supabase", lambda: True)
+    monkeypatch.setattr(main, "_open_unpaused_study_sessions", lambda: [])
+    requests = []
+
+    def fake_supabase_request(method, table, **kwargs):
+        requests.append((table, kwargs.get("params", {})))
+        if table == "reminders":
+            return [{
+                "id": "unowned-reminder",
+                "user_id": None,
+                "title": "Unowned reminder",
+                "remind_at": "2000-01-01",
+                "status": "pending",
+            }]
+        if table == "tasks":
+            return [{
+                "id": "unowned-task",
+                "user_id": None,
+                "title": "Unowned task",
+                "due_date": "2000-01-01",
+                "status": "pending",
+            }]
+        raise AssertionError(f"Unexpected Supabase request for {table}")
+
+    monkeypatch.setattr(main.mcp_module, "supabase_request", fake_supabase_request)
+
+    main.push_due_notifications()
+
+    assert [table for table, _ in requests] == ["reminders", "tasks"]
+    assert all(params["user_id"] == "not.is.null" for _, params in requests)
 
 
 def test_background_push_delivers_due_reminders_only_once(tmp_path, monkeypatch):
@@ -1819,6 +1926,18 @@ def test_spoken_calendar_dates_resolve_in_manila_calendar(monkeypatch):
         "create_reminder",
         {"title": "dentist appointment", "remind_at": "2026-11-11"},
     )
+    assert interpret_command("remind me to take a bath at 9:50") == (
+        "create_reminder",
+        {"title": "take a bath", "remind_at": "2026-11-10T09:50:00"},
+    )
+    assert interpret_command("remind me to eat today this 10:50 am") == (
+        "create_reminder",
+        {"title": "eat", "remind_at": "2026-11-10T10:50:00"},
+    )
+    assert interpret_command("remind me to take a bath at 9:50 on November 12, 2026") == (
+        "create_reminder",
+        {"title": "take a bath", "remind_at": "2026-11-12T09:50:00"},
+    )
     assert interpret_command("add task about my programming assignment tomorrow") == (
         "create_task",
         {"title": "programming assignment", "due_date": "2026-11-11"},
@@ -1848,6 +1967,34 @@ def test_task_and_reminder_tools_normalize_spoken_dates(tmp_path, monkeypatch):
     reminder = create_reminder("about my Call Mom tomorrow")
     assert reminder["title"] == "Call Mom"
     assert reminder["remind_at"] == resolve_calendar_date("tomorrow")
+
+
+def test_reminder_time_phrases_use_today_or_their_specified_date(tmp_path, monkeypatch):
+    from datetime import date
+    from app import mcp
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "reminder-times.db"))
+    monkeypatch.setattr(mcp, "manila_today", lambda now=None: date(2030, 11, 10))
+
+    time_only = mcp.create_reminder("take a bath at 9:50")
+    assert time_only["title"] == "take a bath"
+    assert time_only["remind_at"] == "2030-11-10T01:50:00+00:00"
+
+    specified_date = mcp.create_reminder("take a bath on 2030-11-12 at 9:50")
+    assert specified_date["title"] == "take a bath"
+    assert specified_date["remind_at"] == "2030-11-12T01:50:00+00:00"
+
+    time_argument = mcp.create_reminder("take a bath", "9:50")
+    assert time_argument["remind_at"] == "2030-11-10T01:50:00+00:00"
+
+    date_only = mcp.create_reminder("take a bath", "2030-11-12")
+    assert date_only["remind_at"] == "2030-11-12"
+
+    spoken = mcp.create_reminder("eat today this 10:50 am")
+    assert spoken["title"] == "eat"
+    assert spoken["remind_at"] == "2030-11-10T02:50:00+00:00"
 
 
 def test_create_reminder_retries_legacy_supabase_without_status(monkeypatch):

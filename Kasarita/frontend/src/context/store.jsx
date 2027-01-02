@@ -1,11 +1,13 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { uid, todayISO, fmtDate, cap, normalizeTaskPriority } from '../utils.js'
+import { DEFAULT_SUBJECT_ACCENT_COLOR } from '../subjectConfig.js'
 
 const STORAGE_KEY = 'kasarita_state_v3'
 const THEME_STORAGE_KEY = 'kasarita_theme'
 const ROUTE_STORAGE_KEY = 'kasarita_route'
 const VALID_ROUTES = new Set(['dashboard', 'tasks', 'chat', 'study', 'progress', 'analytics', 'settings'])
 const MAX_CACHED_MESSAGES = 100
+const MAX_NOTIFICATIONS_PER_TYPE = 20
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 const WS_BASE = API_BASE.replace(/^http/, 'ws') + '/ws'
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || ''
@@ -16,6 +18,21 @@ const DEFAULT_NOTIFICATION_PREFERENCES = {
   reminder: true,
   study: true,
   reward: true
+}
+
+function limitNotificationsByType(notifications) {
+  const counts = new Map()
+  return (Array.isArray(notifications) ? notifications : []).filter((notification) => {
+    const type = notification?.type || 'other'
+    const count = counts.get(type) || 0
+    if (count >= MAX_NOTIFICATIONS_PER_TYPE) return false
+    counts.set(type, count + 1)
+    return true
+  })
+}
+
+function isHexColor(value) {
+  return typeof value === 'string' && /^#[\da-f]{6}$/i.test(value)
 }
 
 const AppContext = createContext(null)
@@ -212,11 +229,14 @@ function updateTaskQuestProgress(data) {
 function defaultUserData() {
   return {
     profileImage: null,
+    subjectAccentColor: DEFAULT_SUBJECT_ACCENT_COLOR,
+    appAccentColor: null,
     tasks: [],
     events: [],
     messages: [],
     notifications: [],
-    dismissedNotificationKeys: [],
+    notificationSourceKeys: [],
+    progressNotificationSnapshot: null,
     notificationPreferences: { ...DEFAULT_NOTIFICATION_PREFERENCES },
     gamification: {
       xp: 0,
@@ -226,6 +246,29 @@ function defaultUserData() {
       quests: INITIAL_QUESTS,
       subjectTime: {}
     }
+  }
+}
+
+function getProgressNotificationSnapshot(progress) {
+  const xp = Number(progress.xp) || 0
+  return {
+    xp,
+    level: Math.floor(xp / 250) + 1,
+    streak: Number(progress.streak) || 0,
+    lastStudyDate: progress.lastStudyDate || null,
+    achievements: Object.fromEntries(
+      (Array.isArray(progress.achievements) ? progress.achievements : [])
+        .filter((achievement) => achievement?.id)
+        .map((achievement) => [achievement.id, Boolean(achievement.unlocked)])
+    ),
+    quests: Object.fromEntries(
+      (Array.isArray(progress.quests) ? progress.quests : [])
+        .filter((quest) => quest?.id)
+        .map((quest) => [quest.id, {
+          completed: Boolean(quest.completed),
+          periodKey: quest.period_key || ''
+        }])
+    )
   }
 }
 
@@ -255,10 +298,22 @@ function loadState() {
     if (!parsed.data || !parsed.authToken || !parsed.refreshToken || parsed.users?.some((user) => user.password)) return defaultState()
     const defaultGamification = defaultUserData().gamification
     parsed.data = Object.fromEntries(
-      Object.entries(parsed.data).map(([userId, data]) => [
-        userId,
-        {
+      Object.entries(parsed.data).map(([userId, data]) => {
+        const notifications = Array.isArray(data.notifications) ? data.notifications : []
+        return [userId, {
           ...data,
+          appAccentColor: isHexColor(data.appAccentColor)
+            ? data.appAccentColor
+            : isHexColor(data.subjectAccentColor) &&
+                data.subjectAccentColor.toLowerCase() !== DEFAULT_SUBJECT_ACCENT_COLOR
+              ? data.subjectAccentColor
+              : null,
+          notifications: limitNotificationsByType(notifications),
+          notificationSourceKeys: [...new Set([
+            ...(Array.isArray(data.notificationSourceKeys) ? data.notificationSourceKeys : []),
+            ...(Array.isArray(data.dismissedNotificationKeys) ? data.dismissedNotificationKeys : []),
+            ...notifications.map((item) => item?.sourceKey).filter(Boolean)
+          ])],
           tasks: (data.tasks || []).filter((task) => !task.isSaving).map((task) => ({
             ...task,
             priority: normalizeTaskPriority(task.priority)
@@ -279,11 +334,12 @@ function loadState() {
               ? data.gamification.subjectTime
               : defaultGamification.subjectTime
           }
-        }
-      ])
+        }]
+      })
     )
     Object.values(parsed.data).forEach((data) => {
       delete data.gamification.subjects
+      delete data.dismissedNotificationKeys
     })
     return parsed
   } catch (e) {
@@ -315,6 +371,7 @@ export function AppProvider({ children }) {
   const [state, setState] = useState(loadState)
   const [theme, setTheme] = useState(loadTheme)
   const pushNotificationSnapshotRef = useRef({ userId: null, ids: new Set() })
+  const progressNotificationSnapshotRef = useRef({ userId: null, snapshot: null })
   const [reminders, setReminders] = useState([])
   const [subjects, setSubjects] = useState([])
   const [studySessions, setStudySessions] = useState([])
@@ -425,6 +482,30 @@ export function AppProvider({ children }) {
   }, [currentUser])
 
   useEffect(() => {
+    const root = document.documentElement
+    const accentColor = isHexColor(userData.appAccentColor) ? userData.appAccentColor : null
+    const accentProperties = [
+      '--accent-violet',
+      '--accent-indigo',
+      '--accent-emerald',
+      '--accent-amber',
+      '--accent-cyan'
+    ]
+    const gradientProperties = ['--gradient-xp', '--gradient-study', '--gradient-streak']
+    const properties = [...accentProperties, ...gradientProperties]
+
+    if (!accentColor) {
+      properties.forEach((property) => root.style.removeProperty(property))
+      return
+    }
+
+    accentProperties.forEach((property) => root.style.setProperty(property, accentColor))
+    gradientProperties.forEach((property) => {
+      root.style.setProperty(property, `linear-gradient(135deg, ${accentColor}, ${accentColor})`)
+    })
+  }, [userData.appAccentColor])
+
+  useEffect(() => {
     const userId = currentUser?.id
     if (!userId) return
 
@@ -508,6 +589,47 @@ export function AppProvider({ children }) {
     })
   }
 
+  function setAppAccentColor(accentColor) {
+    const user = currentUserRef.current
+    if (!user || !isHexColor(accentColor)) return
+    mutateUserData(user.id, (data) => ({
+      ...data,
+      subjectAccentColor: accentColor,
+      appAccentColor: accentColor
+    }))
+  }
+
+  async function updateProfileName(name) {
+    const user = currentUserRef.current
+    const fullName = String(name || '').trim()
+    if (!user) throw new Error('Sign in before changing your name.')
+    if (!fullName) throw new Error('Enter a name before saving.')
+    if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+      throw new Error('Profile editing is not configured for this app.')
+    }
+
+    const response = await authFetch(`${SUPABASE_URL}/auth/v1/user`, {
+      method: 'PUT',
+      headers: {
+        apikey: SUPABASE_ANON_KEY,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ data: { full_name: fullName } })
+    })
+    const payload = await response.json()
+    if (!response.ok) {
+      throw new Error(payload.msg || payload.message || 'Could not update your profile name.')
+    }
+
+    setState((currentState) => ({
+      ...currentState,
+      users: currentState.users.map((item) => (
+        item.id === user.id ? { ...item, name: fullName } : item
+      ))
+    }))
+    return fullName
+  }
+
   const addNotification = useCallback((type, title, message, sourceKey = null) => {
     const user = currentUserRef.current
     if (!user) return
@@ -521,9 +643,10 @@ export function AppProvider({ children }) {
       if (!preferences.enabled || !preferences[type]) return s
 
       const notifications = currentData.notifications || []
+      const sourceKeys = currentData.notificationSourceKeys || currentData.dismissedNotificationKeys || []
       if (sourceKey && (
         notifications.some((item) => item.sourceKey === sourceKey) ||
-        (currentData.dismissedNotificationKeys || []).includes(sourceKey)
+        sourceKeys.includes(sourceKey)
       )) return s
 
       const notification = {
@@ -541,7 +664,10 @@ export function AppProvider({ children }) {
           ...s.data,
           [user.id]: {
             ...currentData,
-            notifications: [notification, ...notifications].slice(0, 100),
+            notifications: limitNotificationsByType([notification, ...notifications]),
+            notificationSourceKeys: sourceKey
+              ? [...new Set([...sourceKeys, sourceKey])]
+              : sourceKeys,
             notificationPreferences: preferences
           }
         }
@@ -615,7 +741,6 @@ export function AppProvider({ children }) {
     if (!user) return
     setState((s) => {
       const currentData = s.data[user.id] || defaultUserData()
-      const notification = (currentData.notifications || []).find((item) => item.id === notificationId)
       return {
         ...s,
         data: {
@@ -623,9 +748,9 @@ export function AppProvider({ children }) {
           [user.id]: {
             ...currentData,
             notifications: (currentData.notifications || []).filter((item) => item.id !== notificationId),
-            dismissedNotificationKeys: notification?.sourceKey
-              ? [...new Set([...(currentData.dismissedNotificationKeys || []), notification.sourceKey])].slice(-100)
-              : currentData.dismissedNotificationKeys || []
+            notificationSourceKeys: [
+              ...(currentData.notificationSourceKeys || currentData.dismissedNotificationKeys || [])
+            ]
           }
         }
       }
@@ -643,11 +768,16 @@ export function AppProvider({ children }) {
       const existing = s.data[userId] || defaultUserData()
       const next = fn({
         profileImage: existing.profileImage || null,
+        subjectAccentColor: existing.subjectAccentColor || DEFAULT_SUBJECT_ACCENT_COLOR,
+        appAccentColor: existing.appAccentColor || null,
         tasks: [...(existing.tasks || [])],
         events: [...(existing.events || [])],
         messages: [...(existing.messages || [])],
         notifications: [...(existing.notifications || [])],
-        dismissedNotificationKeys: [...(existing.dismissedNotificationKeys || [])],
+        notificationSourceKeys: [
+          ...(existing.notificationSourceKeys || existing.dismissedNotificationKeys || [])
+        ],
+        progressNotificationSnapshot: existing.progressNotificationSnapshot || null,
         notificationPreferences: {
           ...DEFAULT_NOTIFICATION_PREFERENCES,
           ...(existing.notificationPreferences || {})
@@ -756,6 +886,58 @@ export function AppProvider({ children }) {
         throw new Error(payload.detail || `Progress load failed (HTTP ${response.status}).`)
       }
       if (currentUserRef.current?.id !== user.id) return
+      const snapshot = getProgressNotificationSnapshot(payload.progress)
+      const previous = progressNotificationSnapshotRef.current.userId === user.id
+        ? progressNotificationSnapshotRef.current
+        : {
+            userId: user.id,
+            snapshot: state.data[user.id]?.progressNotificationSnapshot || null
+          }
+      if (previous.userId === user.id && previous.snapshot) {
+        const oldSnapshot = previous.snapshot
+        for (const achievement of payload.progress.achievements || []) {
+          if (achievement?.unlocked && !oldSnapshot.achievements[achievement.id]) {
+            addNotification(
+              'reward',
+              'Achievement unlocked',
+              `${achievement.name} · +${achievement.xpReward || 0} XP`,
+              `achievement:${achievement.id}`
+            )
+          }
+        }
+        for (const quest of payload.progress.quests || []) {
+          const oldQuest = oldSnapshot.quests[quest?.id]
+          const periodKey = quest?.period_key || ''
+          if (
+            quest?.completed &&
+            (!oldQuest?.completed || oldQuest.periodKey !== periodKey)
+          ) {
+            addNotification(
+              'reward',
+              'Quest completed',
+              `${quest.title || 'Quest'} · +${quest.xpReward || 0} XP`,
+              `quest:${quest.id}:${periodKey || 'completed'}`
+            )
+          }
+        }
+        if (snapshot.streak > oldSnapshot.streak) {
+          addNotification(
+            'reward',
+            'Study streak extended',
+            `Your streak is now ${snapshot.streak} day${snapshot.streak === 1 ? '' : 's'}.`,
+            `streak:${snapshot.lastStudyDate || todayISO()}:${snapshot.streak}`
+          )
+        }
+        if (snapshot.level > oldSnapshot.level) {
+          addNotification(
+            'reward',
+            'Level up!',
+            `You reached level ${snapshot.level}.`,
+            `level:${snapshot.level}`
+          )
+        }
+      }
+      progressNotificationSnapshotRef.current = { userId: user.id, snapshot }
       setState((s) => {
         const currentData = s.data[user.id] || defaultUserData()
         return {
@@ -768,7 +950,8 @@ export function AppProvider({ children }) {
                 ...defaultUserData().gamification,
                 ...payload.progress,
                 subjectTime: currentData.gamification?.subjectTime || {}
-              }
+              },
+              progressNotificationSnapshot: snapshot
             }
           }
         }
@@ -824,7 +1007,7 @@ export function AppProvider({ children }) {
   }
 
   async function updateReminder(reminderId, { title, date, time }) {
-    const remindAt = `${date}T${time}:00`
+    const remindAt = time ? `${date}T${time}:00` : date
     const response = await authFetch(`${API_BASE}/reminders/${reminderId}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -1758,7 +1941,7 @@ export function AppProvider({ children }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           title: event.title,
-          remind_at: `${event.date}T${event.time}:00`
+          remind_at: event.time ? `${event.date}T${event.time}:00` : event.date
         })
       })
       const payload = await response.json()
@@ -1888,7 +2071,20 @@ export function AppProvider({ children }) {
       setState((s) => ({
         ...s,
         users: [user],
-        data: { ...clearCachedGamification(s.data), [user.id]: defaultUserData() },
+        data: {
+          ...clearCachedGamification(s.data),
+          [user.id]: {
+            ...defaultUserData(),
+            profileImage: s.data[user.id]?.profileImage || null,
+            subjectAccentColor: s.data[user.id]?.subjectAccentColor || DEFAULT_SUBJECT_ACCENT_COLOR,
+            appAccentColor: s.data[user.id]?.appAccentColor || null,
+            notificationPreferences: {
+              ...DEFAULT_NOTIFICATION_PREFERENCES,
+              ...(s.data[user.id]?.notificationPreferences || {})
+            },
+            progressNotificationSnapshot: s.data[user.id]?.progressNotificationSnapshot || null
+          }
+        },
         currentUserId: user.id,
         authToken: payload.access_token,
         refreshToken: payload.refresh_token || null
@@ -1956,6 +2152,8 @@ export function AppProvider({ children }) {
       ...(userData.notificationPreferences || {})
     },
     setProfileImage,
+    setAppAccentColor,
+    updateProfileName,
     setNotificationPreference,
     addNotification,
     markNotificationRead,

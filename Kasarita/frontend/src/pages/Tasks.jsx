@@ -127,7 +127,7 @@ export default function Tasks() {
       <div className="page-header" style={{ marginBottom: 0 }}>
         <div className="page-title-group">
           <h1 style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-            <ListTodo color="var(--accent-indigo)" /> My Tasks
+            <ListTodo color="var(--accent-violet)" /> My Tasks
           </h1>
           <p className="page-subtitle">
             {allTasks.length} tasks total · {allTasks.filter((t) => t.status === 'Done').length} completed ({completionRate}%)
@@ -142,12 +142,12 @@ export default function Tasks() {
       <div className="glass-card" data-tour="tasks-progress" style={{ padding: '1.25rem 1.5rem' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.5rem', fontSize: '0.85rem', fontWeight: '600' }}>
           <span>Overall Completion</span>
-          <span style={{ color: 'var(--accent-emerald)' }}>{completionRate}%</span>
+          <span style={{ color: 'var(--accent-violet)' }}>{completionRate}%</span>
         </div>
         <div className="xp-progress-bar" style={{ height: '10px' }}>
           <div
             className="xp-progress-fill"
-            style={{ width: `${completionRate}%`, background: 'var(--gradient-study)' }}
+            style={{ width: `${completionRate}%`, background: 'var(--gradient-xp)' }}
           />
         </div>
       </div>
@@ -238,7 +238,7 @@ export default function Tasks() {
           <div className="board-view">
             <KanbanColumn title="To Do" color="var(--accent-indigo)" tasks={todo} onToggle={toggleTask} onDelete={deleteTask} onEdit={(t) => openModal('task', t)} count={todo.length} tourTaskId={filtered[0]?.id} />
             <KanbanColumn title="In Progress" color="var(--accent-amber)" tasks={inProgress} onToggle={toggleTask} onDelete={deleteTask} onEdit={(t) => openModal('task', t)} count={inProgress.length} tourTaskId={filtered[0]?.id} />
-            <KanbanColumn title="Done" color="var(--accent-emerald)" tasks={done} onToggle={toggleTask} onDelete={deleteTask} onEdit={(t) => openModal('task', t)} count={done.length} tourTaskId={filtered[0]?.id} />
+            <KanbanColumn title="Done" color="var(--accent-violet)" tasks={done} onToggle={toggleTask} onDelete={deleteTask} onEdit={(t) => openModal('task', t)} count={done.length} tourTaskId={filtered[0]?.id} />
           </div>
         )}
       </div>

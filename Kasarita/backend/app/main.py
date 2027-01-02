@@ -77,7 +77,7 @@ from .mcp import (
     delete_voice_note,
 )
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 if not use_supabase():
     initialize_database()
 logger = logging.getLogger("uvicorn.error")
@@ -512,7 +512,11 @@ def read_push_config():
     if not public_key or not os.getenv("VAPID_PRIVATE_KEY"):
         raise HTTPException(
             status_code=503,
-            detail="Browser push is not configured. Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY on the backend.",
+            detail=(
+                "Browser push is not configured. Set VAPID_PUBLIC_KEY and "
+                "VAPID_PRIVATE_KEY in backend/.env or the backend environment, "
+                "then restart the API."
+            ),
         )
     return {"public_key": public_key}
 
@@ -787,11 +791,12 @@ DEFAULT_PUSH_PREFERENCES = {
 
 def _read_push_subscriptions(user_id: str) -> list[dict[str, Any]]:
     if use_supabase():
-        return mcp_module.supabase_request(
+        rows = mcp_module.supabase_request(
             "GET",
             "push_subscriptions",
             params={"user_id": f"eq.{user_id}", "select": "subscription"},
         )
+        return [row["subscription"] for row in rows]
     initialize_database()
     with mcp_module.connect() as connection:
         rows = connection.execute(
@@ -968,6 +973,9 @@ def _deliver_push_notification(
     notification: dict[str, Any],
     notification_key: str,
 ) -> tuple[int, int]:
+    if use_supabase() and user_id == "local-user":
+        return 0, 0
+
     preferences = _read_push_preferences(user_id)
     if not preferences.get("enabled") or not preferences.get(notification["type"]):
         return 0, 0
@@ -978,7 +986,7 @@ def _deliver_push_notification(
     private_key = os.getenv("VAPID_PRIVATE_KEY", "")
     if not private_key:
         raise RuntimeError("VAPID_PRIVATE_KEY is required to send browser push notifications.")
-    claims = {"sub": os.getenv("VAPID_SUBJECT", "mailto:admin@kasarita.local")}
+    subject = os.getenv("VAPID_SUBJECT", "mailto:admin@kasarita.local")
     payload = json.dumps({
         **notification,
         "url": "/",
@@ -987,6 +995,11 @@ def _deliver_push_notification(
     delivered = 0
     failed = 0
     for subscription in subscriptions:
+        endpoint = urlparse(subscription["endpoint"])
+        claims = {
+            "sub": subject,
+            "aud": f"{endpoint.scheme}://{endpoint.netloc}",
+        }
         try:
             webpush(
                 subscription_info=subscription,
@@ -1059,12 +1072,20 @@ def push_due_notifications() -> None:
         reminders = mcp_module.supabase_request(
             "GET",
             "reminders",
-            params={"select": "id,user_id,title,remind_at,status", "limit": "1000"},
+            params={
+                "user_id": "not.is.null",
+                "select": "id,user_id,title,remind_at,status",
+                "limit": "1000",
+            },
         )
         tasks = mcp_module.supabase_request(
             "GET",
             "tasks",
-            params={"select": "id,user_id,title,due_date,status", "limit": "1000"},
+            params={
+                "user_id": "not.is.null",
+                "select": "id,user_id,title,due_date,status",
+                "limit": "1000",
+            },
         )
     else:
         initialize_database()
@@ -1725,7 +1746,12 @@ def _format_tool_result(
             if achievements else "You haven't unlocked any achievements yet."
         )
     if tool_name == "create_reminder":
-        remind_at = format_calendar_date(result.get("remind_at"))
+        raw_remind_at = result.get("remind_at")
+        remind_at = (
+            mcp_module.format_calendar_datetime(raw_remind_at)
+            if raw_remind_at and ("T" in raw_remind_at or " " in raw_remind_at)
+            else format_calendar_date(raw_remind_at)
+        )
         return f"I created a reminder for {result['title']}" + (f" on {remind_at}." if remind_at else ".")
     if tool_name == "complete_reminder":
         return f"I marked {result.get('title', 'that reminder')} as done."

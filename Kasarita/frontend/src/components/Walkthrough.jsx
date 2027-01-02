@@ -8,7 +8,7 @@ export const WALKTHROUGH_PAGES = {
     { target: 'dashboard-streak', title: 'Keep your study streak going', description: 'Check your consecutive study days and today’s task completion progress.' },
     { target: 'dashboard-priority-tasks', title: 'See today’s priority tasks', description: 'Review what needs attention today, mark work complete, or add a new task.' },
     { target: 'dashboard-quests', title: 'Complete daily quests', description: 'Finish these small goals to earn bonus XP.' },
-    { target: 'dashboard-reminders', title: 'Keep reminders handy', description: 'Check upcoming reminders here and mark them done when you finish.' },
+    { target: 'dashboard-reminders', title: 'Keep reminders handy', description: 'Add, edit, and complete reminders from your dashboard.' },
     { target: 'dashboard-funfact', title: 'Discover a computer science fact', description: 'Browse short facts and use the arrows or dots to change the current one.' },
     { target: 'dashboard-activity', title: 'Review your Kasarita activity', description: 'See recent messages from the web app and your connected voice companion.' }
   ],

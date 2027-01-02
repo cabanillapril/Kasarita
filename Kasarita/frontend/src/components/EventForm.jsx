@@ -7,10 +7,13 @@ export default function EventForm({ onDone, existing = null, defaultType = 'Clas
   const reminderDateTime = existing?.remind_at
     ? manilaDateTimeParts(existing.remind_at)
     : null
+  const initialType = existing?.type || defaultType
   const [title, setTitle] = useState(existing?.title || '')
   const [date, setDate] = useState(reminderDateTime?.date || existing?.date || todayISO())
-  const [time, setTime] = useState(reminderDateTime?.time || existing?.time || '09:00')
-  const [type, setType] = useState(existing?.type || defaultType)
+  const [time, setTime] = useState(
+    reminderDateTime?.time ?? existing?.time ?? (initialType === 'Reminder' ? '' : '09:00')
+  )
+  const [type, setType] = useState(initialType)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
 
@@ -46,14 +49,28 @@ export default function EventForm({ onDone, existing = null, defaultType = 'Clas
           <input type="date" value={date} onChange={(e) => setDate(e.target.value)} required />
         </div>
         <div className="field">
-          <label>Time</label>
-          <input type="time" value={time} onChange={(e) => setTime(e.target.value)} required />
+          <label>{type === 'Reminder' ? 'Time (optional)' : 'Time'}</label>
+          <input
+            type="time"
+            value={time}
+            onChange={(e) => setTime(e.target.value)}
+            required={type !== 'Reminder'}
+          />
         </div>
       </div>
       {defaultType !== 'Reminder' && !existing && (
         <div className="field">
           <label>Type</label>
-          <select value={type} onChange={(e) => setType(e.target.value)}>
+          <select
+            value={type}
+            onChange={(e) => {
+              const nextType = e.target.value
+              setType(nextType)
+              setTime((currentTime) => (
+                nextType === 'Reminder' ? '' : currentTime || '09:00'
+              ))
+            }}
+          >
             <option>Class</option>
             <option>Study</option>
             <option>Exam</option>
