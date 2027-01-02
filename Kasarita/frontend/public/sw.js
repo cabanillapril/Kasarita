@@ -8,6 +8,7 @@ self.addEventListener('push', (event) => {
     badge: '/kasarita_icon.png',
     tag: notification.key || undefined,
     data: { url: notification.url || '/' },
+    vibrate: [200, 100, 200],
     silent: false
   }))
 })

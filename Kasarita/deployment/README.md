@@ -18,6 +18,8 @@ The temporary Azure pilot is available at:
 
 The frontend uses Free Azure Static Web Apps. The FastAPI backend runs in Azure Container Apps Consumption in Southeast Asia, with scale-to-zero and a maximum of one replica. [The backend image workflow](../../.github/workflows/publish-backend-image.yml) publishes to a public GitHub Container Registry (GHCR) package and deploys the published image. The Container App has been switched to GHCR; the old Basic Azure Container Registry may still exist and incur charges until it is deleted. Backend Supabase, Azure Speech, and Groq keys are stored in Key Vault and read through a managed identity. The existing Supabase project remains the application data store. The backend uses `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL` as compatible-client setting names, but the deployed base URL and model point to Groq. AI requests are therefore handled and billed by Groq, not OpenAI; Azure credits do not cover Groq usage. Large local speech models are not included in the cloud image.
 
+The backend's background push scheduler runs only while a Container App replica is running. With the current scale-to-zero setting, it cannot guarantee closed-app reminder, task, or study completion alerts while the app is scaled to zero. A continuously running replica or external scheduled trigger is required for reliable delivery; keeping a replica running may incur additional compute charges. Web push sound remains controlled by browser and operating-system notification settings.
+
 ### Temporarily increase Container Apps compute
 
 The current Container App configuration is 1 CPU, 2 GiB memory, and 0–1 replicas. To temporarily run one larger replica (4 CPU, 8 GiB) for a limited period, use:

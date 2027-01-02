@@ -1027,6 +1027,31 @@ def _push_value_is_due(value: Any, now: datetime, today: date) -> bool:
     return due_at.astimezone(timezone.utc) <= now
 
 
+def _open_unpaused_study_sessions() -> list[dict[str, Any]]:
+    if use_supabase():
+        return mcp_module.supabase_request(
+            "GET",
+            "study_sessions",
+            params={
+                "select": "id,user_id,started_at,duration_minutes,paused_at,paused_seconds",
+                "ended_at": "is.null",
+                "paused_at": "is.null",
+                "limit": "1000",
+            },
+        )
+
+    initialize_database()
+    with mcp_module.connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT id, user_id, started_at, duration_minutes, paused_at, paused_seconds
+            FROM study_sessions
+            WHERE ended_at IS NULL AND paused_at IS NULL
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def push_due_notifications() -> None:
     now = datetime.now(timezone.utc)
     today = mcp_module.manila_today(now)
@@ -1092,6 +1117,31 @@ def push_due_notifications() -> None:
             {"type": "task", "title": "Task due", "message": task["title"]},
             key,
         )
+
+    for session in _open_unpaused_study_sessions():
+        if mcp_module.study_session_remaining_seconds(session, now) > 0:
+            continue
+
+        user_id = str(session["user_id"])
+        session_id = str(session["id"])
+        duration_minutes = int(session.get("duration_minutes") or 25)
+        notification_key = f"study-session-complete:{session_id}"
+        _, failed = _deliver_push_notification(
+            user_id,
+            {
+                "type": "study",
+                "title": "Study session complete",
+                "message": f"Your {duration_minutes}-minute focus session is complete.",
+            },
+            notification_key,
+        )
+        if failed:
+            continue
+
+        try:
+            mcp_module.stop_study_session(user_id, session_id)
+        except (mcp_module.ConflictError, mcp_module.NotFoundError):
+            continue
 
 
 async def _push_delivery_loop() -> None:

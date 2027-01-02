@@ -1365,7 +1365,7 @@ export function AppProvider({ children }) {
         if (studyTimerState.lastCompletedSession?.id === sessionId) {
           setLastCompletedSession(payload.session)
         }
-        completeStudySession(payload.session.subject_name, payload.session.minutes)
+        completeStudySession(payload.session.subject_name, payload.session.minutes, persistedId)
         void Promise.all([reloadStudySessions(), reloadProgress()])
         return true
       } catch (error) {
@@ -1418,9 +1418,14 @@ export function AppProvider({ children }) {
     })
   }
 
-  function completeStudySession(subject, minutes) {
+  function completeStudySession(subject, minutes, sessionId) {
     if (!currentUser) return
-    addNotification('study', 'Study session complete', `${subject} · ${minutes} minutes`)
+    addNotification(
+      'study',
+      'Study session complete',
+      `${subject} · ${minutes} minutes`,
+      sessionId ? `study-session-complete:${sessionId}` : null
+    )
     addMessage('assistant', `Awesome job! You completed a ${minutes}-minute ${subject} study session.`, 'web')
   }
 

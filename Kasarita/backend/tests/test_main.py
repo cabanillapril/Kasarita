@@ -1634,6 +1634,46 @@ def test_background_push_delivers_due_reminders_only_once(tmp_path, monkeypatch)
     assert sent[0]["title"] == "Reminder due"
 
 
+def test_background_push_completes_expired_study_sessions_once(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from app import main, mcp
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "study-push.db"))
+    monkeypatch.setenv("VAPID_PRIVATE_KEY", "test-private-key")
+    monkeypatch.setattr(main, "current_user", lambda request: {"id": "push-user"})
+    sent = []
+    monkeypatch.setattr(main, "webpush", lambda **kwargs: sent.append(json.loads(kwargs["data"])))
+
+    client.post(
+        "/notifications/push-subscriptions",
+        json={"subscription": {
+            "endpoint": "https://fcm.googleapis.com/fcm/send/study-session",
+            "keys": {"p256dh": "public-key", "auth": "auth-secret"},
+        }},
+    )
+    subject = mcp.create_subject("push-user", "Math")
+    session = mcp.start_study_session("push-user", subject["id"], duration_minutes=1)
+    expired_started_at = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+    with mcp.connect() as connection:
+        connection.execute(
+            "UPDATE study_sessions SET started_at = ? WHERE id = ?",
+            (expired_started_at, session["id"]),
+        )
+
+    main.push_due_notifications()
+    main.push_due_notifications()
+
+    assert len(sent) == 1
+    assert sent[0]["type"] == "study"
+    assert sent[0]["title"] == "Study session complete"
+    assert sent[0]["key"] == f"study-session-complete:{session['id']}"
+    completed = mcp.get_study_session("push-user", session["id"])
+    assert completed["ended_at"] is not None
+    assert completed["minutes"] == 1
+
+
 def test_existing_reminder_database_gets_pending_status_migration(tmp_path, monkeypatch):
     import sqlite3
     from app.mcp import get_schedule
