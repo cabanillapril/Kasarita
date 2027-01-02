@@ -20,6 +20,7 @@ def configure_local_database(tmp_path, monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "chat-router.db"))
     monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-1"})
+    mcp.create_subject("student-1", "Math")
     main.pending_reminder_actions.pop("student-1", None)
     main.pending_task_deletions.pop("student-1", None)
     main.pending_task_completions.pop("student-1", None)
@@ -97,6 +98,7 @@ def test_pause_request_is_not_routed_to_stop_before_one_minute(tmp_path, monkeyp
 def test_chat_start_uses_named_and_custom_session_durations(tmp_path, monkeypatch):
     configure_local_database(tmp_path, monkeypatch)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    mcp.create_subject("student-1", "Database")
     assert any(item["name"] == "Database" for item in mcp.list_subjects("student-1"))
 
     async def wrong_duration_completion(base_url, payload):
@@ -148,8 +150,31 @@ def test_chat_distinguishes_pomodoro_cycles_from_a_regular_25_minute_session(tmp
     mcp.cancel_study_session("student-1", regular_session["id"])
 
 
+def test_chat_answers_current_pomodoro_sequence_count(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+
+    response = client.post(
+        "/chat",
+        json={
+            "text": "How many Pomodoro sessions did I set?",
+            "pomodoro_context": {
+                "count": 4,
+                "current_index": 1,
+                "phase": "focus",
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["reply"] == (
+        "Your current Pomodoro sequence has 4 sessions total. "
+        "You are on focus 2 of 4."
+    )
+
+
 def test_chat_requests_subject_and_keeps_custom_duration(tmp_path, monkeypatch):
     configure_local_database(tmp_path, monkeypatch)
+    mcp.create_subject("student-1", "Database")
     main.pending_study_sessions.pop("student-1", None)
     first = client.post("/chat", json={"text": "start a 5 minute study session"})
 
@@ -271,6 +296,7 @@ def test_task_lookup_is_user_scoped_ambiguous_matches_ask_and_deletion_confirms(
     math = mcp.list_subjects("student-1")[0]
     first = mcp.create_task("Math homework", subject=math["name"], subject_id=math["id"], user_id="student-1")
     second = mcp.create_task("Math homework review", subject=math["name"], subject_id=math["id"], user_id="student-1")
+    mcp.create_subject("student-2", "Math")
     other_user_subject = mcp.list_subjects("student-2")[0]
     other_user_task = mcp.create_task(
         "Math homework",
@@ -887,6 +913,43 @@ def test_natural_task_completion_and_finished_task_listing(tmp_path, monkeypatch
     assert all(item["title"] in listed.json()["reply"] for item in finished[:3])
     assert finished[3]["title"] not in listed.json()["reply"]
     assert "tasks in total" not in listed.json()["reply"]
+
+
+def test_task_and_reminder_completion_bypass_timer_tool_selection(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    task = mcp.create_task("Lab report", user_id="student-1")
+    reminder = mcp.create_reminder("Pay tuition", user_id="student-1")
+    subject = mcp.list_subjects("student-1")[0]
+    session = mcp.start_study_session("student-1", subject["id"], duration_minutes=25)
+    ai_calls = []
+
+    async def misrouted_timer_completion(base_url, payload):
+        ai_calls.append(payload)
+        return {
+            "message": {
+                "tool_calls": [{
+                    "function": {
+                        "name": "stop_study_session",
+                        "arguments": "{}",
+                    },
+                }],
+            },
+        }
+
+    monkeypatch.setattr(main, "request_ai_completion", misrouted_timer_completion)
+
+    task_response = client.post("/chat", json={"text": "done with task Lab report"})
+    reminder_response = client.post("/chat", json={"text": "I'm finished with reminder Pay tuition"})
+
+    assert task_response.status_code == 200
+    assert "Lab report as done" in task_response.json()["reply"]
+    assert reminder_response.status_code == 200
+    assert "Pay tuition as done" in reminder_response.json()["reply"]
+    assert next(item for item in mcp.get_tasks("student-1") if item["id"] == task["id"])["status"] == "completed"
+    assert next(item for item in mcp.get_schedule("student-1") if item["id"] == reminder["id"])["status"] == "completed"
+    assert mcp.get_open_study_session("student-1")["id"] == session["id"]
+    assert ai_calls == []
 
 
 def test_task_creation_extracts_subject_suffix(tmp_path, monkeypatch):

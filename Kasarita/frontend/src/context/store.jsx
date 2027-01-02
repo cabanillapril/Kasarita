@@ -1,10 +1,19 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { uid, todayISO, fmtDate, cap, normalizeTaskPriority } from '../utils.js'
 import { DEFAULT_SUBJECT_ACCENT_COLOR } from '../subjectConfig.js'
+import {
+  completePomodoroBreak,
+  completePomodoroFocus,
+  getPomodoroFocusBlock,
+  getPomodoroBreakSecondsLeft,
+  isPomodoroFocusComplete,
+  validatePomodoroBlocks
+} from '../pomodoro.js'
 
 const STORAGE_KEY = 'kasarita_state_v3'
 const THEME_STORAGE_KEY = 'kasarita_theme'
 const ROUTE_STORAGE_KEY = 'kasarita_route'
+const POMODORO_STORAGE_KEY = 'kasarita_pomodoro_v1'
 const VALID_ROUTES = new Set(['dashboard', 'tasks', 'chat', 'study', 'progress', 'analytics', 'settings'])
 const MAX_CACHED_MESSAGES = 100
 const MAX_NOTIFICATIONS_PER_TYPE = 20
@@ -41,7 +50,78 @@ const studyTimerListeners = new Set()
 let studyTimerState = {
   activeStudySession: null,
   studySessionStarting: false,
-  lastCompletedSession: null
+  lastCompletedSession: null,
+  pomodoroProgram: null
+}
+
+function pomodoroStorageKey(userId) {
+  return `${POMODORO_STORAGE_KEY}:${encodeURIComponent(userId)}`
+}
+
+export function clearLocalPomodoroPrograms() {
+  const keyPrefix = `${POMODORO_STORAGE_KEY}:`
+  for (let index = localStorage.length - 1; index >= 0; index -= 1) {
+    const key = localStorage.key(index)
+    if (key?.startsWith(keyPrefix)) localStorage.removeItem(key)
+  }
+  if (studyTimerState.pomodoroProgram) {
+    updateStudyTimerState({ pomodoroProgram: null })
+  }
+}
+
+function readPomodoroProgram(userId) {
+  try {
+    const raw = localStorage.getItem(pomodoroStorageKey(userId))
+    if (!raw) return null
+    const program = JSON.parse(raw)
+    if (
+      program?.userId !== userId ||
+      typeof program.id !== 'string' ||
+      !['focus', 'break'].includes(program.phase) ||
+      !Number.isInteger(program.currentIndex) ||
+      program.currentIndex < 0 ||
+      program.currentIndex >= program.blocks?.length ||
+      validatePomodoroBlocks(program.blocks)
+    ) {
+      throw new Error('Saved Pomodoro sequence is invalid.')
+    }
+    if (
+      program.phase === 'break' &&
+      (
+        !Number.isFinite(Date.parse(program.breakStartedAt)) ||
+        (program.breakPausedAt && !Number.isFinite(Date.parse(program.breakPausedAt))) ||
+        !Number.isFinite(Number(program.breakPausedSeconds || 0)) ||
+        Number(program.breakPausedSeconds || 0) < 0 ||
+        Number(program.blocks[program.currentIndex].breakMinutes) < 1
+      )
+    ) {
+      throw new Error('Saved Pomodoro break is invalid.')
+    }
+    return program
+  } catch (error) {
+    console.warn('Kasarita: could not restore the saved Pomodoro sequence.', error)
+    localStorage.removeItem(pomodoroStorageKey(userId))
+    return null
+  }
+}
+
+function savePomodoroProgram(program, userId) {
+  const storageUserId = userId || program?.userId
+  if (!storageUserId) return
+  try {
+    if (program) {
+      localStorage.setItem(pomodoroStorageKey(storageUserId), JSON.stringify(program))
+    } else {
+      localStorage.removeItem(pomodoroStorageKey(storageUserId))
+    }
+  } catch (error) {
+    console.warn('Kasarita: could not persist the Pomodoro sequence.', error)
+  }
+}
+
+function setPomodoroProgram(program, userId) {
+  updateStudyTimerState({ pomodoroProgram: program })
+  savePomodoroProgram(program, userId)
 }
 
 function updateStudyTimerState(update) {
@@ -74,7 +154,26 @@ function setLastCompletedSession(lastCompletedSession) {
   }
 }
 
-function createStudyTimer({ activeStudySession, lastCompletedSession }) {
+function createStudyTimer({ activeStudySession, lastCompletedSession, pomodoroProgram }) {
+  if (pomodoroProgram?.phase === 'break' && !activeStudySession) {
+    const block = pomodoroProgram.blocks[pomodoroProgram.currentIndex]
+    if (block) {
+      return {
+        sessionId: null,
+        subjectId: pomodoroProgram.subjectId,
+        subject: 'Break',
+        durationMinutes: block.breakMinutes,
+        secondsLeft: getPomodoroBreakSecondsLeft(pomodoroProgram),
+        isRunning: !pomodoroProgram.breakPausedAt,
+        isFinished: false,
+        isBreak: true,
+        pomodoro: true,
+        pomodoroName: block.name,
+        pomodoroIndex: pomodoroProgram.currentIndex,
+        pomodoroCount: pomodoroProgram.blocks.length
+      }
+    }
+  }
   if (activeStudySession) {
     const start = Date.parse(activeStudySession.started_at)
     const stoppedAt = activeStudySession.paused_at
@@ -90,6 +189,11 @@ function createStudyTimer({ activeStudySession, lastCompletedSession }) {
       sessionId: activeStudySession.id,
       subjectId: activeStudySession.subject_id,
       subject: activeStudySession.subject_name || 'Study',
+      pomodoroName: pomodoroProgram?.phase === 'focus'
+        ? pomodoroProgram.blocks[pomodoroProgram.currentIndex]?.name
+        : null,
+      pomodoroIndex: pomodoroProgram?.phase === 'focus' ? pomodoroProgram.currentIndex : null,
+      pomodoroCount: pomodoroProgram?.phase === 'focus' ? pomodoroProgram.blocks.length : null,
       durationMinutes,
       isRunning: !activeStudySession.paused_at,
       secondsLeft: Math.max(0, durationMinutes * 60 - Math.min(elapsed, durationMinutes * 60)),
@@ -126,15 +230,26 @@ function StudyTimerProvider({ children }) {
     () => studyTimerState,
     () => studyTimerState
   )
-  const { stopStudySession } = useApp()
+  const { stopStudySession, advancePomodoroBreak } = useApp()
   const studyTimer = createStudyTimer(timerState)
 
   useEffect(() => {
     const session = timerState.activeStudySession
     if (!session || session.paused_at) return
-    const timerId = setTimeout(
-      () => stopStudySession(session.id),
-      Math.max(0, studyTimer.secondsLeft * 1000)
+    let timerId
+    function checkTimerAndStop() {
+      const currentSession = studyTimerState.activeStudySession
+      if (currentSession?.id !== session.id || currentSession.paused_at) return
+      const remainingSeconds = createStudyTimer(studyTimerState).secondsLeft
+      if (remainingSeconds > 0) {
+        timerId = setTimeout(checkTimerAndStop, remainingSeconds * 1000 + 50)
+        return
+      }
+      void stopStudySession(session.id)
+    }
+    timerId = setTimeout(
+      checkTimerAndStop,
+      Math.max(0, studyTimer.secondsLeft * 1000) + 50
     )
     return () => clearTimeout(timerId)
   }, [
@@ -144,10 +259,28 @@ function StudyTimerProvider({ children }) {
     stopStudySession
   ])
 
+  useEffect(() => {
+    const program = timerState.pomodoroProgram
+    if (program?.phase !== 'break' || program.breakPausedAt) return undefined
+    const timerId = setTimeout(
+      () => advancePomodoroBreak(program.id),
+      getPomodoroBreakSecondsLeft(program) * 1000
+    )
+    return () => clearTimeout(timerId)
+  }, [
+    timerState.pomodoroProgram?.id,
+    timerState.pomodoroProgram?.phase,
+    timerState.pomodoroProgram?.breakStartedAt,
+    timerState.pomodoroProgram?.breakPausedAt,
+    timerState.pomodoroProgram?.breakPausedSeconds,
+    advancePomodoroBreak
+  ])
+
   return (
     <StudyTimerContext.Provider value={{
       studyTimer,
-      studySessionStarting: timerState.studySessionStarting
+      studySessionStarting: timerState.studySessionStarting,
+      pomodoroProgram: timerState.pomodoroProgram
     }}>
       {children}
     </StudyTimerContext.Provider>
@@ -372,10 +505,10 @@ export function AppProvider({ children }) {
   const [theme, setTheme] = useState(loadTheme)
   const pushNotificationSnapshotRef = useRef({ userId: null, ids: new Set() })
   const progressNotificationSnapshotRef = useRef({ userId: null, snapshot: null })
-  const [reminders, setReminders] = useState([])
+  const [remindersByUser, setRemindersByUser] = useState({})
+  const [remindersLoadErrorsByUser, setRemindersLoadErrorsByUser] = useState({})
   const [subjects, setSubjects] = useState([])
   const [studySessions, setStudySessions] = useState([])
-  const [remindersLoadError, setRemindersLoadError] = useState(false)
   const [route, setRoute] = useState(loadRoute)
   const [modal, setModal] = useState({ type: null, payload: null })
   const [toast, setToast] = useState('')
@@ -475,11 +608,26 @@ export function AppProvider({ children }) {
   const userData = currentUser
     ? state.data[currentUser.id] || defaultUserData()
     : defaultUserData()
+  const reminders = currentUser ? remindersByUser[currentUser.id] || [] : []
+  const remindersLoadError = currentUser
+    ? Boolean(remindersLoadErrorsByUser[currentUser.id])
+    : false
 
   const currentUserRef = useRef(currentUser)
   useEffect(() => {
     currentUserRef.current = currentUser
   }, [currentUser])
+
+  function updateRemindersForUser(userId, update) {
+    if (!userId) return
+    setRemindersByUser((current) => {
+      const currentReminders = current[userId] || []
+      const nextReminders = typeof update === 'function'
+        ? update(currentReminders)
+        : update
+      return { ...current, [userId]: nextReminders }
+    })
+  }
 
   useEffect(() => {
     const root = document.documentElement
@@ -868,6 +1016,15 @@ export function AppProvider({ children }) {
       const response = await authFetch(`${API_BASE}/study-sessions/open`)
       const payload = await response.json()
       if (!response.ok) throw new Error(payload.detail || 'Could not load the active study session.')
+      const program = studyTimerState.pomodoroProgram
+      if (
+        payload.session?.pomodoro &&
+        program?.userId === user.id &&
+        program.phase === 'focus' &&
+        program.currentSessionId !== payload.session.id
+      ) {
+        setPomodoroProgram({ ...program, currentSessionId: payload.session.id }, user.id)
+      }
       setActiveStudySession(payload.session || null)
       setLastCompletedSession(null)
     } catch (error) {
@@ -970,7 +1127,8 @@ export function AppProvider({ children }) {
     }, 750)
   }
 
-  function reloadReminders() {
+  function reloadReminders(userId = currentUserRef.current?.id) {
+    if (!userId) return
     authFetch(`${API_BASE}/reminders`)
       .then((res) => {
         if (!res.ok) throw new Error(`Reminder request failed with status ${res.status}`)
@@ -980,23 +1138,25 @@ export function AppProvider({ children }) {
         if (!Array.isArray(savedReminders)) {
           throw new Error('Reminder response did not contain a reminders list')
         }
-        setReminders(savedReminders)
-        setRemindersLoadError(false)
+        updateRemindersForUser(userId, savedReminders)
+        setRemindersLoadErrorsByUser((current) => ({ ...current, [userId]: false }))
       })
       .catch((error) => {
         console.warn('Kasarita: could not load reminders.', error)
-        setRemindersLoadError(true)
+        setRemindersLoadErrorsByUser((current) => ({ ...current, [userId]: true }))
       })
   }
 
   async function markReminderDone(reminderId) {
+    const user = currentUserRef.current
+    if (!user) return
     try {
       const response = await authFetch(`${API_BASE}/reminders/${reminderId}`, { method: 'PATCH' })
       const payload = await response.json()
       if (!response.ok || payload.status !== 'ok') {
         throw new Error(payload.error || `Reminder update failed with status ${response.status}`)
       }
-      setReminders((items) => items.map((item) =>
+      updateRemindersForUser(user.id, (items) => items.map((item) =>
         item.id === reminderId ? payload.reminder : item
       ))
       showToast('Reminder marked as done.')
@@ -1007,6 +1167,8 @@ export function AppProvider({ children }) {
   }
 
   async function updateReminder(reminderId, { title, date, time }) {
+    const user = currentUserRef.current
+    if (!user) throw new Error('Sign in before updating a reminder.')
     const remindAt = time ? `${date}T${time}:00` : date
     const response = await authFetch(`${API_BASE}/reminders/${reminderId}`, {
       method: 'PUT',
@@ -1018,38 +1180,34 @@ export function AppProvider({ children }) {
       throw new Error(payload.detail || payload.error || `Reminder update failed with status ${response.status}`)
     }
 
-    setReminders((items) => items.map((item) =>
+    updateRemindersForUser(user.id, (items) => items.map((item) =>
       item.id === reminderId ? payload.reminder : item
     ))
-    const user = currentUserRef.current
-    if (user) {
-      mutateUserData(user.id, (data) => ({
-        ...data,
-        events: data.events.map((event) => (
-          event.reminderId === reminderId
-            ? { ...event, title: title.trim(), date, time }
-            : event
-        ))
-      }))
-    }
+    mutateUserData(user.id, (data) => ({
+      ...data,
+      events: data.events.map((event) => (
+        event.reminderId === reminderId
+          ? { ...event, title: title.trim(), date, time }
+          : event
+      ))
+    }))
     showToast('Reminder updated.')
   }
 
   async function deleteReminder(reminderId) {
+    const user = currentUserRef.current
+    if (!user) return
     try {
       const response = await authFetch(`${API_BASE}/reminders/${reminderId}`, { method: 'DELETE' })
       const payload = await response.json()
       if (!response.ok || payload.status !== 'ok') {
         throw new Error(payload.error || `Reminder deletion failed with status ${response.status}`)
       }
-      setReminders((items) => items.filter((item) => item.id !== reminderId))
-      const user = currentUserRef.current
-      if (user) {
-        mutateUserData(user.id, (data) => ({
-          ...data,
-          events: data.events.filter((event) => event.reminderId !== reminderId)
-        }))
-      }
+      updateRemindersForUser(user.id, (items) => items.filter((item) => item.id !== reminderId))
+      mutateUserData(user.id, (data) => ({
+        ...data,
+        events: data.events.filter((event) => event.reminderId !== reminderId)
+      }))
       showToast('Reminder deleted.')
     } catch (error) {
       console.warn('Kasarita: could not delete reminder.', error)
@@ -1142,6 +1300,7 @@ export function AppProvider({ children }) {
       setStudySessions([])
       setActiveStudySession(null)
       setLastCompletedSession(null)
+      updateStudyTimerState({ pomodoroProgram: null })
       setStudySessionStarting(false)
       return
     }
@@ -1149,8 +1308,9 @@ export function AppProvider({ children }) {
     setStudySessions([])
     setActiveStudySession(null)
     setLastCompletedSession(null)
+    updateStudyTimerState({ pomodoroProgram: readPomodoroProgram(currentUser.id) })
     setStudySessionStarting(false)
-    reloadReminders()
+    reloadReminders(currentUser.id)
     reloadProgress()
     reloadSubjects().then(() => reloadTasks())
     reloadStudySessions()
@@ -1183,6 +1343,15 @@ export function AppProvider({ children }) {
         studySessionPollErrorRef.current = false
         const remoteSession = payload.session || null
         const currentSession = studyTimerState.activeStudySession
+        const program = studyTimerState.pomodoroProgram
+        if (
+          remoteSession?.pomodoro &&
+          program?.userId === userId &&
+          program.phase === 'focus' &&
+          program.currentSessionId !== remoteSession.id
+        ) {
+          setPomodoroProgram({ ...program, currentSessionId: remoteSession.id }, userId)
+        }
         const endedRemotely = Boolean(currentSession && !remoteSession)
         const changedSession = Boolean(
           remoteSession && currentSession?.id !== remoteSession.id
@@ -1365,10 +1534,33 @@ export function AppProvider({ children }) {
     )
   }
 
-  async function startStudySession(subjectId, minutes = 25, taskId = null, pomodoro = false) {
+  async function startStudySession(
+    subjectId,
+    minutes = 25,
+    taskId = null,
+    pomodoro = false,
+    pomodoroProgramId = null
+  ) {
     const user = currentUserRef.current
     const activeStudySession = studyTimerState.activeStudySession
-    if (!user || activeStudySession) return false
+    const currentProgram = studyTimerState.pomodoroProgram
+    const currentBlock = currentProgram?.phase === 'focus'
+      ? currentProgram.blocks[currentProgram.currentIndex]
+      : null
+    const isSequenceFocus = Boolean(
+      pomodoroProgramId &&
+      currentProgram?.id === pomodoroProgramId &&
+      currentBlock &&
+      currentProgram.subjectId === subjectId &&
+      Number(currentBlock.focusMinutes) === Number(minutes)
+    )
+    if (!user) return false
+    if (activeStudySession || (currentProgram && !isSequenceFocus)) {
+      showToast(currentProgram
+        ? 'Finish or cancel the current Pomodoro sequence before starting another timer.'
+        : 'Finish or cancel the current timer before starting another session.')
+      return false
+    }
     const subject = subjects.find((item) => item.id === subjectId && !item.archived_at)
     if (!subject) {
       showToast('Choose an active subject before starting a session.')
@@ -1446,6 +1638,149 @@ export function AppProvider({ children }) {
     })
   }
 
+  async function startPomodoroFocus(program) {
+    if (studyTimerState.pomodoroProgram?.id !== program.id) return false
+    const block = program.blocks[program.currentIndex]
+    if (!block) {
+      setPomodoroProgram(null, program.userId)
+      return false
+    }
+
+    const focusProgram = {
+      ...program,
+      phase: 'focus',
+      currentSessionId: null,
+      breakStartedAt: null,
+      breakPausedAt: null,
+      breakPausedSeconds: 0
+    }
+    setPomodoroProgram(focusProgram, program.userId)
+    const started = await startStudySession(
+      program.subjectId,
+      block.focusMinutes,
+      null,
+      true,
+      program.id
+    )
+    if (!started) {
+      if (studyTimerState.pomodoroProgram?.id === program.id) {
+        setPomodoroProgram(null, program.userId)
+      }
+      return false
+    }
+
+    if (studyTimerState.pomodoroProgram?.id === program.id) {
+      setPomodoroProgram({
+        ...studyTimerState.pomodoroProgram,
+        currentSessionId: studyTimerState.activeStudySession?.id || null
+      }, program.userId)
+    }
+    return true
+  }
+
+  async function startPomodoroProgram(subjectId, blocks) {
+    const user = currentUserRef.current
+    const validationError = validatePomodoroBlocks(blocks)
+    if (validationError) {
+      showToast(validationError)
+      return false
+    }
+    if (!user) return false
+    if (studyTimerState.activeStudySession || studyTimerState.pomodoroProgram) {
+      showToast(studyTimerState.pomodoroProgram
+        ? 'Finish or cancel the current Pomodoro sequence before starting another timer.'
+        : 'Finish or cancel the current timer before starting a Pomodoro sequence.')
+      return false
+    }
+    if (!subjects.some((subject) => subject.id === subjectId && !subject.archived_at)) {
+      showToast('Choose an active subject before starting a Pomodoro sequence.')
+      return false
+    }
+
+    const program = {
+      id: uid(),
+      userId: user.id,
+      subjectId,
+      blocks: blocks.map((block) => ({
+        name: block.name.trim(),
+        focusMinutes: Number(block.focusMinutes),
+        breakMinutes: Number(block.breakMinutes)
+      })),
+      currentIndex: 0,
+      phase: 'focus',
+      currentSessionId: null,
+      breakStartedAt: null,
+      breakPausedAt: null,
+      breakPausedSeconds: 0
+    }
+    setPomodoroProgram(program, user.id)
+    return startPomodoroFocus(program)
+  }
+
+  async function advancePomodoroBreak(programId, skipped = false) {
+    const program = studyTimerState.pomodoroProgram
+    if (program?.id !== programId || program.phase !== 'break') return false
+    const nextProgram = completePomodoroBreak(program)
+    if (!nextProgram) {
+      setPomodoroProgram(null, program.userId)
+      return false
+    }
+
+    const nextBlock = nextProgram.blocks[nextProgram.currentIndex]
+    const started = await startPomodoroFocus(nextProgram)
+    addNotification(
+      'study',
+      started
+        ? skipped ? 'Break skipped' : 'Break complete'
+        : 'Pomodoro could not continue',
+      started
+        ? `Time for Pomodoro ${nextProgram.currentIndex + 1}: ${nextBlock.name}.`
+        : `Could not start Pomodoro ${nextProgram.currentIndex + 1}: ${nextBlock.name}.`,
+      `pomodoro:${program.id}:break:${program.currentIndex}`
+    )
+    return started
+  }
+
+  function pausePomodoroBreak() {
+    const program = studyTimerState.pomodoroProgram
+    if (program?.phase !== 'break' || program.breakPausedAt) return false
+    setPomodoroProgram({
+      ...program,
+      breakPausedAt: new Date().toISOString()
+    }, program.userId)
+    return true
+  }
+
+  function resumePomodoroBreak() {
+    const program = studyTimerState.pomodoroProgram
+    if (program?.phase !== 'break' || !program.breakPausedAt) return false
+    const pausedSeconds = Math.max(
+      0,
+      Math.floor((Date.now() - Date.parse(program.breakPausedAt)) / 1000)
+    )
+    setPomodoroProgram({
+      ...program,
+      breakPausedAt: null,
+      breakPausedSeconds: Number(program.breakPausedSeconds || 0) + pausedSeconds
+    }, program.userId)
+    return true
+  }
+
+  async function cancelPomodoroProgram() {
+    const program = studyTimerState.pomodoroProgram
+    if (!program) return false
+    if (program.phase === 'focus' && studyTimerState.activeStudySession) {
+      const cancelled = await cancelStudySession()
+      if (cancelled && studyTimerState.pomodoroProgram?.id === program.id) {
+        setPomodoroProgram(null, program.userId)
+      }
+      return cancelled
+    }
+    setPomodoroProgram(null, program.userId)
+    showToast('Pomodoro sequence cancelled.')
+    return true
+  }
+
   function updateStudySession(action) {
     const activeStudySession = studyTimerState.activeStudySession
     const sessionId = activeStudySession?.id
@@ -1502,7 +1837,9 @@ export function AppProvider({ children }) {
     return updateStudySession('resume')
   }
 
-  function stopStudySession(sessionId = studyTimerState.activeStudySession?.id) {
+  function stopStudySession(
+    sessionId = studyTimerState.activeStudySession?.id
+  ) {
     const previousSession = studyTimerState.activeStudySession
     if (
       !sessionId ||
@@ -1518,6 +1855,12 @@ export function AppProvider({ children }) {
       0,
       Math.floor((stoppedAt - Date.parse(previousSession.started_at)) / 1000) -
         Number(previousSession.paused_seconds || 0)
+    )
+    const currentProgram = studyTimerState.pomodoroProgram
+    const programBlock = getPomodoroFocusBlock(currentProgram, previousSession)
+    const completedFocus = isPomodoroFocusComplete(
+      programBlock,
+      elapsedSeconds
     )
     const completedSession = {
       ...previousSession,
@@ -1552,8 +1895,30 @@ export function AppProvider({ children }) {
           payload.session.subject_name,
           payload.session.minutes,
           persistedId,
-          Boolean(payload.session.pomodoro)
+          Boolean(payload.session.pomodoro) && (!programBlock || completedFocus),
+          completedFocus
+            ? {
+                programId: currentProgram.id,
+                index: currentProgram.currentIndex,
+                count: currentProgram.blocks.length,
+                block: programBlock
+              }
+            : null
         )
+        if (programBlock && currentProgram) {
+          if (!completedFocus) {
+            setPomodoroProgram(null, currentProgram.userId)
+          } else {
+            const nextProgram = completePomodoroFocus(currentProgram)
+            if (!nextProgram) {
+              setPomodoroProgram(null, currentProgram.userId)
+            } else if (nextProgram.phase === 'break') {
+              setPomodoroProgram(nextProgram, currentProgram.userId)
+            } else {
+              void startPomodoroFocus(nextProgram)
+            }
+          }
+        }
         void Promise.all([reloadStudySessions(), reloadProgress()])
         return true
       } catch (error) {
@@ -1592,6 +1957,10 @@ export function AppProvider({ children }) {
           throw new Error(payload.detail || 'Could not cancel the study session.')
         }
         forgetPendingStudySessionId(persistedId)
+        const program = studyTimerState.pomodoroProgram
+        if (getPomodoroFocusBlock(program, activeStudySession)) {
+          setPomodoroProgram(null, program.userId)
+        }
         showToast('Study session cancelled.')
         return true
       } catch (error) {
@@ -1606,17 +1975,38 @@ export function AppProvider({ children }) {
     })
   }
 
-  function completeStudySession(subject, minutes, sessionId, pomodoro = false) {
+  function completeStudySession(subject, minutes, sessionId, pomodoro = false, programDetails = null) {
     if (!currentUser) return
+    const { programId, index, count, block } = programDetails || {}
+    const isFinalPomodoro = programDetails && index === count - 1
+    const nextBlock = programDetails ? programDetails.index < count - 1
+      ? studyTimerState.pomodoroProgram?.blocks[index + 1]
+      : null
+      : null
+    const notificationTitle = programDetails
+      ? `Pomodoro ${index + 1} complete`
+      : pomodoro ? 'Pomodoro complete' : 'Study session complete'
+    let notificationMessage = `${subject} · ${minutes} minutes`
+    if (programDetails) {
+      notificationMessage = isFinalPomodoro
+        ? `${block.name} is done. You finished all ${count} Pomodoros.`
+        : block.breakMinutes > 0
+          ? `${block.name} is done. Time for a ${block.breakMinutes}-minute break.`
+          : `${block.name} is done. Starting Pomodoro ${index + 2}: ${nextBlock.name}.`
+    }
     addNotification(
       'study',
-      pomodoro ? 'Pomodoro complete' : 'Study session complete',
-      `${subject} · ${minutes} minutes`,
-      sessionId ? `study-session-complete:${sessionId}` : null
+      notificationTitle,
+      notificationMessage,
+      programDetails
+        ? `pomodoro:${programId}:focus:${index}`
+        : sessionId ? `study-session-complete:${sessionId}` : null
     )
     addMessage(
       'assistant',
-      `Awesome job! You completed a ${minutes}-minute ${pomodoro ? 'Pomodoro' : 'study'} session for ${subject}.`,
+      programDetails
+        ? `${block.name} is complete${isFinalPomodoro ? '. Your Pomodoro sequence is finished.' : '.'}`
+        : `Awesome job! You completed a ${minutes}-minute ${pomodoro ? 'Pomodoro' : 'study'} session for ${subject}.`,
       'web'
     )
   }
@@ -1958,7 +2348,10 @@ export function AppProvider({ children }) {
         throw new Error(payload.error || payload.detail || `Reminder save failed with status ${response.status}`)
       }
       newEvent.reminderId = payload.reminder.id
-      setReminders((items) => [payload.reminder, ...items.filter((item) => item.id !== payload.reminder.id)])
+      updateRemindersForUser(user.id, (items) => [
+        payload.reminder,
+        ...items.filter((item) => item.id !== payload.reminder.id)
+      ])
     }
     mutateUserData(user.id, (data) => ({
       ...data,
@@ -1978,7 +2371,7 @@ export function AppProvider({ children }) {
         if (!response.ok || payload.status !== 'ok') {
           throw new Error(payload.error || payload.detail || `Reminder deletion failed with status ${response.status}`)
         }
-        setReminders((items) => items.filter((item) => item.id !== event.reminderId))
+        updateRemindersForUser(user.id, (items) => items.filter((item) => item.id !== event.reminderId))
       } catch (error) {
         console.warn('Kasarita: could not delete saved reminder.', error)
         showToast(error.message || 'Could not delete the reminder. Please try again.')
@@ -1998,10 +2391,22 @@ export function AppProvider({ children }) {
     addMessage('user', message, 'web')
 
     try {
+      const activePomodoro = studyTimerState.pomodoroProgram
+      const pomodoroContext = activePomodoro?.userId === currentUser.id
+        ? {
+            count: activePomodoro.blocks.length,
+            current_index: activePomodoro.currentIndex,
+            phase: activePomodoro.phase
+          }
+        : null
       const response = await authFetch(`${API_BASE}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: message, session_id: currentUser.id })
+        body: JSON.stringify({
+          text: message,
+          session_id: currentUser.id,
+          pomodoro_context: pomodoroContext
+        })
       })
       const data = await response.json()
       if (!response.ok) {
@@ -2232,6 +2637,11 @@ export function AppProvider({ children }) {
     markAllNotificationsRead,
     deleteNotification,
     startStudySession,
+    startPomodoroProgram,
+    advancePomodoroBreak,
+    pausePomodoroBreak,
+    resumePomodoroBreak,
+    cancelPomodoroProgram,
     pauseStudySession,
     resumeStudySession,
     stopStudySession,

@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { useApp, useStudyTimer } from '../context/store.jsx'
 import {
   Timer, Play, Pause, RotateCcw, CheckCircle2, Target, TrendingUp, Square, Flame
 } from 'lucide-react'
 import { DEFAULT_SUBJECT_ACCENT_COLOR, getSubjectColors } from '../subjectConfig.js'
+import { createDefaultPomodoros, MAX_POMODOROS, validatePomodoroBlocks } from '../pomodoro.js'
 
 const DURATIONS = [
   { label: '10 min', minutes: 10, desc: 'Rest & Review' },
@@ -11,10 +12,6 @@ const DURATIONS = [
   { label: '25 min', minutes: 25, desc: 'Focus session' },
   { label: '90 min', minutes: 90, desc: 'Deep Work' }
 ]
-const POMODORO_FOCUS_MINUTES = 25
-const POMODORO_SHORT_BREAK_MINUTES = 5
-const POMODORO_LONG_BREAK_MINUTES = 20
-
 function fmt(secs) {
   const m = Math.floor(secs / 60).toString().padStart(2, '0')
   const s = (secs % 60).toString().padStart(2, '0')
@@ -29,7 +26,8 @@ function CircleTimer({
   durationMinutes,
   isRunning,
   startedAt,
-  pausedSeconds = 0
+  pausedSeconds = 0,
+  phaseLabel = ''
 }) {
   const [clockNow, setClockNow] = useState(Date.now())
 
@@ -80,13 +78,26 @@ function CircleTimer({
         />
       </svg>
       <div className="timer-ring-center">
-        <div style={{ fontSize: '0.8rem', color: subjectColor, marginBottom: '0.25rem', fontWeight: '600' }}>
+        <div style={{
+          maxWidth: '100%',
+          overflowWrap: 'anywhere',
+          lineHeight: 1.15,
+          fontSize: '0.8rem',
+          color: subjectColor,
+          marginBottom: '0.25rem',
+          fontWeight: '600'
+        }}>
           {subject}
         </div>
         <div className="timer-digits">{fmt(displayedSecondsLeft)}</div>
         <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
           {pct === 0 ? 'Done' : 'remaining'}
         </div>
+        {phaseLabel && (
+          <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
+            {phaseLabel}
+          </div>
+        )}
         <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
           {durationMinutes} min{durationInfo ? ` · ${durationInfo.desc}` : ' session'}
         </div>
@@ -96,9 +107,14 @@ function CircleTimer({
 }
 
 export default function Study() {
-  const { studyTimer, studySessionStarting } = useStudyTimer()
+  const { studyTimer, studySessionStarting, pomodoroProgram } = useStudyTimer()
   const {
     startStudySession,
+    startPomodoroProgram,
+    advancePomodoroBreak,
+    pausePomodoroBreak,
+    resumePomodoroBreak,
+    cancelPomodoroProgram,
     pauseStudySession,
     resumeStudySession,
     stopStudySession,
@@ -128,11 +144,8 @@ export default function Study() {
   const [customMinutes, setCustomMinutes] = useState('25')
   const [isCustomDuration, setIsCustomDuration] = useState(false)
   const [pomodoroMode, setPomodoroMode] = useState(false)
-  const [pomodoroSubjectId, setPomodoroSubjectId] = useState('')
-  const [pomodoroCycles, setPomodoroCycles] = useState(0)
-  const [pomodoroBreak, setPomodoroBreak] = useState(null)
-  const [pomodoroClock, setPomodoroClock] = useState(Date.now())
-  const handledCompletionRef = useRef(null)
+  const [pomodoroCount, setPomodoroCount] = useState('1')
+  const [pomodoroBlocks, setPomodoroBlocks] = useState(() => createDefaultPomodoros(1))
 
   const hoursValue = Number(customHours)
   const minutesValue = Number(customMinutes)
@@ -146,18 +159,20 @@ export default function Study() {
     && customDurationMinutes >= 1
     && customDurationMinutes <= 240
   const activeDuration = pomodoroMode
-    ? POMODORO_FOCUS_MINUTES
+    ? Number(pomodoroBlocks[0]?.focusMinutes) || 25
     : isCustomDuration && customDurationIsValid
       ? customDurationMinutes
       : selectedDuration
   const canStart = Boolean(selectedSubjectId)
     && (!isCustomDuration || customDurationIsValid)
-  const breakSecondsLeft = pomodoroBreak
-    ? Math.max(
-        0,
-        pomodoroBreak.minutes * 60 - Math.floor((pomodoroClock - pomodoroBreak.startedAt) / 1000)
-      )
-    : 0
+  const validPomodoroCount = Number.isInteger(Number(pomodoroCount))
+    && Number(pomodoroCount) >= 1
+    && Number(pomodoroCount) <= MAX_POMODOROS
+    && Number(pomodoroCount) === pomodoroBlocks.length
+  const pomodoroValidationError = validPomodoroCount
+    ? validatePomodoroBlocks(pomodoroBlocks)
+    : `Choose between 1 and ${MAX_POMODOROS} Pomodoros.`
+  const canStartPomodoro = Boolean(selectedSubjectId) && !pomodoroValidationError
 
   useEffect(() => {
     if (!subjects.some((subject) => subject.id === selectedSubjectId)) {
@@ -165,77 +180,61 @@ export default function Study() {
     }
   }, [subjects, selectedSubjectId])
 
-  const isIdle = !studyTimer.sessionId && !studyTimer.isFinished
+  const isIdle = !studyTimer.sessionId && !studyTimer.isFinished && !studyTimer.isBreak
   const isFinished = studyTimer.isFinished
   const hasSession = Boolean(studyTimer.sessionId)
-  const controlsLocked = hasSession || Boolean(pomodoroBreak)
-
-  useEffect(() => {
-    if (!pomodoroBreak) return undefined
-    const timer = setInterval(() => setPomodoroClock(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [pomodoroBreak])
-
-  useEffect(() => {
-    if (!studyTimer.isFinished || !studyTimer.pomodoro) return
-    const completedId = studyTimer.id
-    if (!completedId || handledCompletionRef.current === completedId) return
-    handledCompletionRef.current = completedId
-
-    if (
-      Number(studyTimer.minutes) < POMODORO_FOCUS_MINUTES ||
-      Number(studyTimer.durationMinutes) !== POMODORO_FOCUS_MINUTES
-    ) return
-
-    const completedCycles = pomodoroCycles + 1
-    setPomodoroCycles(completedCycles)
-    setPomodoroMode(true)
-    setPomodoroSubjectId(studyTimer.subjectId || selectedSubjectId)
-    setPomodoroBreak({
-      minutes: completedCycles % 4 === 0
-        ? POMODORO_LONG_BREAK_MINUTES
-        : POMODORO_SHORT_BREAK_MINUTES,
-      startedAt: Date.now()
-    })
-    setPomodoroClock(Date.now())
-  }, [
-    studyTimer.isFinished,
-    studyTimer.pomodoro,
-    studyTimer.id,
-    studyTimer.minutes,
-    studyTimer.durationMinutes,
-    studyTimer.subjectId,
-    pomodoroCycles,
-    selectedSubjectId
-  ])
-
-  useEffect(() => {
-    if (!pomodoroBreak || breakSecondsLeft > 0) return
-    const subjectId = pomodoroSubjectId || selectedSubjectId
-    setPomodoroBreak(null)
-    if (subjectId) void startStudySession(subjectId, POMODORO_FOCUS_MINUTES, null, true)
-  }, [pomodoroBreak, breakSecondsLeft, pomodoroSubjectId, selectedSubjectId, startStudySession])
+  const controlsLocked = hasSession || Boolean(pomodoroProgram)
 
   const subjectTime = userData?.gamification?.subjectTime || {}
   const totalMinutes = Object.values(subjectTime).reduce((a, b) => a + b, 0)
   const completedPomodoroCount = studySessions.filter((session) =>
     Boolean(session.pomodoro) &&
-    Number(session.duration_minutes) === POMODORO_FOCUS_MINUTES &&
-    Number(session.minutes) >= POMODORO_FOCUS_MINUTES
+    Number(session.duration_minutes) > 0 &&
+    Number(session.minutes) >= Number(session.duration_minutes)
   ).length
   const activeSubject = subjects.find((subject) =>
     subject.id === (isIdle ? selectedSubjectId : studyTimer.subjectId)
   ) || subjects[0]
 
-  function handleStart() {
-    if (pomodoroMode || studyTimer.pomodoro) setPomodoroSubjectId(selectedSubjectId)
-    startStudySession(selectedSubjectId, activeDuration, null, pomodoroMode)
+  useEffect(() => {
+    if (!pomodoroProgram) return
+    setPomodoroMode(true)
+    setPomodoroCount(String(pomodoroProgram.blocks.length))
+    setPomodoroBlocks(pomodoroProgram.blocks.map((block) => ({ ...block })))
+  }, [pomodoroProgram?.id])
+
+  function updatePomodoroCount(value) {
+    setPomodoroCount(value)
+    const count = Number(value)
+    if (!Number.isInteger(count) || count < 1 || count > MAX_POMODOROS) return
+    setPomodoroBlocks((blocks) => Array.from(
+      { length: count },
+      (_, index) => blocks[index] || {
+        name: `Pomodoro ${index + 1}`,
+        focusMinutes: 25,
+        breakMinutes: 5
+      }
+    ))
   }
 
-  function startNextPomodoroFocus() {
-    const subjectId = pomodoroSubjectId || selectedSubjectId
-    setPomodoroBreak(null)
-    if (subjectId) void startStudySession(subjectId, POMODORO_FOCUS_MINUTES, null, true)
+  function updatePomodoroBlock(index, field, value) {
+    setPomodoroBlocks((blocks) => blocks.map((block, blockIndex) => (
+      blockIndex === index
+        ? { ...block, [field]: value }
+        : block
+    )))
+  }
+
+  function handleStart() {
+    if (pomodoroMode) {
+      void startPomodoroProgram(selectedSubjectId, pomodoroBlocks.map((block) => ({
+        ...block,
+        focusMinutes: Number(block.focusMinutes),
+        breakMinutes: Number(block.breakMinutes)
+      })))
+      return
+    }
+    startStudySession(selectedSubjectId, activeDuration)
   }
 
   async function handleStop() {
@@ -294,34 +293,68 @@ export default function Study() {
         {/* Timer Panel */}
         <div className="glass-card study-timer-panel" data-tour="study-timer">
           <CircleTimer
-            secondsLeft={pomodoroBreak ? breakSecondsLeft : isIdle ? activeDuration * 60 : studyTimer.secondsLeft}
-            totalSeconds={pomodoroBreak ? pomodoroBreak.minutes * 60 : (isIdle ? activeDuration : studyTimer.durationMinutes) * 60}
-            subject={pomodoroBreak
-              ? pomodoroBreak.minutes === POMODORO_LONG_BREAK_MINUTES ? 'Long break' : 'Short break'
-              : isIdle ? activeSubject?.name || 'Choose a subject' : studyTimer.subject}
+            secondsLeft={isIdle ? activeDuration * 60 : studyTimer.secondsLeft}
+            totalSeconds={(isIdle ? activeDuration : studyTimer.durationMinutes) * 60}
+            subject={studyTimer.isBreak ? 'Break' : isIdle ? activeSubject?.name || 'Choose a subject' : studyTimer.subject}
             subjectColor={activeSubject?.color || userData?.appAccentColor || userData?.subjectAccentColor || DEFAULT_SUBJECT_ACCENT_COLOR}
-            durationMinutes={pomodoroBreak ? pomodoroBreak.minutes : isIdle ? activeDuration : studyTimer.durationMinutes}
-            isRunning={Boolean(pomodoroBreak || (!isIdle && studyTimer.isRunning))}
-            startedAt={studyTimer.started_at}
-            pausedSeconds={studyTimer.paused_seconds}
+            durationMinutes={isIdle ? activeDuration : studyTimer.durationMinutes}
+            isRunning={Boolean(!isIdle && studyTimer.isRunning)}
+            startedAt={studyTimer.isBreak ? pomodoroProgram?.breakStartedAt : studyTimer.started_at}
+            pausedSeconds={studyTimer.isBreak
+              ? pomodoroProgram?.breakPausedSeconds
+              : studyTimer.paused_seconds}
+            phaseLabel={studyTimer.pomodoroName
+              ? `${studyTimer.isBreak ? 'Break' : `Focus ${studyTimer.pomodoroIndex + 1} of ${studyTimer.pomodoroCount}`} · ${studyTimer.pomodoroName}`
+              : ''}
           />
 
           {/* Controls */}
           <div className="study-timer-controls">
-            {pomodoroBreak ? (
+            {studyTimer.isBreak ? (
+              <>
+                <button
+                  id={studyTimer.isRunning ? 'pomodoro-break-pause-btn' : 'pomodoro-break-resume-btn'}
+                  className={studyTimer.isRunning ? 'btn btn-ghost' : 'btn btn-emerald'}
+                  onClick={studyTimer.isRunning ? pausePomodoroBreak : resumePomodoroBreak}
+                  style={{ padding: '0.85rem 1.25rem', fontSize: '1rem' }}
+                >
+                  {studyTimer.isRunning ? <><Pause size={18} /> Pause Break</> : <><Play size={18} /> Resume Break</>}
+                </button>
+                <button
+                  id="pomodoro-skip-break-btn"
+                  className="btn btn-emerald"
+                  onClick={() => void advancePomodoroBreak(pomodoroProgram.id, true)}
+                  style={{ padding: '0.85rem 1.25rem', fontSize: '1rem' }}
+                >
+                  <Play size={18} /> Skip Break
+                </button>
+                <button
+                  id="pomodoro-cancel-btn"
+                  className="btn btn-ghost"
+                  onClick={cancelPomodoroProgram}
+                  style={{ padding: '0.85rem 1rem' }}
+                  title="Cancel Pomodoro sequence and unlock timer modes"
+                  aria-label="Cancel Pomodoro sequence and unlock timer modes"
+                >
+                  <RotateCcw size={18} /> Cancel Pomodoro
+                </button>
+              </>
+            ) : pomodoroProgram && !hasSession ? (
               <button
-                className="btn btn-emerald"
-                onClick={startNextPomodoroFocus}
-                style={{ padding: '0.85rem 1.75rem', fontSize: '1rem' }}
+                id="pomodoro-cancel-stale-btn"
+                className="btn btn-ghost"
+                onClick={() => void cancelPomodoroProgram()}
+                style={{ padding: '0.85rem 1.25rem', fontSize: '1rem' }}
+                title="Cancel the saved Pomodoro sequence and unlock timer modes"
               >
-                <Play size={18} /> Skip break
+                <RotateCcw size={18} /> Cancel Pomodoro
               </button>
             ) : isFinished ? (
               <button
                 id="timer-restart-btn"
                 className="btn btn-emerald"
                 onClick={handleStart}
-                disabled={!canStart}
+                disabled={pomodoroMode ? !canStartPomodoro : !canStart}
                 style={{ padding: '0.85rem 2rem', fontSize: '1rem' }}
               >
                 <RotateCcw size={18} /> Start New Session
@@ -348,9 +381,11 @@ export default function Study() {
                 <button
                   id="timer-cancel-btn"
                   className="btn btn-ghost"
-                  onClick={handleCancel}
+                  onClick={pomodoroProgram ? () => void cancelPomodoroProgram() : handleCancel}
                   style={{ padding: '0.85rem 1rem' }}
-                  title="Cancel without saving"
+                  title={pomodoroProgram
+                    ? 'Cancel Pomodoro sequence and focus session'
+                    : 'Cancel without saving'}
                 >
                   <RotateCcw size={18} />
                 </button>
@@ -377,9 +412,11 @@ export default function Study() {
                 <button
                   id="timer-cancel-btn"
                   className="btn btn-ghost"
-                  onClick={handleCancel}
+                  onClick={pomodoroProgram ? () => void cancelPomodoroProgram() : handleCancel}
                   style={{ padding: '0.85rem 1rem' }}
-                  title="Cancel without saving"
+                  title={pomodoroProgram
+                    ? 'Cancel Pomodoro sequence and focus session'
+                    : 'Cancel without saving'}
                 >
                   <RotateCcw size={18} />
                 </button>
@@ -389,7 +426,7 @@ export default function Study() {
                 id="timer-start-btn"
                 className="btn btn-emerald"
                 onClick={handleStart}
-                disabled={!canStart}
+                disabled={pomodoroMode ? !canStartPomodoro : !canStart}
                 style={{ padding: '0.85rem 2rem', fontSize: '1rem' }}
               >
                 <Play size={18} /> Start Session
@@ -403,11 +440,11 @@ export default function Study() {
             </div>
           )}
 
-          {pomodoroBreak ? (
+          {studyTimer.isBreak ? (
             <div role="status" aria-live="polite" style={{ color: 'var(--text-muted)', fontSize: '0.85rem', textAlign: 'center' }}>
-              {pomodoroBreak.minutes === POMODORO_LONG_BREAK_MINUTES
-                ? 'Four focus sessions complete. Take a longer break.'
-                : 'Take a short break, then your next focus session will start.'}
+              {studyTimer.isRunning
+                ? `Take a ${studyTimer.durationMinutes}-minute break. The next Pomodoro starts automatically.`
+                : 'Break paused. Resume it or skip ahead to the next Pomodoro.'}
             </div>
           ) : isFinished && (
             <div style={{ textAlign: 'center', padding: '1rem', background: 'rgba(139,92,246,0.1)', borderRadius: 'var(--radius-md)', border: '1px solid rgba(139,92,246,0.3)', width: '100%' }}>
@@ -470,7 +507,7 @@ export default function Study() {
                 }}
               >
                 <span className="duration-label">Pomodoro</span>
-                <span className="duration-desc">25 min focus · planned breaks</span>
+                <span className="duration-desc">Custom focus and break sequence</span>
               </button>
               <button
                 id="duration-custom"
@@ -526,6 +563,75 @@ export default function Study() {
                 {!customDurationIsValid && (
                   <div role="status" style={{ color: 'var(--accent-rose)', fontSize: '0.8rem' }}>
                     Choose a duration from 1 minute to 4 hours.
+                  </div>
+                )}
+              </div>
+            )}
+            {pomodoroMode && (
+              <div className="pomodoro-config" aria-label="Pomodoro sequence setup">
+                <div className="pomodoro-config-note">
+                  No break runs after the final focus session.
+                </div>
+                <label className="pomodoro-count-field">
+                  Number of Pomodoros
+                  <input
+                    id="pomodoro-count"
+                    type="number"
+                    min="1"
+                    max={MAX_POMODOROS}
+                    step="1"
+                    inputMode="numeric"
+                    value={pomodoroCount}
+                    disabled={controlsLocked}
+                    onChange={(event) => updatePomodoroCount(event.target.value)}
+                  />
+                </label>
+                {pomodoroBlocks.map((block, index) => (
+                  <fieldset className="pomodoro-block-config" key={index} disabled={controlsLocked}>
+                    <legend>Pomodoro {index + 1}</legend>
+                    <label>
+                      Name
+                      <input
+                        id={`pomodoro-${index + 1}-name`}
+                        type="text"
+                        maxLength="60"
+                        value={block.name}
+                        onChange={(event) => updatePomodoroBlock(index, 'name', event.target.value)}
+                      />
+                    </label>
+                    <div className="custom-duration-fields">
+                      <label>
+                        Focus minutes
+                        <input
+                          id={`pomodoro-${index + 1}-focus`}
+                          type="number"
+                          min="1"
+                          max="240"
+                          step="1"
+                          inputMode="numeric"
+                          value={block.focusMinutes}
+                          onChange={(event) => updatePomodoroBlock(index, 'focusMinutes', event.target.value)}
+                        />
+                      </label>
+                      <label>
+                        Break minutes
+                        <input
+                          id={`pomodoro-${index + 1}-break`}
+                          type="number"
+                          min="0"
+                          max="240"
+                          step="1"
+                          inputMode="numeric"
+                          value={block.breakMinutes}
+                          onChange={(event) => updatePomodoroBlock(index, 'breakMinutes', event.target.value)}
+                        />
+                      </label>
+                    </div>
+                  </fieldset>
+                ))}
+                {pomodoroValidationError && (
+                  <div role="alert" style={{ color: 'var(--accent-rose)', fontSize: '0.8rem' }}>
+                    {pomodoroValidationError}
                   </div>
                 )}
               </div>

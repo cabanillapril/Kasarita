@@ -396,6 +396,8 @@ def test_audio_settings_save_and_validate_volume(tmp_path, monkeypatch):
     assert loaded.json()["tts_voice"] == "en_US-hfc_female-medium.onnx"
     assert loaded.json()["tts_rate"] == "normal"
     assert any(voice["id"] == "en_US-hfc_female-medium.onnx" for voice in loaded.json()["tts_voices"])
+    base_model = next(model for model in loaded.json()["stt_models"] if model["id"] == "base.en")
+    assert base_model["label"] == "Whisper base.en (less accurate, faster)"
     assert invalid.status_code == 422
     assert invalid_rate.status_code == 422
     assert invalid_model.status_code == 422
@@ -443,28 +445,98 @@ def test_audio_settings_include_and_save_azure_voices(tmp_path, monkeypatch):
 
     voice_response = client.put(
         "/settings/audio",
-        json={"tts_voice": "azure:en-US-GuyNeural"},
+        json={"tts_voice": "azure:en-US-AmberNeural"},
     )
     rate_response = client.put("/settings/audio", json={"tts_rate": "slow"})
     stt_response = client.put("/settings/audio", json={"stt_model": "azure"})
     loaded = client.get("/settings/audio")
 
     assert voice_response.status_code == 200
-    assert voice_response.json() == {"tts_voice": "azure:en-US-GuyNeural"}
+    assert voice_response.json() == {"tts_voice": "azure:en-US-AmberNeural"}
     assert rate_response.status_code == 200
     assert rate_response.json() == {"tts_rate": "slow"}
     assert stt_response.status_code == 200
     assert stt_response.json() == {"stt_model": "azure"}
-    assert loaded.json()["tts_voice"] == "azure:en-US-GuyNeural"
+    assert loaded.json()["tts_voice"] == "azure:en-US-AmberNeural"
     assert loaded.json()["tts_rate"] == "slow"
     assert loaded.json()["stt_model"] == "azure"
     assert any(model["id"] == "azure" for model in loaded.json()["stt_models"])
+    azure_stt = next(model for model in loaded.json()["stt_models"] if model["id"] == "azure")
+    assert azure_stt["label"] == "Azure Speech-to-Text (online)"
     azure_voice = next(
         voice for voice in loaded.json()["tts_voices"]
-        if voice["id"] == "azure:en-US-GuyNeural"
+        if voice["id"] == "azure:en-US-AmberNeural"
     )
-    assert azure_voice["label"] == "Azure Guy (online)"
+    assert azure_voice["label"] == "Amber (online, female)"
     assert azure_voice["available"] is True
+    voice_labels = {voice["id"]: voice["label"] for voice in loaded.json()["tts_voices"]}
+    assert voice_labels["azure:en-US-Bree:DragonHDLatestNeural"] == "Bree (online, female)"
+    assert voice_labels["azure:en-US-Jane:DragonHDLatestNeural"] == "Jane (online, female)"
+    assert voice_labels["azure:en-US-BrandonMultilingualNeural"] == "Brandon (online, male)"
+    assert voice_labels["azure:en-US-Tyler:DragonHDFlashLatestNeural"] == "Tyler (online, male)"
+    assert {voice["id"] for voice in loaded.json()["tts_voices"]} == {
+        "en_US-hfc_female-medium.onnx",
+        "en_US-hfc_male-medium.onnx",
+        "azure:en-US-Bree:DragonHDLatestNeural",
+        "azure:en-US-AmberNeural",
+        "azure:en-US-Jane:DragonHDLatestNeural",
+        "azure:en-US-BrandonMultilingualNeural",
+        "azure:en-US-Tyler:DragonHDFlashLatestNeural",
+    }
+
+
+def test_tts_voice_catalog_excludes_unlisted_piper_models(tmp_path, monkeypatch):
+    import app.main as main
+
+    for model_name in (
+        "en_US-hfc_female-medium.onnx",
+        "en_US-hfc_male-medium.onnx",
+        "en_US-lessac-medium.onnx",
+    ):
+        (tmp_path / model_name).touch()
+    monkeypatch.setattr(main, "piper_models_directory", lambda: tmp_path)
+
+    offline_voice_ids = {
+        voice["id"] for voice in main.available_tts_voices()
+        if voice["label"].endswith("(offline)")
+    }
+
+    assert offline_voice_ids == {
+        "en_US-hfc_female-medium.onnx",
+        "en_US-hfc_male-medium.onnx",
+    }
+
+
+def test_removed_saved_voice_is_replaced_with_default(monkeypatch):
+    import app.main as main
+
+    saved_updates = []
+    monkeypatch.setattr(
+        main,
+        "get_audio_settings",
+        lambda user_id: {
+            "speaker_volume": 100,
+            "tts_voice": "en_US-lessac-medium.onnx",
+            "tts_rate": "normal",
+            "stt_model": "base.en",
+        },
+    )
+
+    def save_voice(user_id, updates):
+        saved_updates.append((user_id, updates))
+        return {
+            "speaker_volume": 100,
+            "tts_voice": main.DEFAULT_TTS_VOICE,
+            "tts_rate": "normal",
+            "stt_model": "base.en",
+        }
+
+    monkeypatch.setattr(main, "save_audio_settings", save_voice)
+
+    settings = main._get_audio_settings_for_user("student-1")
+
+    assert settings["tts_voice"] == main.DEFAULT_TTS_VOICE
+    assert saved_updates == [("student-1", {"tts_voice": main.DEFAULT_TTS_VOICE})]
 
 
 def test_existing_sherpa_preference_migrates_to_base_en(tmp_path, monkeypatch):
@@ -601,13 +673,13 @@ def test_legacy_supabase_audio_settings_default_rate_until_schema_migration(monk
             raise ValueError("column user_preferences.stt_model does not exist")
         if "tts_rate" in selected_columns:
             raise ValueError("column user_preferences.tts_rate does not exist")
-        return [{"speaker_volume": 30, "tts_voice": "azure:en-US-GuyNeural"}]
+        return [{"speaker_volume": 30, "tts_voice": "azure:en-US-AmberNeural"}]
 
     monkeypatch.setattr(mcp, "supabase_request", fake_supabase_request)
 
     assert mcp.get_audio_settings("existing-user") == {
         "speaker_volume": 30,
-        "tts_voice": "azure:en-US-GuyNeural",
+        "tts_voice": "azure:en-US-AmberNeural",
         "tts_rate": "normal",
         "stt_model": "base.en",
     }
@@ -630,7 +702,7 @@ def test_tts_uses_azure_online_voice_and_logs_engine(monkeypatch, caplog):
         "get_audio_settings",
         lambda user_id: {
             "speaker_volume": 100,
-            "tts_voice": "azure:en-US-AriaNeural",
+            "tts_voice": "azure:en-US-AmberNeural",
             "tts_rate": "fast",
         },
     )
@@ -655,10 +727,48 @@ def test_tts_uses_azure_online_voice_and_logs_engine(monkeypatch, caplog):
     assert request_data["url"] == "https://eastus.tts.speech.microsoft.com/cognitiveservices/v1"
     assert request_data["headers"]["Ocp-Apim-Subscription-Key"] == "test-key"
     assert request_data["headers"]["X-Microsoft-OutputFormat"] == "raw-16khz-16bit-mono-pcm"
-    assert "name='en-US-AriaNeural'" in request_data["content"].decode("utf-8")
+    assert "name='en-US-AmberNeural'" in request_data["content"].decode("utf-8")
     assert "<prosody rate='+20%'>Hello &amp; welcome</prosody>" in request_data["content"].decode("utf-8")
     assert "Hello &amp; welcome" in request_data["content"].decode("utf-8")
     assert "tts_engine=azure" in caplog.text
+
+
+def test_tts_uses_exact_dragon_voice_without_unsupported_prosody(monkeypatch):
+    import app.main as main
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.setenv("AZURE_SPEECH_KEY", "test-key")
+    monkeypatch.setenv("AZURE_SPEECH_REGION", "eastus")
+    monkeypatch.setattr(
+        main,
+        "get_audio_settings",
+        lambda user_id: {
+            "speaker_volume": 100,
+            "tts_voice": "azure:en-US-Bree:DragonHDLatestNeural",
+            "tts_rate": "fast",
+        },
+    )
+    request_data = {}
+
+    class FakeResponse:
+        content = b"\x01\x00\x02\x00"
+
+        def raise_for_status(self):
+            pass
+
+    def fake_post(url, **kwargs):
+        request_data.update(kwargs)
+        return FakeResponse()
+
+    monkeypatch.setattr(main.httpx, "post", fake_post)
+    response = client.post("/tts", json={"text": "Hello"})
+
+    assert response.status_code == 200
+    ssml = request_data["content"].decode("utf-8")
+    assert "name='en-US-Bree:DragonHDLatestNeural'" in ssml
+    assert "<prosody" not in ssml
+    assert ">Hello</voice>" in ssml
 
 
 def test_tts_applies_saved_speaker_volume(monkeypatch):
@@ -708,7 +818,7 @@ def test_tts_uses_saved_piper_voice(monkeypatch):
         "app.main.get_audio_settings",
         lambda user_id: {
             "speaker_volume": 100,
-            "tts_voice": "en_US-amy-medium.onnx",
+            "tts_voice": "en_US-hfc_male-medium.onnx",
         },
     )
 
@@ -720,7 +830,7 @@ def test_tts_uses_saved_piper_voice(monkeypatch):
     response = client.post("/tts", json={"text": "Hello Kasarita"})
 
     assert response.status_code == 200
-    assert used_voices == ["en_US-amy-medium.onnx"]
+    assert used_voices == ["en_US-hfc_male-medium.onnx"]
 
 
 def test_piper_speech_rate_controls_length_scale(monkeypatch):
@@ -1263,7 +1373,20 @@ def test_voice_note_reviewer_is_generated_from_saved_transcript(tmp_path, monkey
     async def fake_completion(system_prompt, transcript, max_tokens=1200):
         assert transcript == note["transcript"]
         assert "direct question" in system_prompt
-        return "```markdown\n## . Plant Cell Reviewer\n\n- **Key idea:** Chloroplasts support photosynthesis.\n```"
+        assert "blank line" in system_prompt
+        assert "number each self-test question" in system_prompt
+        return (
+            "```markdown\n"
+            "## . Plant Cell Reviewer\n"
+            "Definition:\n"
+            "A plant cell is a eukaryotic cell.\n"
+            "Key Points:\n"
+            "- **Chloroplasts** support photosynthesis.\n"
+            "Self-Test:\n"
+            "1. What do chloroplasts do?\n"
+            "   Answer: They support photosynthesis.\n"
+            "```"
+        )
 
     monkeypatch.setattr(main, "_generate_voice_note_content", fake_completion)
     response = client.post(f"/voice-notes/{note['id']}/reviewer")
@@ -1271,6 +1394,9 @@ def test_voice_note_reviewer_is_generated_from_saved_transcript(tmp_path, monkey
     assert response.status_code == 200
     reviewer = response.json()["reviewer"]
     assert reviewer.startswith("Plant Cell Reviewer")
+    assert "\n\nDefinition:\n" in reviewer
+    assert "\n\nKey Points:\n• Chloroplasts support photosynthesis." in reviewer
+    assert "\n\nSelf-Test:\n1. What do chloroplasts do?\nAnswer: They support photosynthesis." in reviewer
     assert "##" not in reviewer
     assert "**" not in reviewer
     assert "```" not in reviewer

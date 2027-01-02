@@ -1414,7 +1414,7 @@ main.main-content {
 /* SVG ring timer */
 .timer-ring-container {
   position: relative;
-  width: min(240px, 100%);
+  width: min(280px, 100%);
   max-width: 100%;
   aspect-ratio: 1;
   flex: 0 1 auto;
@@ -1438,7 +1438,7 @@ main.main-content {
   align-items: center;
   justify-content: center;
   text-align: center;
-  width: min(160px, 75%);
+  width: min(210px, 76%);
   min-width: 0;
 }
 
@@ -1812,6 +1812,44 @@ main.main-content {
 
 .custom-duration-fields input {
   width: 100%;
+}
+
+.pomodoro-config {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
+.pomodoro-config-note {
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+
+.pomodoro-count-field,
+.pomodoro-block-config > label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+
+.pomodoro-block-config {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  min-width: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-md);
+}
+
+.pomodoro-block-config legend {
+  padding: 0 0.35rem;
+  color: var(--text-main);
+  font-size: 0.85rem;
+  font-weight: 600;
 }
 
 /* Toggle Switch */
@@ -2319,7 +2357,7 @@ main.main-content {
   position: absolute;
   top: 0; left: 0; right: 0;
   height: 3px;
-  background: linear-gradient(90deg, var(--accent-indigo), var(--accent-violet));
+  background: var(--accent-violet);
   border-radius: var(--radius-xl) var(--radius-xl) 0 0;
 }
 
@@ -2335,7 +2373,7 @@ main.main-content {
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.8px;
-  color: var(--accent-amber);
+  color: var(--accent-violet);
 }
 
 .funfact-counter {
@@ -2359,9 +2397,9 @@ main.main-content {
 }
 
 .funfact-nav-btn:hover {
-  background: rgba(245, 158, 11, 0.15);
-  color: var(--accent-amber);
-  border-color: rgba(245, 158, 11, 0.3);
+  background: var(--bg-card-hover);
+  color: var(--accent-violet);
+  border-color: var(--accent-violet);
 }
 
 .funfact-body {
@@ -2382,7 +2420,7 @@ main.main-content {
   font-size: 2.25rem;
   line-height: 1;
   flex-shrink: 0;
-  filter: drop-shadow(0 2px 8px rgba(245, 158, 11, 0.3));
+  filter: none;
 }
 
 .funfact-logo {
@@ -2423,10 +2461,10 @@ main.main-content {
 }
 
 .funfact-dot.active {
-  background: var(--accent-amber);
+  background: var(--accent-violet);
   width: 20px;
   border-radius: 4px;
-  box-shadow: 0 0 8px rgba(245, 158, 11, 0.5);
+  box-shadow: 0 0 8px var(--accent-violet);
 }
 
 .funfact-dot:hover:not(.active) {
@@ -2902,7 +2940,7 @@ main.main-content {
 }
 
 :root:not([data-theme='dark']) .funfact-card::before {
-  background: linear-gradient(90deg, var(--accent-indigo), var(--accent-violet));
+  background: var(--accent-violet);
 }
 
 :root:not([data-theme='dark']) .streak-card .flame-icon {

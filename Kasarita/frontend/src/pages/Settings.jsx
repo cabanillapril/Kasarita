@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { useApp } from '../context/store.jsx'
+import { clearLocalPomodoroPrograms, useApp } from '../context/store.jsx'
 import {
   Settings as SettingsIcon, User, Bell, Wifi, Cpu, Moon,
   Shield, Trash2, RefreshCw, ExternalLink, CheckCircle2,
@@ -9,6 +9,10 @@ import Modal from '../components/Modal.jsx'
 
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+const RFID_SCAN_API_BASE = import.meta.env.VITE_RFID_SCAN_API_URL ||
+  (import.meta.env.DEV
+    ? 'https://azapiz35m2xi5wmnqa.wonderfulsmoke-3327b649.southeastasia.azurecontainerapps.io'
+    : API_BASE)
 
 function Section({ title, icon, children, tourId }) {
   return (
@@ -427,7 +431,7 @@ export default function Settings() {
   async function scanChip() {
     setScanningChip(true)
     try {
-      const startResponse = await authFetch(`${API_BASE}/auth/chip/enroll/scan/start`, {
+      const startResponse = await authFetch(`${RFID_SCAN_API_BASE}/auth/chip/enroll/scan/start`, {
         method: 'POST'
       })
       const startPayload = await startResponse.json()
@@ -439,7 +443,7 @@ export default function Settings() {
       while (Date.now() < expiresAt) {
         await new Promise((resolve) => setTimeout(resolve, 750))
         const response = await authFetch(
-          `${API_BASE}/auth/chip/enroll/scan/${encodeURIComponent(startPayload.challenge_id)}`
+          `${RFID_SCAN_API_BASE}/auth/chip/enroll/scan/${encodeURIComponent(startPayload.challenge_id)}`
         )
         const payload = await response.json()
         if (!response.ok) {
@@ -585,8 +589,9 @@ export default function Settings() {
 
   function clearAllData() {
     if (!window.confirm(
-      'This clears Kasarita’s browser-local app state (including cached profile, tasks, messages, and study data), theme, and last visited page. Synced account data will not be deleted, and you will need to sign in again. Continue?'
+      'This clears Kasarita’s browser-local app state (including cached profile, tasks, messages, study data, and saved Pomodoro sequences), theme, and last visited page. Synced account data will not be deleted, and you will need to sign in again. Continue?'
     )) return
+    clearLocalPomodoroPrograms()
     localStorage.removeItem('kasarita_state_v3')
     localStorage.removeItem('kasarita_theme')
     localStorage.removeItem('kasarita_route')
@@ -818,7 +823,7 @@ export default function Settings() {
                 ))}
               </select>
             </SettingRow>
-            <SettingRow label="Speaking Speed" desc="Applies to Piper and Azure voices">
+            <SettingRow label="Speaking Speed" desc="Applies to Piper and compatible Azure voices">
               <select
                 aria-label="Speaking speed"
                 value={ttsRate}

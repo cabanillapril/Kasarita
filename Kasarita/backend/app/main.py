@@ -58,6 +58,7 @@ from .mcp import (
     DEFAULT_STT_MODEL,
     STT_MODELS,
     DEFAULT_TTS_RATE,
+    DEFAULT_TTS_VOICE,
     TTS_RATES,
     get_study_progress,
     save_study_progress,
@@ -152,10 +153,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+class PomodoroContextRequest(BaseModel):
+    count: int = Field(ge=1, le=20)
+    current_index: int = Field(ge=0, le=19)
+    phase: Literal["focus", "break"]
+
 class ChatRequest(BaseModel):
     text: str
     device_id: Optional[str] = None
     session_id: Optional[str] = None
+    pomodoro_context: Optional[PomodoroContextRequest] = None
 
 class ChatResponse(BaseModel):
     reply: str
@@ -499,9 +506,12 @@ async def generate_voice_note_task_suggestions(note: dict[str, Any]) -> list[dic
 async def generate_voice_note_reviewer(note: dict[str, Any]) -> str:
     system_prompt = (
         "Create a clear, student-friendly study reviewer from the supplied voice note. "
-        "Use a clean title on the first line, followed by plain-text section headings, short explanations, "
-        "and a short self-test with answers. Do not use Markdown: no # headings, asterisks, bullets, "
-        "backticks, or horizontal rules. Do not start the title with punctuation. "
+        "Use a clean title on the first line, followed by section headings and short explanations. "
+        "Put each section heading on its own line and leave a blank line between the title and every section. "
+        "Use bullet points for key points or grouped items. Include a short self-test with answers; "
+        "number each self-test question in order and label its answer. "
+        "Do not use Markdown headings, emphasis, backticks, or horizontal rules. "
+        "Do not start the title with punctuation. "
         "If the note is a direct question or only names a topic, answer that question or explain the topic "
         "using accurate general knowledge instead of refusing or asking for another source. "
         "For notes containing specific source facts, preserve their meaning and do not invent source-specific details."
@@ -519,10 +529,23 @@ def _clean_voice_note_reviewer(reviewer: str) -> str:
     cleaned_lines = []
     for raw_line in text.splitlines():
         line = raw_line.strip()
-        if not line or re.fullmatch(r"[-*_]{3,}", line):
+        if not line:
+            if cleaned_lines and cleaned_lines[-1]:
+                cleaned_lines.append("")
             continue
+        if re.fullmatch(r"[-*_]{3,}", line):
+            continue
+        has_heading_marker = bool(re.match(r"^#{1,6}\s*", line))
         line = re.sub(r"^#{1,6}\s*", "", line)
-        line = re.sub(r"^(?:[-*+]\s+|\d+[.)]\s*)", "", line)
+        list_prefix = ""
+        bullet_match = re.match(r"^[-*+•●▪]\s+", line)
+        number_match = re.match(r"^(\d+[.)])\s+", line)
+        if bullet_match:
+            list_prefix = "• "
+            line = line[bullet_match.end():]
+        elif number_match:
+            list_prefix = f"{number_match.group(1)} "
+            line = line[number_match.end():]
         line = re.sub(r"^>\s?", "", line)
         line = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line)
         line = re.sub(r"(\*\*|__|~~)(.*?)\1", r"\2", line)
@@ -530,11 +553,20 @@ def _clean_voice_note_reviewer(reviewer: str) -> str:
         line = re.sub(r"^[\s.,;:!?|—–-]+", "", line)
         line = re.sub(r"\s+", " ", line).strip()
         if line:
-            cleaned_lines.append(line)
+            is_section_heading = has_heading_marker or bool(
+                re.fullmatch(
+                    r"(?:definition|key points?|key concepts?|examples?|summary|self[- ]?test|answers?)\s*:?",
+                    line,
+                    flags=re.IGNORECASE,
+                )
+            )
+            if is_section_heading and cleaned_lines and cleaned_lines[-1]:
+                cleaned_lines.append("")
+            cleaned_lines.append(f"{list_prefix}{line}")
 
     if cleaned_lines:
         cleaned_lines[0] = re.sub(r"^[\W_]+", "", cleaned_lines[0]).strip()
-    return "\n".join(cleaned_lines)
+    return "\n".join(cleaned_lines).strip()
 
 
 @app.get("/health")
@@ -607,7 +639,7 @@ def send_push_notification_endpoint(req: PushNotificationRequest, request: Reque
 def read_audio_settings(request: Request):
     user = current_user(request)
     try:
-        settings = get_audio_settings(user["id"])
+        settings = _get_audio_settings_for_user(user["id"])
     except ValueError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
     return {
@@ -1581,7 +1613,7 @@ async def text_to_speech(req: TTSRequest, request: Request):
         _finish_http_voice_log(request_id, 0, "error", started_at)
         raise
     try:
-        settings = get_audio_settings(user_id)
+        settings = _get_audio_settings_for_user(user_id)
         tts_engine = _tts_engine_name(settings["tts_voice"])
         synthesis_args = [
             text,
@@ -2430,8 +2462,34 @@ async def route_conversation_message(
     source: str = "web",
     on_ai_text: Optional[Callable[[str], Awaitable[None]]] = None,
     timings: Optional[dict[str, int]] = None,
+    pomodoro_context: Optional[PomodoroContextRequest] = None,
 ) -> dict[str, Any]:
     normalized_text = " ".join(text.casefold().split()).strip(".,;:!? ")
+    asks_pomodoro_count = (
+        re.search(r"\bhow many\b", normalized_text) is not None
+        and re.search(r"\bpomodoros?\b", normalized_text) is not None
+        and re.search(r"\bhow many\s+(?:focus\s+)?(?:minutes?|hours?|breaks?)\b", normalized_text) is None
+    )
+    if asks_pomodoro_count:
+        if pomodoro_context and pomodoro_context.current_index < pomodoro_context.count:
+            answer = (
+                f"Your current Pomodoro sequence has {pomodoro_context.count} sessions total. "
+            )
+            if pomodoro_context.phase == "break":
+                answer += (
+                    f"You are on the break after focus {pomodoro_context.current_index + 1} "
+                    f"of {pomodoro_context.count}."
+                )
+            else:
+                answer += (
+                    f"You are on focus {pomodoro_context.current_index + 1} "
+                    f"of {pomodoro_context.count}."
+                )
+        else:
+            answer = "There is no active Pomodoro sequence for me to check right now."
+        _remember_turn(session_id, user_id, text, answer)
+        return {"status": "answered", "answer": answer}
+
     pending_type_choice = pending_item_type_choices.get(user_id)
     if pending_type_choice:
         if normalized_text in {"cancel", "never mind", "nevermind"}:
@@ -3018,6 +3076,18 @@ async def route_conversation_message(
             "If you cannot complete a request with an available tool, say so plainly and direct the user to the web app. Never claim an action succeeded unless its tool succeeded, and do not say the AI is unavailable. "
             "If a task search matches multiple tasks, ask which one. Never delete until the user confirms in a later turn."
         )
+        if pomodoro_context and pomodoro_context.current_index < pomodoro_context.count:
+            phase = (
+                f"the break after focus {pomodoro_context.current_index + 1}"
+                if pomodoro_context.phase == "break"
+                else f"focus {pomodoro_context.current_index + 1}"
+            )
+            instructions += (
+                f" Current Pomodoro sequence context for this signed-in user: "
+                f"{pomodoro_context.count} sessions total; currently on {phase} of "
+                f"{pomodoro_context.count}. Treat these values as authoritative for questions "
+                "about the active Pomodoro sequence, overriding older conversation history."
+            )
         messages = [{"role": "system", "content": instructions}]
         history = [] if user_id == "local-user" and use_supabase() else get_memory_messages(
             session_id,
@@ -3492,7 +3562,13 @@ async def chat(req: ChatRequest, request: Request):
     source = "esp32" if (req.device_id and "esp" in req.device_id.lower()) else "web"
     session_id = req.session_id or user["id"]
     device_source = "device" if has_valid_device_token(request) else "web"
-    result = await route_conversation_message(req.text, user["id"], session_id, device_source)
+    result = await route_conversation_message(
+        req.text,
+        user["id"],
+        session_id,
+        device_source,
+        pomodoro_context=req.pomodoro_context,
+    )
     status = "ok" if result["status"] in {"action_completed", "answered", "needs_confirmation", "needs_clarification", "cancelled"} else result["status"]
     intent = "command" if result.get("tool") else "general"
     if source == "esp32":
@@ -3962,10 +4038,33 @@ def piper_models_directory() -> Path:
     return Path(__file__).resolve().parents[1] / "models"
 
 
+PIPER_TTS_VOICES = (
+    "en_US-hfc_female-medium.onnx",
+    "en_US-hfc_male-medium.onnx",
+)
+
 AZURE_TTS_VOICES = (
-    ("azure:en-US-AriaNeural", "Azure Aria (online)", "en-US-AriaNeural"),
-    ("azure:en-US-JennyNeural", "Azure Jenny (online)", "en-US-JennyNeural"),
-    ("azure:en-US-GuyNeural", "Azure Guy (online)", "en-US-GuyNeural"),
+    (
+        "azure:en-US-Bree:DragonHDLatestNeural",
+        "Bree (online, female)",
+        "en-US-Bree:DragonHDLatestNeural",
+    ),
+    ("azure:en-US-AmberNeural", "Amber (online, female)", "en-US-AmberNeural"),
+    (
+        "azure:en-US-Jane:DragonHDLatestNeural",
+        "Jane (online, female)",
+        "en-US-Jane:DragonHDLatestNeural",
+    ),
+    (
+        "azure:en-US-BrandonMultilingualNeural",
+        "Brandon (online, male)",
+        "en-US-BrandonMultilingualNeural",
+    ),
+    (
+        "azure:en-US-Tyler:DragonHDFlashLatestNeural",
+        "Tyler (online, male)",
+        "en-US-Tyler:DragonHDFlashLatestNeural",
+    ),
 )
 
 AZURE_SPEECH_RATES = {
@@ -3977,10 +4076,13 @@ AZURE_SPEECH_RATES = {
 
 def available_tts_voices() -> list[dict[str, Any]]:
     voices = []
-    for model_path in sorted(piper_models_directory().glob("*.onnx")):
+    for model_name in PIPER_TTS_VOICES:
+        model_path = piper_models_directory() / model_name
+        if not model_path.is_file():
+            continue
         voice_name = model_path.stem.removeprefix("en_US-").rsplit("-", 1)[0]
         label = voice_name.replace("_", " ").title().replace("Hfc", "HFC")
-        voices.append({"id": model_path.name, "label": f"{label} (offline)", "available": True})
+        voices.append({"id": model_name, "label": f"{label} (offline)", "available": True})
     voices.extend(
         {
             "id": voice_id,
@@ -3992,13 +4094,24 @@ def available_tts_voices() -> list[dict[str, Any]]:
     return voices
 
 
+def _get_audio_settings_for_user(user_id: str) -> dict[str, Any]:
+    settings = get_audio_settings(user_id)
+    voice_ids = {voice["id"] for voice in available_tts_voices()}
+    if settings["tts_voice"] in voice_ids:
+        return settings
+    try:
+        return save_audio_settings(user_id, {"tts_voice": DEFAULT_TTS_VOICE})
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
 def available_stt_models() -> list[dict[str, str]]:
     models = [
         {"id": "small.en", "label": "Whisper small.en (more accurate, slower)"},
-        {"id": "base.en", "label": "Whisper base.en (faster, smaller)"},
+        {"id": "base.en", "label": "Whisper base.en (less accurate, faster)"},
     ]
     if azure_speech_is_configured():
-        models.insert(0, {"id": "azure", "label": "Azure Speech-to-Text (streaming)"})
+        models.insert(0, {"id": "azure", "label": "Azure Speech-to-Text (online)"})
     return models
 
 
@@ -4052,11 +4165,12 @@ def synthesize_azure_speech_pcm(
             "Azure voices require AZURE_SPEECH_KEY and AZURE_SPEECH_REGION in backend/.env."
         )
 
+    spoken_text = escape(text)
+    if ":Dragon" not in voice_name:
+        spoken_text = f"<prosody rate='{AZURE_SPEECH_RATES[speech_rate]}'>{spoken_text}</prosody>"
     ssml = (
         "<speak version='1.0' xml:lang='en-US'>"
-        f"<voice name='{voice_name}'>"
-        f"<prosody rate='{AZURE_SPEECH_RATES[speech_rate]}'>{escape(text)}</prosody>"
-        "</voice>"
+        f"<voice name='{voice_name}'>{spoken_text}</voice>"
         "</speak>"
     )
     try:

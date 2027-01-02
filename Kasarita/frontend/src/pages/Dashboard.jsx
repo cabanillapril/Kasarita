@@ -4,31 +4,19 @@ import { Sparkles, Check, CheckCircle2, Flame, Timer, ArrowRight, Trophy, BookOp
 import { fmtDate, fmtDateTime, sortTasksByPriorityAndDueDate } from '../utils.js'
 import { getLevelTitle } from '../levelTitles.js'
 
-const STUDENT_FACTS = [
-  { emoji: '🔁', fact: 'Study tip: close your notes and try to recall the key ideas before checking what you missed.' },
-  { emoji: '📅', fact: 'Study tip: reviewing material across several days helps you remember it longer than cramming it all at once.' },
-  { emoji: '🗣️', fact: 'Study tip: explain a new idea in your own words. If you get stuck, you have found a useful point to review.' },
-  { emoji: '🎯', fact: 'Study tip: set a specific goal for each study block, such as solving three practice problems.' },
-  { emoji: '🔀', fact: 'Study tip: mix related problem types during practice so you learn when to use each method.' },
+const STUDY_TIPS = [
+  { emoji: '🔁', fact: 'Close your notes and try to recall the key ideas before checking what you missed.' },
+  { emoji: '📅', fact: 'Reviewing material across several days helps you remember it longer than cramming it all at once.' },
+  { emoji: '🗣️', fact: 'Explain a new idea in your own words. If you get stuck, you have found a useful point to review.' },
+  { emoji: '🎯', fact: 'Set a specific goal for each study block, such as solving three practice problems.' },
+  { emoji: '🔀', fact: 'Mix related problem types during practice so you learn when to use each method.' },
   { emoji: '💤', fact: 'Sleep helps the brain organize and strengthen memories formed while learning.' },
-  { emoji: '✍️', fact: 'Study tip: after reading a section, write a short summary from memory, then compare it with your notes.' },
-  { emoji: '⏱️', fact: 'Study tip: try a focused work block followed by a short break, and adjust the timing to what helps you focus.' },
-  { emoji: '✅', fact: 'Study tip: when checking an answer, explain why it is correct instead of only memorizing the result.' },
-  { emoji: '📵', fact: 'Study tip: silencing nonessential notifications can reduce interruptions during a focus block.' },
-  { emoji: '🧩', fact: 'Study tip: break a large assignment into small actions, then choose the next action you can finish.' },
-  { emoji: '🔎', fact: 'Study tip: when you get stuck, name the exact step or idea that is confusing before searching for help.' },
-  { emoji: '🌙', fact: 'A day on Venus lasts about 243 Earth days, while a year there lasts about 225 Earth days.' },
-  { emoji: '🐙', fact: 'An octopus has three hearts: two move blood to the gills, and one moves it to the rest of the body.' },
-  { emoji: '❄️', fact: 'Liquid water is densest at about 4°C, which is why colder water and ice behave differently in lakes.' },
-  { emoji: '🦇', fact: 'Bats are the only mammals capable of sustained powered flight.' },
-  { emoji: '🌊', fact: 'The Pacific Ocean covers more area than all of Earth’s land combined.' },
-  { emoji: '☀️', fact: 'Sunlight takes about eight minutes and twenty seconds to travel from the Sun to Earth.' },
-  { emoji: '🌍', fact: 'At the equator, Earth’s rotation carries the surface at roughly 1,670 kilometers per hour.' },
-  { emoji: '🏜️', fact: 'Antarctica is the world’s largest desert because deserts are defined by very low precipitation.' },
-  { emoji: '🍓', fact: 'Botanically, bananas are berries, while strawberries are not classified as true berries.' },
-  { emoji: '🐝', fact: 'Honeybees use a “waggle dance” to share information about the direction and distance of food.' },
-  { emoji: '🌩️', fact: 'A lightning channel can heat nearby air to temperatures several times hotter than the Sun’s surface.' },
-  { emoji: '📖', fact: 'The first modern Olympic Games were held in Athens in 1896.' }
+  { emoji: '✍️', fact: 'After reading a section, write a short summary from memory, then compare it with your notes.' },
+  { emoji: '⏱️', fact: 'Try a focused work block followed by a short break, and adjust the timing to what helps you focus.' },
+  { emoji: '✅', fact: 'When checking an answer, explain why it is correct instead of only memorizing the result.' },
+  { emoji: '📵', fact: 'Silencing nonessential notifications can reduce interruptions during a focus block.' },
+  { emoji: '🧩', fact: 'Break a large assignment into small actions, then choose the next action you can finish.' },
+  { emoji: '🔎', fact: 'When you get stuck, name the exact step or idea that is confusing before searching for help.' }
 ]
 
 export default function Dashboard() {
@@ -50,19 +38,19 @@ export default function Dashboard() {
     openModal
   } = useApp()
 
-  const [factIndex, setFactIndex] = useState(() => Math.floor(Math.random() * STUDENT_FACTS.length))
-  const [factFading, setFactFading] = useState(false)
+  const [tipIndex, setTipIndex] = useState(() => Math.floor(Math.random() * STUDY_TIPS.length))
+  const [tipFading, setTipFading] = useState(false)
 
   useEffect(() => {
-    const interval = setInterval(() => rotateFact(1), 12000)
+    const interval = setInterval(() => rotateTip(1), 12000)
     return () => clearInterval(interval)
-  }, [factIndex])
+  }, [tipIndex])
 
-  function rotateFact(dir) {
-    setFactFading(true)
+  function rotateTip(dir) {
+    setTipFading(true)
     setTimeout(() => {
-      setFactIndex((i) => (i + dir + STUDENT_FACTS.length) % STUDENT_FACTS.length)
-      setFactFading(false)
+      setTipIndex((i) => (i + dir + STUDY_TIPS.length) % STUDY_TIPS.length)
+      setTipFading(false)
     }, 250)
   }
 
@@ -335,36 +323,36 @@ export default function Dashboard() {
         )}
       </section>
 
-      {/* Student tips and trivia */}
+      {/* Study tips */}
       <div className="funfact-card" data-tour="dashboard-funfact">
         <div className="funfact-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <Lightbulb size={17} color="var(--accent-violet)" />
-            <span className="funfact-label">Did You Know?</span>
+            <span className="funfact-label">Study Tips</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <span className="funfact-counter">{factIndex + 1} / {STUDENT_FACTS.length}</span>
-            <button className="funfact-nav-btn" onClick={() => rotateFact(-1)} title="Previous fact">
+            <span className="funfact-counter">{tipIndex + 1} / {STUDY_TIPS.length}</span>
+            <button className="funfact-nav-btn" onClick={() => rotateTip(-1)} title="Previous tip">
               <ChevronLeft size={16} />
             </button>
-            <button className="funfact-nav-btn" onClick={() => rotateFact(1)} title="Next fact">
+            <button className="funfact-nav-btn" onClick={() => rotateTip(1)} title="Next tip">
               <ChevronRight size={16} />
             </button>
           </div>
         </div>
 
-        <div className={`funfact-body ${factFading ? 'fading' : ''}`}>
-          <span className="funfact-emoji">{STUDENT_FACTS[factIndex].emoji}</span>
-          <p className="funfact-text">{STUDENT_FACTS[factIndex].fact}</p>
+        <div className={`funfact-body ${tipFading ? 'fading' : ''}`}>
+          <span className="funfact-emoji">{STUDY_TIPS[tipIndex].emoji}</span>
+          <p className="funfact-text">{STUDY_TIPS[tipIndex].fact}</p>
         </div>
 
         <div className="funfact-dots">
-          {STUDENT_FACTS.map((_, i) => (
+          {STUDY_TIPS.map((_, i) => (
             <button
               key={i}
-              className={`funfact-dot ${i === factIndex ? 'active' : ''}`}
-              onClick={() => { setFactFading(true); setTimeout(() => { setFactIndex(i); setFactFading(false) }, 250) }}
-              aria-label={`Fact ${i + 1}`}
+              className={`funfact-dot ${i === tipIndex ? 'active' : ''}`}
+              onClick={() => { setTipFading(true); setTimeout(() => { setTipIndex(i); setTipFading(false) }, 250) }}
+              aria-label={`Study tip ${i + 1}`}
             />
           ))}
         </div>

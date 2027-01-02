@@ -11,15 +11,26 @@ from fastapi.testclient import TestClient
 client = TestClient(app)
 
 
-def configure_local_database(tmp_path, monkeypatch):
+def configure_local_database(tmp_path, monkeypatch, seed_math=True):
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.delenv("SUPABASE_KEY", raising=False)
     monkeypatch.setenv("KASARITA_DB_PATH", str(tmp_path / "study-features.db"))
     monkeypatch.setattr(main, "current_user", lambda request: {"id": "student-1"})
+    if seed_math:
+        mcp.create_subject("student-1", "Math")
+
+
+def test_new_account_starts_without_default_subjects(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch, seed_math=False)
+
+    response = client.get("/subjects")
+
+    assert response.status_code == 200
+    assert response.json()["subjects"] == []
 
 
 def test_subjects_import_legacy_names_once_and_support_archive(tmp_path, monkeypatch):
-    configure_local_database(tmp_path, monkeypatch)
+    configure_local_database(tmp_path, monkeypatch, seed_math=False)
     mcp.initialize_database()
     with mcp.connect() as connection:
         connection.execute(
@@ -125,6 +136,26 @@ def test_study_sessions_persist_pause_time_and_reject_second_open_session(tmp_pa
     assert len(history) == 1
     assert history[0]["subject_name"] == "Math"
     assert history[0]["minutes"] == 25
+
+
+def test_stopping_a_completed_study_session_is_idempotent(tmp_path, monkeypatch):
+    configure_local_database(tmp_path, monkeypatch)
+    now = [datetime(2025, 1, 1, 0, 0, tzinfo=timezone.utc)]
+    monkeypatch.setattr(mcp, "utc_now", lambda: now[0])
+    subject = client.get("/subjects").json()["subjects"][0]
+    started = client.post(
+        "/study-sessions",
+        json={"subject_id": subject["id"], "duration_minutes": 1},
+    )
+    session = started.json()["session"]
+
+    now[0] += timedelta(minutes=1)
+    first_stop = client.post(f"/study-sessions/{session['id']}/stop")
+    repeated_stop = client.post(f"/study-sessions/{session['id']}/stop")
+
+    assert first_stop.status_code == 200
+    assert repeated_stop.status_code == 200
+    assert repeated_stop.json()["session"] == first_stop.json()["session"]
 
 
 def test_device_timer_pause_avoids_duplicate_session_and_subject_reads(monkeypatch):
@@ -468,6 +499,7 @@ def test_device_timer_is_visible_and_scoped_to_the_signed_in_user(tmp_path, monk
         },
     )
     mcp.initialize_database()
+    mcp.create_subject("student-A", "Math")
     now = [datetime(2025, 1, 1, 0, 0, tzinfo=timezone.utc)]
     monkeypatch.setattr(mcp, "utc_now", lambda: now[0])
     headers = {"X-Device-Token": token, "X-Device-Id": "esp32-s3"}

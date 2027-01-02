@@ -18,7 +18,6 @@ DEFAULT_STT_MODEL = "base.en"
 STT_MODELS = frozenset({"azure", "small.en", "base.en"})
 TTS_RATES = {"slow", "normal", "fast"}
 TASK_PRIORITIES = {"low", "medium", "high"}
-DEFAULT_SUBJECT_NAMES = ("Coding", "Study", "Database", "Networking", "Math", "Lab")
 MIN_XP_SESSION_MINUTES = 10
 TASK_XP_REWARD = 10
 DAILY_TASK_XP_CAP = 150
@@ -1371,9 +1370,7 @@ def _ensure_subjects_imported(user_id: str) -> None:
     if progress.get("_legacy_subjects_imported_v1"):
         return
     legacy_names = progress.get("subjects", [])
-    names = list(DEFAULT_SUBJECT_NAMES)
-    if isinstance(legacy_names, list):
-        names.extend(legacy_names)
+    names = legacy_names if isinstance(legacy_names, list) else []
     existing = {
         subject["name"].strip().casefold()
         for subject in _list_subject_rows(user_id)
@@ -1791,7 +1788,7 @@ def stop_study_session(user_id: str, session_id: str) -> dict[str, Any]:
     if session is None:
         raise NotFoundError("Study session not found.")
     if session["ended_at"] is not None:
-        raise ConflictError("Study session is already complete.")
+        return session
     now = utc_now()
     started_at = _parse_timestamp(session["started_at"])
     paused_seconds = int(session.get("paused_seconds") or 0)
@@ -4089,13 +4086,17 @@ def parse_task_completion_request(text: str) -> Optional[str]:
         r"^(?:please\s+)?(?:mark|complete|finish|check\s+off)\s+"
         r"(?:(?:my|the)\s+)?(?:task\s+)?(?P<target>.+?)"
         r"(?:\s+(?:as\s+)?(?:done|complete(?:d)?|finished))?$",
-        r"^(?:i(?:['’]m| am)\s+done\s+with)\s+(?:(?:my|the)\s+)?"
-        r"(?:task\s+)?(?P<target>.+)$",
+        r"^(?:i(?:['’]m| am)\s+)?(?:done|finished)\s+with\s+"
+        r"(?:(?:my|the|a|an)\s+)?task(?:\s+(?P<target>.*))?$",
+        r"^(?:i(?:['’]m| am)\s+)?(?:done|finished)\s+with\s+"
+        r"(?:(?:my|the|a|an)\s+)?(?P<target>.+)$",
+        r"^(?:i\s+)?(?:finished|completed)\s+"
+        r"(?:(?:my|the|a|an)\s+)?task(?:\s+(?P<target>.*))?$",
     )
     for pattern in patterns:
         match = re.fullmatch(pattern, cleaned, flags=re.IGNORECASE)
         if match:
-            target = match.group("target").strip(" .,;:!? ")
+            target = (match.group("target") or "").strip(" .,;:!? ")
             target = re.sub(r"\s+(?:as\s+)?(?:done|complete(?:d)?|finished)$", "", target, flags=re.IGNORECASE)
             return target
     return None
@@ -4124,8 +4125,9 @@ def parse_reminder_action_request(text: str) -> Optional[tuple[str, str]]:
         ),
         (
             "complete_reminder",
-            r"^i(?:['’]m| am)\s+done\s+with\s+(?:(?:my|the)\s+)?reminder"
-            r"(?:\s+(?:called|named|for|about)\s+)?(?P<target>.+)$",
+            r"^(?:i(?:['’]m| am)\s+)?(?:done|finished)\s+with\s+"
+            r"(?:(?:my|the|a|an)\s+)?reminder"
+            r"(?:\s+(?:called|named|for|about)\s+)?(?P<target>.*)$",
         ),
         (
             "delete_reminder",

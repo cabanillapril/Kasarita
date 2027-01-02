@@ -55,6 +55,8 @@ The command above preloads `small.en`; replace it with `base.en` to preload that
 
 PlatformIO reads `KASARITA_DEVICE_TOKEN` from the build environment or `backend/.env` and includes it with the ESP32 device ID in requests. The backend requires this token and keeps each device's active RFID user separate. Build and upload the firmware once after configuring the token; keep the firmware binary private because it contains the token. Web sign-in remains email/password. Link or unlink an RFID card in web Settings; scanning a card there only captures its UID and does not sign in or sign out the device.
 
+The default PlatformIO target, `esp32-s3-n16r8`, reports RFID scans to Azure. To scan cards from the local web app, build and upload `esp32-s3-n16r8-local`; it reports scans to the local backend at `192.168.137.1:8000`. The PC must be reachable at that address from the ESP32, and the local backend and firmware must use the same `KASARITA_DEVICE_TOKEN`.
+
 The ESP32 remains signed in until the same card is tapped again to sign out or another enrolled card is tapped to switch users. A paused session remains saved when its user signs out or switches cards.
 
 ## ESP32 voice notes

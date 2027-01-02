@@ -141,7 +141,7 @@ export default function Chat() {
         <div className="chat-capability-note" role="note">
           <Info size={15} aria-hidden="true" />
           <span>
-            It can make mistakes. Kasarita generates text only and cannot generate images.
+            Kasarita can make mistakes. It generates text only and cannot create images.
           </span>
         </div>
 
