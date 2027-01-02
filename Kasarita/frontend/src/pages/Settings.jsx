@@ -34,10 +34,10 @@ function SettingRow({ label, desc, children }) {
   )
 }
 
-function Toggle({ checked, onChange, id }) {
+function Toggle({ checked, onChange, id, disabled = false }) {
   return (
-    <label className="toggle-switch" htmlFor={id}>
-      <input id={id} type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+    <label className={`toggle-switch${disabled ? ' is-disabled' : ''}`} htmlFor={id}>
+      <input id={id} type="checkbox" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
       <span className="toggle-slider" />
     </label>
   )
@@ -121,6 +121,7 @@ export default function Settings() {
   const [speakerVolumeStatus, setSpeakerVolumeStatus] = useState('Loading...')
   const [speakerVolumeError, setSpeakerVolumeError] = useState('')
   const [pushEnabled, setPushEnabled] = useState(false)
+  const [pushUpdating, setPushUpdating] = useState(false)
   const [pushStatus, setPushStatus] = useState('')
   const [ttsVoice, setTtsVoice] = useState('en_US-hfc_female-medium.onnx')
   const [ttsRate, setTtsRate] = useState('normal')
@@ -487,6 +488,7 @@ export default function Settings() {
       return
     }
 
+    setPushUpdating(true)
     setPushStatus('Enabling push notifications...')
     try {
       const permission = await Notification.requestPermission()
@@ -526,10 +528,13 @@ export default function Settings() {
     } catch (error) {
       setPushStatus(error.message || 'Could not enable push notifications.')
       showToast(error.message || 'Could not enable push notifications.')
+    } finally {
+      setPushUpdating(false)
     }
   }
 
   async function disablePushNotifications() {
+    setPushUpdating(true)
     setPushStatus('Disabling push notifications...')
     try {
       const registration = await navigator.serviceWorker.ready
@@ -551,6 +556,8 @@ export default function Settings() {
     } catch (error) {
       setPushStatus(error.message || 'Could not disable push notifications.')
       showToast(error.message || 'Could not disable push notifications.')
+    } finally {
+      setPushUpdating(false)
     }
   }
 
@@ -700,14 +707,12 @@ export default function Settings() {
               />
             </SettingRow>
             <SettingRow label="Push notifications" desc="Deliver due reminders when Kasarita is closed">
-              <button
-                className={`btn ${pushEnabled ? 'btn-ghost' : 'btn-accent'}`}
-                type="button"
-                onClick={pushEnabled ? disablePushNotifications : enablePushNotifications}
-                style={{ whiteSpace: 'nowrap' }}
-              >
-                {pushEnabled ? 'Disable on device' : 'Enable on device'}
-              </button>
+              <Toggle
+                id="push-notifications-toggle"
+                checked={pushEnabled}
+                disabled={pushUpdating}
+                onChange={(enabled) => (enabled ? enablePushNotifications() : disablePushNotifications())}
+              />
             </SettingRow>
             <div role="status" aria-live="polite" style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
               {pushStatus}

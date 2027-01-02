@@ -1623,6 +1623,11 @@ main.main-content {
   cursor: pointer;
 }
 
+.toggle-switch.is-disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
 .toggle-switch input {
   opacity: 0;
   width: 0;
